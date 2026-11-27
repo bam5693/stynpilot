@@ -5,71 +5,19 @@ import fcntl
 import os
 from pathlib import Path
 import resource
-import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
+# The CLI also runs with -I from a source checkout.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from stynpilot.dev_lab_guest import boot, boot_command, verify_base_image
+
 GIB = 1 << 30
 DEFAULT = Path.home() / ".local/share/stynpilot-dev"
-LOG_LIMIT = 8 << 20
-
-
-def boot(command, env, serial_path, log, marker, deadline, *, cut_power=False):
-    marker_line = marker.encode("ascii")
-    if time.monotonic() >= deadline:
-        return 124
-    with (serial_path.open("wb") as serial,
-          selectors.DefaultSelector() as selector,
-          subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process):
-        selector.register(process.stdout, selectors.EVENT_READ, serial)
-        selector.register(process.stderr, selectors.EVENT_READ, log)
-        saw_marker = False
-        line = b""
-        overlong_line = False
-        try:
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return 124
-                for key, _ in selector.select(remaining):
-                    chunk = os.read(key.fd, 65536)
-                    if not chunk:
-                        selector.unregister(key.fd)
-                        continue
-                    output = key.data
-                    room = LOG_LIMIT - output.tell()
-                    output.write(chunk[:room])
-                    if len(chunk) > room:
-                        return 125
-                    if output is log:
-                        continue
-                    parts = chunk.split(b"\n")
-                    for part in parts[:-1]:
-                        if not overlong_line and line + part in (marker_line, marker_line + b"\r"):
-                            saw_marker = True
-                            if cut_power:
-                                if process.poll() is not None:
-                                    return 1
-                                process.kill()
-                                return 0 if process.wait() == -signal.SIGKILL else 1
-                        line = b""
-                        overlong_line = False
-                    if not overlong_line:
-                        line += parts[-1]
-                        if len(line) > len(marker_line) + 1:
-                            line = b""
-                            overlong_line = True
-            exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
-            return exit_code or (0 if saw_marker and not cut_power else 1)
-        except subprocess.TimeoutExpired:
-            return 124
-        finally:
-            if process.poll() is None:
-                process.kill()
 
 
 def _terminate(signum, _frame):
@@ -114,14 +62,10 @@ def main():
         with open("/dev/kvm", "r+b", buffering=0) as kvm:
             if fcntl.ioctl(kvm, 0xAE00, 0) != 12:
                 parser.error("KVM is unavailable")
-        subprocess.run(["gpgv", "--keyring", "/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg",
-                        "SHA256SUMS.gpg", "SHA256SUMS"], cwd=image_dir, check=True)
-        # Verify against the signed manifest, not a checksum supplied by the caller.
-        lines = (image_dir / "SHA256SUMS").read_text().splitlines()
-        match = [line for line in lines if line.endswith(" *" + image.name)]
-        if len(match) != 1:
-            parser.error("signed manifest does not uniquely identify the base image")
-        subprocess.run(["sha256sum", "--strict", "--check"], input=match[0] + "\n", cwd=image_dir, text=True, check=True)
+        try:
+            verify_base_image(image)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            parser.error(f"guest image could not be verified: {error}")
         result = Path(tempfile.mkdtemp(prefix="result-", dir=work))
         print(result, flush=True)
         with tempfile.TemporaryDirectory(prefix="disk-", dir=work) as disk:
@@ -129,18 +73,10 @@ def main():
             subprocess.run([prepared / "bin/qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
                             "-b", image, overlay], env=env, check=True)
             subprocess.run([prepared / "bin/qemu-img", "resize", "-q", overlay, "16G"], env=env, check=True)
-            command = [prepared / "bin/qemu-system-x86_64", "-L", prepared / "share/qemu", "-enable-kvm",
-                       "-cpu", "host", "-smbios", "type=1,product=STYNPILOT-DISPOSABLE", "-smp", "2",
-                       "-m", str(args.memory_mib), "-machine", "q35",
-                       "-bios", prepared / "share/ovmf/OVMF.fd", "-nic", "none", "-display", "none", "-vga", "none",
-                       "-serial", "stdio", "-monitor", "none", "-no-reboot",
-                       "-drive", f"file={overlay},if=virtio,format=qcow2"]
-            for iso in (args.seed, args.payload):
-                if iso:
-                    path = iso.resolve(strict=True)
-                    if "," in str(path) or not path.is_file():
-                        parser.error("ISO must be a regular file with a comma-free path")
-                    command += ["-drive", f"file={path},media=cdrom,format=raw,readonly=on"]
+            try:
+                command = boot_command(prepared, overlay, args.seed, args.payload, memory_mib=args.memory_mib)
+            except ValueError as error:
+                parser.error(str(error))
             deadline = time.monotonic() + args.timeout
             with (result / "qemu.log").open("wb") as log:
                 if args.power_cycle_marker:

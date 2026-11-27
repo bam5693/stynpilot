@@ -1,5 +1,4 @@
 """Host-side evidence checks for the offline guest launcher."""
-import importlib.util
 from pathlib import Path
 import sys
 import tempfile
@@ -8,11 +7,7 @@ import unittest
 from unittest.mock import patch
 
 
-spec = importlib.util.spec_from_file_location(
-    "dev_guest", Path(__file__).resolve().parents[1] / "tools/dev/guest.py"
-)
-guest = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(guest)
+from stynpilot import dev_lab_guest as guest
 
 
 class GuestEvidenceTests(unittest.TestCase):

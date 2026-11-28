@@ -44,7 +44,8 @@ def _error(code):
 
 
 def register(server, *, router, clients, store, bearer, broker, projects_dir, approval_url=None, clock=None, limiter=None,
-             vault=None, lab_probe=None, inference_readiness_probe=None, inference_worker_lease=None, archive_store=None):
+             vault=None, lab_probe=None, inference_readiness_probe=None, inference_worker_lease=None, archive_store=None,
+             task_board=None):
     gate = ProposeGate(router=router, clients=clients)
     limiter = limiter or RateLimit(per_minute=120)
     now = clock or (lambda: datetime.now(timezone.utc))
@@ -868,3 +869,20 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     )
 
     capabilities.register(server, operations=operations, run=run, bearer=bearer, router=router)
+
+
+    if task_board is not None:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+        from ..board import register as register_board
+
+        def board_authorized(client):
+            header = bearer()
+            if header is None:
+                return False
+            try:
+                actor, _ = gate.check(header, router.ownership.device_id)
+            except (AccessDenied, ClientDenied):
+                return False
+            return actor.client == client
+
+        register_board(server, task_board, get_access_token=get_access_token, authorize_client=board_authorized)

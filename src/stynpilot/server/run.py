@@ -194,8 +194,12 @@ def build_app(*, router, public_host, port, scopes=None, propose=None, diag=None
         return JSONResponse(document, headers={"Cache-Control": "no-store"})
 
     app.routes.insert(0, Route(urlsplit(metadata_url(resource)).path, metadata, methods=["GET"]))
+    guarded = PROPOSE_ONLY_TOOLS if "workspace.propose" in scopes else frozenset()
+    if guarded and runner is not None and runner.get("task_board") is not None:
+        from ..board import TOOLS as BOARD_TOOLS
+        guarded |= frozenset(BOARD_TOOLS)
     return ScopeChallenge(app, scopes=scopes, resource=resource, hosts=allowed, tokens=router.tokens,
-                          guarded_tools=PROPOSE_ONLY_TOOLS if "workspace.propose" in scopes else frozenset())
+                          guarded_tools=guarded)
 
 
 @dataclass

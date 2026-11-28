@@ -21,11 +21,16 @@ SECRET_ACTIONS = frozenset({"repo_credential", INSTALL})
 ACTIONS = frozenset({INSTALL, REVOKE})
 SELF = "/api/v4/personal_access_tokens/self"
 ASSOCIATIONS = SELF + "/associations?min_access_level=10&per_page=2"
-_TOKEN = re.compile(r"glpat-[A-Za-z0-9_-]{16,244}\Z")
+# Classic tokens are ``glpat-`` plus base64url text. Routable tokens, which GitLab.com issues now, append up to two
+# dot-separated trailers (``glpat-<body>.01.<crc>``). The same source text is the page's browser-side check (also valid
+# JavaScript), so a token the installer accepts is never refused before the fingerprint prompt.
+TOKEN_PATTERN = r"^glpat-[A-Za-z0-9_-]{16,244}(?:\.[A-Za-z0-9_-]{1,32}){0,2}$"
+MAX_TOKEN = 320
+_TOKEN = re.compile(TOKEN_PATTERN)
 
 
 def digest(token):
-    if type(token) is not str or not _TOKEN.fullmatch(token):
+    if type(token) is not str or len(token) > MAX_TOKEN or "\n" in token or not _TOKEN.fullmatch(token):
         raise WorkspaceError("repository_credential_invalid")
     return hashlib.sha256(token.encode("ascii")).hexdigest()
 

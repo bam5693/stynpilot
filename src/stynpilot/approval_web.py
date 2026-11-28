@@ -30,13 +30,16 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Route
 
 from .approval import ApprovalError, ApprovalFlow
+from .broker import gitlab_service, repo_push
 
 COOKIE = "sp_approval"
 _RID = re.compile(r"[a-f0-9]{64}\Z")
 MAX_FORM = 4096
 _STYLE = ("body{font-family:system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}"
           "li{margin:.4rem 0}button{font-size:1.1rem;padding:.7rem 1.4rem;margin:.5rem .5rem .5rem 0}"
-          ".deny{background:#eee}.primary{background:#0a5;color:#fff;border:0;border-radius:.4rem;font-size:1.3rem;padding:1rem 1.6rem}code{background:#f3f3f3;padding:0 .3rem}")
+          ".deny{background:#eee}.primary{background:#0a5;color:#fff;border:0;border-radius:.4rem;font-size:1.3rem;padding:1rem 1.6rem}code{background:#f3f3f3;padding:0 .3rem}"
+          "input{display:block;width:100%;box-sizing:border-box;font-size:1rem;padding:.6rem;margin:.3rem 0}"
+          "#msg{min-height:1.4em;font-weight:600}")
 
 
 RETURN_HOSTS = frozenset({"chatgpt.com", "www.chatgpt.com", "claude.ai"})
@@ -66,23 +69,27 @@ const box=document.getElementById('pk');const o=JSON.parse(box.dataset.o);const 
 const u2b=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const r=atob(s);const b=new Uint8Array(r.length);for(let i=0;i<r.length;i++)b[i]=r.charCodeAt(i);return b};
 const b2u=a=>{a=new Uint8Array(a);let t='';for(const x of a)t+=String.fromCharCode(x);return btoa(t).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')};
 const buttons=[...document.querySelectorAll('button[data-d]')];
-function note(t){msg.textContent=t}
+const field=document.getElementById('repository-credential');
+// The status line sits right under the token box and is scrolled into view, so a phone keyboard cannot hide it.
+function note(t){msg.textContent=t;try{msg.scrollIntoView({block:'center',behavior:'smooth'})}catch(e){}}
+function again(t){note(t);buttons.forEach(b=>b.disabled=false)}
 async function go(d){
-  if(!window.PublicKeyCredential){note('This browser cannot use passkeys. Use the Auth0 sign-in below.');return}
-  buttons.forEach(b=>b.disabled=true);note('Waiting for your phone to confirm it is you...');
+  buttons.forEach(b=>b.disabled=true);note('Starting...');
+  if(!window.PublicKeyCredential||!navigator.credentials){again('This browser cannot use passkeys. Open this link in Chrome on your phone.');return}
   let sent=false;
   let credential;
   try{
     let challenge=u2b(o.challenge[d]);
     if(o.repository_credential&&d==='approve'){
-      const field=document.getElementById('repository-credential');
-      credential=field.value.trim();
       const gitlab=o.credential_provider==='gitlab';
-      const pattern=gitlab ? /^glpat-[A-Za-z0-9_-]{16,244}$/ : /^github_pat_[A-Za-z0-9_]{20,244}$/;
-      if(!pattern.test(credential)){
-        note(gitlab?'Enter the specified GitLab service-account token.':'Enter a fine-grained GitHub token.');
-        buttons.forEach(b=>b.disabled=false);return;
-      }
+      const name=gitlab?'GitLab token':'GitHub token';
+      credential=field.value.trim();
+      if(!credential){credential=undefined;field.focus();again('Paste the '+name+' into the box above first. Nothing was sent.');return}
+      if(credential.length>o.credential_max||!new RegExp(o.credential_pattern).test(credential)){
+        credential=undefined;field.focus();
+        again(gitlab?'That does not look like a GitLab access token (it starts with glpat-). Copy the whole token and paste it again. Nothing was sent.'
+                    :'That does not look like a fine-grained GitHub token (it starts with github_pat_). Nothing was sent.');return}
+      if(!window.isSecureContext||!window.crypto||!crypto.subtle){credential=undefined;again('This page must be opened from its https approval address. Nothing was sent.');return}
       field.value='';
       const enc=new TextEncoder();
       const domain=enc.encode('stynpilot-repository-credential-v1\0');
@@ -91,8 +98,10 @@ async function go(d){
       bound.set(domain);bound.set(challenge,domain.length);bound.set(digest,domain.length+challenge.length);
       challenge=new Uint8Array(await crypto.subtle.digest('SHA-256',bound));
     }
+    note('Waiting for your phone to confirm it is you...');
     const c=await navigator.credentials.get({publicKey:{challenge:challenge,rpId:o.rp_id,timeout:120000,userVerification:'required',
       allowCredentials:o.credentials.map(id=>({type:'public-key',id:u2b(id)}))}});
+    if(!c){throw new Error('no passkey')}
     const r=c.response;
     const a={credential_id:b2u(c.rawId),client_data_json:b2u(r.clientDataJSON),authenticator_data:b2u(r.authenticatorData),signature:b2u(r.signature)};
     note('Checking...');sent=true;
@@ -101,15 +110,21 @@ async function go(d){
     credential=undefined;
     const j=await reply.json();
     if(j.ok){if(o.return_url){note('Done. Returning to your chat...');setTimeout(()=>{location.replace(o.return_url)},900)}
-      else{location.href=j.next}return}
+      else{note('Done. Opening the request status...');location.href=j.next}return}
     note(j.message||'Refused.');if(j.next){location.href=j.next;return}
   }catch(e){
+    credential=undefined;
     if(sent){note('The answer did not arrive, so the result is uncertain. Opening the request status - check it before trying again.');
       setTimeout(()=>{location.href=o.status_url},2500);return}
-    note('Cancelled or not completed. Nothing was changed. You can try again.')}
+    const kind=(e&&typeof e.name==='string')?e.name.replace(/[^A-Za-z]/g,'').slice(0,40):'';
+    const retry=o.repository_credential&&d==='approve'?' Paste the token again and tap Approve to retry.':' You can try again.';
+    note((kind==='NotAllowedError'?'The fingerprint or PIN prompt was cancelled or timed out. Nothing was changed.'
+          :kind==='SecurityError'?'This page must be opened from its https approval address. Nothing was changed.'
+          :'Cancelled or not completed'+(kind?' ('+kind+')':'')+'. Nothing was changed.')+retry)}
   buttons.forEach(b=>b.disabled=false);
 }
 buttons.forEach(b=>b.addEventListener('click',()=>go(b.dataset.d)));
+msg.textContent='';
 // Opt-in (link carries go=1): ask the phone to confirm right away. The summary is already on screen, only APPROVE auto-starts,
 // and cancelling or a refusal just leaves the normal buttons. Opening or previewing the page proves nothing without the fingerprint.
 if(o.autostart&&document.visibilityState==='visible'){setTimeout(()=>{if(!buttons[0].disabled)go('approve')},900)}
@@ -240,6 +255,10 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
                            repository_credential=bool(view.get("repository_credential")),
                            credential_provider=view.get("credential_provider", "github"),
                            autostart=request.query_params.get("go") == "1" and not view.get("repository_credential"))
+            if view.get("repository_credential"):
+                gitlab = view.get("credential_provider") == "gitlab"
+                options.update(credential_pattern=gitlab_service.TOKEN_PATTERN if gitlab else repo_push.TOKEN_PATTERN,
+                               credential_max=gitlab_service.MAX_TOKEN if gitlab else 255)
             warning = ("<p><b>Note:</b> at least one enrolled passkey is synced through your Google account, so anyone who can "
                        "sign in to that account could use it. Add a device-only passkey when you can.</p>"
                        if passkey["synced"] else "")
@@ -247,12 +266,16 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
                                 else "Fine-grained GitHub token")
             credential_field = (
                 "<label for=repository-credential>" + credential_label + "</label>"
-                "<input id=repository-credential type=password maxlength=255 autocomplete=off "
-                "autocapitalize=none spellcheck=false>"
+                "<input id=repository-credential type=password maxlength=400 autocomplete=off "
+                "autocapitalize=none autocorrect=off spellcheck=false enterkeyhint=done>"
                 if view.get("repository_credential") else "")
+            # The status line is BEFORE the buttons (a phone keyboard covers what is below them). Its starting text stays only
+            # if the page script never ran, which tells the owner (and a reviewer) exactly that instead of a silent button.
             body = (intro + credential_field + "<div id=pk data-o='%s'></div>"
+                    "<p id=msg role=status aria-live=polite>The approval button did not load. Reload this page; if it stays, "
+                    "use the request status link and tell your assistant.</p>"
                     "<button class=primary data-d=approve>Approve with fingerprint or PIN</button>"
-                    "<button class=deny data-d=deny>Deny</button><p id=msg role=status></p>"
+                    "<button class=deny data-d=deny>Deny</button>"
                     "<p><small>Your phone decides how it confirms it is you (fingerprint, face or screen lock) and may accept a "
                     "recent unlock. StyNpilot requires that the phone reports it did.</small></p>%s"
                     "<details><summary>Use the Auth0 sign-in instead</summary>%s</details>"

@@ -127,3 +127,40 @@ class ServiceCredentialTests(unittest.TestCase):
         self.assertFalse(status["configured"])
         self.assertEqual(status["generation"], active["generation"])
         self.assertNotIn(INTAKE, (self.auth.root / "grants.json").read_text())
+
+
+ROUTABLE = "glpat-" + "Ab1_-" * 6 + ".01." + "1kq3x9z7p"      # synthetic, GitLab's current routable shape
+
+
+class TokenFormatTests(unittest.TestCase):
+    """Dev35 live regression: GitLab now issues routable tokens with dot-separated trailers. The page and the installer
+    share one pattern, so an accepted token is never refused in the browser before the fingerprint prompt."""
+
+    def test_classic_and_routable_tokens_are_accepted_and_bound_to_their_exact_bytes(self):
+        import hashlib
+        for token in (INTAKE, ROUTABLE, "glpat-" + "a" * 16, "glpat-" + "a" * 20 + ".01"):
+            with self.subTest(token=token[-12:]):
+                self.assertEqual(service.digest(token), hashlib.sha256(token.encode()).hexdigest())
+        self.assertNotEqual(service.digest(ROUTABLE), service.digest(ROUTABLE.rsplit(".", 1)[0]))
+
+    def test_malformed_tokens_are_refused(self):
+        for token in ("", "glpat-short", "github_pat_" + "a" * 30, " " + INTAKE, INTAKE + " ", INTAKE + "\n",
+                      "glpat-" + "a" * 20 + ".", "glpat-" + "a" * 20 + "..01", "glpat-" + "a" * 20 + ".a.b.c",
+                      "glpat-" + "a" * 20 + ".01.x/y", "glpat-" + "a" * 20 + ".01.é", "glpat-" + "a" * 330, None, b"glpat-x"):
+            with self.subTest(token=repr(token)[-14:]), self.assertRaises(WorkspaceError):
+                service.digest(token)
+
+    def test_page_pattern_is_the_installer_pattern(self):
+        import re
+        from stynpilot.broker import repo_push
+        self.assertTrue(service.TOKEN_PATTERN.startswith("^") and service.TOKEN_PATTERN.endswith("$"))
+        self.assertTrue(re.fullmatch(repo_push.TOKEN_PATTERN, "github_pat_" + "A1_" * 10))
+        self.assertLessEqual(len(ROUTABLE), service.MAX_TOKEN)
+
+    def test_redaction_removes_the_whole_routable_token(self):
+        from stynpilot.redact import redact
+        for token in (INTAKE, ROUTABLE):
+            text = redact("remote said: Authorization failed for %s at line 3" % token)
+            text = text[0] if isinstance(text, tuple) else text
+            self.assertNotIn(token.split("-", 1)[1][:10], text)
+            self.assertNotIn("1kq3x9z7p", text)

@@ -775,7 +775,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return lab_call("repository.archive-cancel", device_id, "archive_capture_cancel", job=job_id)
 
     def deckplay_credential_status(device_id, purpose):
-        return lab_call("repository.deckplay-credential-status", device_id, "gitlab_service_status", purpose=purpose)
+        # The slot status is per installation, not per assistant: the installer takes exactly {"purpose"} and refuses any
+        # other key (lab_call would add "client" and get repository_grant_invalid). Still a write-scoped, audited call.
+        return run("repository.deckplay-credential-status", device_id,
+                   lambda owner: broker.runner("gitlab_service_status", {"purpose": purpose}), write=True)
 
     def request_deckplay_credential(device_id, purpose, action):
         def work(owner):

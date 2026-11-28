@@ -99,6 +99,10 @@ class FakeBroker:
             return {"ok": True}
         if call == "run":
             return {"job_id": "a" * 32, "argv": ["/usr/bin/git"], "limits": {}}
+        if call == "gitlab_service_status":            # same exact-keys rule as the installer's _repository_call
+            if set(args) != {"purpose"}:
+                raise Refused("repository_grant_invalid")
+            return {"purpose": args["purpose"], "configured": False, "generation": 4}
         return {"call": call, "args": args}
 
 
@@ -201,6 +205,46 @@ class RunnerToolTests(unittest.TestCase):
         self.assertEqual(share["state"], "pending")
         self.assertFalse(share["approved_by_ai"])
         self.assertEqual(self.store.payload(share["request_id"])["workspace_revision"], "b" * 64)
+
+    def test_deckplay_credential_status_sends_only_the_purpose_the_installer_accepts(self):
+        # Dev35 live regression: the stable operation added "client" and the installer answered repository_grant_invalid.
+        from unittest.mock import Mock
+        from stynpilot.broker.executor import ExecutionDenied, Executor
+
+        def invoke(arguments, token="claude"):
+            return self.call("stynpilot_invoke", self.d(operation="repository.deckplay-credential-status", arguments=arguments,
+                                                        version=1), token)
+        repositories = Mock()
+        repositories.service_status.side_effect = lambda purpose: {"purpose": purpose, "configured": True, "generation": 7}
+        installer = SimpleNamespace(repositories=repositories, passkeys=object(), _private_floor_ready=lambda: True)
+        for purpose in ("intake", "publisher"):
+            with self.subTest(purpose=purpose):
+                self.broker.calls.clear()
+                reply = invoke({"purpose": purpose})
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["purpose"], purpose)
+                self.assertEqual(self.broker.calls, [("gitlab_service_status", {"purpose": purpose})])
+                # what crossed the socket is exactly what the REAL installer handler accepts
+                answer = Executor._repository_call(installer, *self.broker.calls[-1])
+                self.assertEqual(answer["purpose"], purpose)
+                self.assertNotIn("glpat-", repr(answer))
+        with self.assertRaises(ExecutionDenied):
+            Executor._repository_call(installer, "gitlab_service_status", {"purpose": "intake", "client": "claude-connector"})
+        self.broker.calls.clear()
+        for arguments in ({}, {"purpose": "admin"}, {"purpose": "intake", "client": "chatgpt-connector"}, {"purpose": 1}):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(invoke(arguments)["error"], "capability_arguments_invalid")
+        self.assertFalse(invoke({"purpose": "intake"}, "readonly")["ok"])
+        self.assertEqual(self.broker.calls, [])
+        # enrollment and revocation requests are unchanged: pending, owner-approved, bound to the current generation
+        for action in ("enroll", "revoke"):
+            pending = self.call("stynpilot_invoke", self.d(operation="repository.request-deckplay-credential",
+                                                           arguments={"purpose": "intake", "action": action}, version=1),
+                                "claude")["result"]
+            self.assertEqual(pending["state"], "pending")
+            self.assertFalse(pending["approved_by_ai"])
+            payload = self.store.payload(pending["request_id"])
+            self.assertEqual((payload["purpose"], payload["generation"], payload["client"]), ("intake", 4, "claude-connector"))
 
     def test_existing_http_client_discovers_an_added_operation_with_same_tool_catalog(self):
         from contextlib import AsyncExitStack

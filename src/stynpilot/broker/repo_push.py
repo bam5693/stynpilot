@@ -14,10 +14,14 @@ _ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 
 
+# Also the approval page's browser-side check (valid JavaScript), so both sides accept exactly the same text.
+TOKEN_PATTERN = r"^github_pat_[A-Za-z0-9_]{20,244}$"
+
+
 def credential_digest(token):
     # Only the dedicated phone flow may add credentials, and it accepts
     # fine-grained GitHub PATs rather than broad classic tokens.
-    if type(token) is not str or not re.fullmatch(r"github_pat_[A-Za-z0-9_]{20,244}", token):
+    if type(token) is not str or not re.fullmatch(TOKEN_PATTERN, token):
         raise repo_git.WorkspaceError("repository_credential_invalid")
     import hashlib
     return hashlib.sha256(token.encode("ascii")).hexdigest()

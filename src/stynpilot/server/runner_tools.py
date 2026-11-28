@@ -795,6 +795,44 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("repository.request-deckplay-credential", device_id, work, write=True)
 
+    def request_archive_share(device_id, archive_id, recipient, days):
+        def work(owner):
+            proposer = ctx.proposer
+            peer = clients.active_id(recipient) if hasattr(clients, "active_id") else None
+            if peer is None or peer == proposer.client:
+                raise RequestError("archive_share_recipient_invalid")
+            binding = archive_store.inspect(archive_store.share_binding, proposer.client, archive_id)
+            profile = broker.runner("repository_target", {"repository": binding["repository"]})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "repository_archive_share", "name": "archive-share", "owner": owner,
+                       "device": device_id, "client": proposer.client, "recipient": peer,
+                       "repository": binding["repository"], "archive_id": archive_id,
+                       "manifest_sha256": binding["manifest_sha256"], "days": days, **profile,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            result, _ = store.submit(kind="runner", software="archive-share-" + archive_id[:12] + "-" + recipient,
+                                     device=device_id, owner=owner, proposer=proposer, payload=payload,
+                                     summary=render_summary(payload), expires=expires.timestamp())
+            return receipt(result)
+        return run("repository.request-archive-share", device_id, work, write=True)
+
+    def archive_shares(device_id):
+        return lab_call("repository.archive-shares", device_id, "repository_archive_shares")
+
+    def archive_unshare(device_id, archive_id, recipient):
+        def work(owner):
+            client = ctx.proposer.client
+            # Removing access never needs the peer to be active: a revoked recipient's share can still be ended.
+            peer = clients.active_id(recipient, include_revoked=True) if hasattr(clients, "active_id") else None
+            if peer is None:
+                raise RequestError("archive_share_recipient_invalid")
+            rows = broker.runner("repository_archive_shares", {"client": client})["shares"]
+            match = [row["manifest_sha256"] for row in rows
+                     if row["manifest_sha256"][:32] == archive_id and row["recipient"] == peer]
+            if len(match) != 1:
+                raise RequestError("archive_share_not_found")
+            return broker.runner("repository_archive_unshare", {"client": client, "archive": match[0], "recipient": peer})
+        return run("repository.archive-unshare", device_id, work, write=True)
+
     # Treat these as public API contracts. New operations extend discovery
     # without changing either tool signature or exposing the registered MCP tool table.
     operations = (
@@ -818,6 +856,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayCredentialPurpose, deckplay_credential_status),
         capabilities.Operation("repository.request-deckplay-credential", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayCredentialRequest, request_deckplay_credential),
+        *((capabilities.Operation("repository.request-archive-share", 1, "YELLOW", "workspace.propose",
+                                  capabilities.ArchiveShareRequest, request_archive_share),
+           capabilities.Operation("repository.archive-shares", 1, "GREEN", "workspace.propose",
+                                  capabilities.EmptyInput, archive_shares),
+           capabilities.Operation("repository.archive-unshare", 1, "GREEN", "workspace.propose",
+                                  capabilities.ArchiveUnshareInput, archive_unshare)) if archive_store is not None else ()),
     )
 
     capabilities.register(server, operations=operations, run=run, bearer=bearer, router=router)

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from stynpilot.identity import TokenDenied
 from stynpilot.requests import RequestStore
 from stynpilot.server.clients import EnrolledClients, RevocationFile
+from stynpilot.broker.proof import render_summary
 from stynpilot.server.router import LocalOwnership, ReadRouter
 
 try:
@@ -99,6 +100,16 @@ class FakeBroker:
             return {"ok": True}
         if call == "run":
             return {"job_id": "a" * 32, "argv": ["/usr/bin/git"], "limits": {}}
+        if call == "repository_target":
+            return {"origin": "https://gitlab.com/fixture/private.git", "authorization_profile": "d" * 64}
+        if call == "repository_archive_shares":
+            if set(args) != {"client"}:
+                raise Refused("repository_grant_invalid")
+            return {"shares": [dict(row) for row in getattr(self, "shares", []) if args["client"] in (row["sharer"], row["recipient"])]}
+        if call == "repository_archive_unshare":
+            if set(args) != {"client", "archive", "recipient"}:
+                raise Refused("repository_grant_invalid")
+            return {"ok": True, "removed": True, "recipient": args["recipient"]}
         if call == "gitlab_service_status":            # same exact-keys rule as the installer's _repository_call
             if set(args) != {"purpose"}:
                 raise Refused("repository_grant_invalid")
@@ -245,6 +256,80 @@ class RunnerToolTests(unittest.TestCase):
             self.assertFalse(pending["approved_by_ai"])
             payload = self.store.payload(pending["request_id"])
             self.assertEqual((payload["purpose"], payload["generation"], payload["client"]), ("intake", 4, "claude-connector"))
+
+    def share_server(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        manifest = "ab" * 32
+        archives = Mock()
+        archives.inspect.side_effect = lambda method, client, *args: method(client, *args)
+
+        def binding(client, archive_id):
+            if client != "chatgpt-connector" or archive_id != manifest[:32]:
+                raise RuntimeError("archive_not_found")
+            return {"manifest_sha256": manifest, "repository": "deckplay-gitlab"}
+        archives.share_binding.side_effect = binding
+        server = create_server(router=self.router, resource_url=AUDIENCE, allowed_hosts=["ryzen.example.test"],
+                               propose=dict(clients=self.clients, store=self.store, approval_url="https://ryzen.example.test/app",
+                                            clock=lambda: self.now[0]),
+                               runner=dict(broker=self.broker, projects_dir=str(self.projects), clock=lambda: self.now[0],
+                                           limiter=self.limiter, lab_probe=self.lab_probe, inference_readiness_probe=self.readiness,
+                                           inference_worker_lease=nullcontext, archive_store=archives))
+        return server, manifest
+
+    def test_archive_share_is_a_yellow_request_naming_the_exact_archive_and_recipient(self):
+        self.server, manifest = self.share_server()
+
+        def invoke(operation, arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        ops = {op["name"]: op for op in self.call("stynpilot_capabilities", self.d(), "readonly")["result"]["operations"]}
+        self.assertEqual((ops["repository.request-archive-share"]["permission"], ops["repository.archive-shares"]["permission"],
+                          ops["repository.archive-unshare"]["permission"]), ("YELLOW", "GREEN", "GREEN"))
+        pending = invoke("repository.request-archive-share", {"archive_id": manifest[:32], "recipient": "claude", "days": 7})
+        self.assertTrue(pending["ok"], pending)
+        result = pending["result"]
+        self.assertEqual(result["state"], "pending")
+        self.assertFalse(result["approved_by_ai"])
+        self.assertIn("/approve/", result["owner_approval_url"])
+        payload = self.store.payload(result["request_id"])
+        self.assertEqual({k: payload[k] for k in ("action", "name", "client", "recipient", "repository", "archive_id",
+                                                   "manifest_sha256", "days", "origin", "authorization_profile")},
+                         {"action": "repository_archive_share", "name": "archive-share", "client": "chatgpt-connector",
+                          "recipient": "claude-connector", "repository": "deckplay-gitlab", "archive_id": manifest[:32],
+                          "manifest_sha256": manifest, "days": 7, "origin": "https://gitlab.com/fixture/private.git",
+                          "authorization_profile": "d" * 64})
+        summary = " ".join(self.store.status(result["request_id"], owner=OWNER, device=DEVICE).get("summary", []))
+        self.assertIn("claude-connector", summary + json.dumps(render_summary(payload)))
+        for arguments, code in (({"archive_id": manifest[:32], "recipient": "chatgpt", "days": 7}, "archive_share_recipient_invalid"),
+                                ({"archive_id": manifest[:32], "recipient": "nobody", "days": 7}, "archive_share_recipient_invalid"),
+                                ({"archive_id": manifest[:32], "recipient": "claude", "days": 31}, "capability_arguments_invalid"),
+                                ({"archive_id": manifest[:32], "recipient": "claude", "days": 7, "client": "x"},
+                                 "capability_arguments_invalid")):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(invoke("repository.request-archive-share", arguments)["error"], code)
+        self.assertFalse(invoke("repository.request-archive-share",
+                                {"archive_id": manifest[:32], "recipient": "chatgpt", "days": 7}, "claude")["ok"])
+        self.assertFalse(invoke("repository.request-archive-share",
+                                {"archive_id": manifest[:32], "recipient": "claude", "days": 7}, "readonly")["ok"])
+
+    def test_archive_shares_list_and_unshare_resolve_the_exact_manifest(self):
+        self.server, manifest = self.share_server()
+
+        def invoke(operation, arguments, token="claude"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        self.broker.shares = [{"manifest_sha256": manifest, "sharer": "chatgpt-connector", "recipient": "claude-connector",
+                               "repository": "deckplay-gitlab", "expires": 1}]
+        self.broker.calls.clear()
+        self.assertEqual(invoke("repository.archive-shares", {})["result"]["shares"][0]["sharer"], "chatgpt-connector")
+        self.assertEqual(self.broker.calls[-1], ("repository_archive_shares", {"client": "claude-connector"}))
+        done = invoke("repository.archive-unshare", {"archive_id": manifest[:32], "recipient": "claude"})
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(self.broker.calls[-1], ("repository_archive_unshare", {"client": "claude-connector",
+                                                                               "archive": manifest, "recipient": "claude-connector"}))
+        self.assertEqual(invoke("repository.archive-unshare", {"archive_id": "c" * 32, "recipient": "claude"})["error"],
+                         "archive_share_not_found")
+        self.assertFalse(invoke("repository.archive-unshare", {"archive_id": manifest[:32], "recipient": "claude"},
+                                "readonly")["ok"])
 
     def test_existing_http_client_discovers_an_added_operation_with_same_tool_catalog(self):
         from contextlib import AsyncExitStack

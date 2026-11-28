@@ -24,6 +24,12 @@ from .. import repo_archive, repo_git, vault
 from . import gitlab_service
 
 ACTIONS = frozenset({"repository_authorize", "repository_revoke", "repository_suspend", "repository_resume"})
+# Owner-approved, read-only sharing of one private archive with one other AI client. Kept in its own file so builds
+# without sharing ignore it and keep the archive visible only to the client that captured it (fail closed on rollback).
+SHARE = "repository_archive_share"
+SHARE_FILE = "archive-shares.json"
+MAX_SHARES = 64
+_DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 OPERATIONS = ("read", "fetch")
 _ID = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
 _REQUEST = re.compile(r"[a-f0-9]{64}\Z")
@@ -495,14 +501,110 @@ class Store:
             _, row, target = self._grant(state, client, repository, operation)
             return consumer((target["provider"], target["origin"]), self._credential(state, row, target))
 
-    def archive_read(self, client, repository, profile, source):
+    def archive_read(self, client, repository, profile, source, archive=None, owner=None):
+        """May ``client`` read an archive of ``repository``? Its own archive needs its own active read grant. Another
+        client's archive (``owner``) needs an unexpired owner-approved share of that exact manifest AND the sharer's
+        own active read grant, so revoking, suspending or expiring the sharer's access ends every share of it."""
         try:
             with self._state() as state:
-                _, _, target = self._grant(state, client, repository, "read")
+                reader = client
+                if owner is not None and owner != client:
+                    if not _valid(_DIGEST, archive) or not _valid(_CLIENT, owner):
+                        return {"allowed": False}
+                    row = self._shares().get(archive, {}).get(client)
+                    if (type(row) is not dict or row.get("sharer") != owner or row.get("repository") != repository
+                            or row.get("expires", 0) <= int(self.clock())):
+                        return {"allowed": False}
+                    reader = owner
+                _, _, target = self._grant(state, reader, repository, "read")
                 return {"allowed": (profile == self.describe(repository)["authorization_profile"]
                                     and source == {"provider": target["provider"], "url": target["origin"]})}
         except AuthorizationError:
             return {"allowed": False}
+
+    # -- read-only archive sharing ------------------------------------------------------------------------------
+    def _shares(self):
+        """Caller holds the state lock. {manifest_sha256: {recipient: row}}, expired rows dropped."""
+        try:
+            data = json.loads(vault._read_private(self.root / SHARE_FILE, MAX_STATE))
+        except FileNotFoundError:
+            return {}
+        if type(data) is not dict or set(data) != {"shares"} or type(data["shares"]) is not dict:
+            raise AuthorizationError("repository_state_untrusted")
+        now, shares, count = int(self.clock()), {}, 0
+        for archive, rows in data["shares"].items():
+            if not _valid(_DIGEST, archive) or type(rows) is not dict:
+                raise AuthorizationError("repository_state_untrusted")
+            for recipient, row in rows.items():
+                if (not _valid(_CLIENT, recipient) or type(row) is not dict
+                        or set(row) != {"sharer", "repository", "expires", "request"}
+                        or not _valid(_CLIENT, row["sharer"]) or row["sharer"] == recipient
+                        or type(row["expires"]) is not int or not _valid(_REQUEST, row["request"])):
+                    raise AuthorizationError("repository_state_untrusted")
+                self.target(row["repository"])
+                count += 1
+                if row["expires"] > now:
+                    shares.setdefault(archive, {})[recipient] = row
+        if count > MAX_SHARES:
+            raise AuthorizationError("repository_state_untrusted")
+        return shares
+
+    def _save_shares(self, shares):
+        data = json.dumps({"shares": shares}, sort_keys=True).encode()
+        if len(data) > MAX_STATE:
+            raise AuthorizationError("repository_grant_limit")
+        vault._write_atomic(self.root, SHARE_FILE, data)
+
+    def validate_share(self, sharer, recipient, repository, archive, days):
+        if (not _valid(_CLIENT, sharer) or not _valid(_CLIENT, recipient) or sharer == recipient
+                or not _valid(_DIGEST, archive) or type(days) is not int or not 1 <= days <= 30):
+            raise AuthorizationError("repository_grant_invalid")
+        self.target(repository)
+
+    def share(self, sharer, recipient, repository, archive, days, rid):
+        """Owner-approved. The share never outlives the sharer's current read grant."""
+        self.validate_share(sharer, recipient, repository, archive, days)
+        if not _valid(_REQUEST, rid):
+            raise AuthorizationError("repository_grant_invalid")
+        with self._state() as state:
+            _, grant, _ = self._grant(state, sharer, repository, "read")
+            shares = self._shares()
+            if sum(len(rows) for rows in shares.values()) >= MAX_SHARES and recipient not in shares.get(archive, {}):
+                raise AuthorizationError("repository_grant_limit")
+            expires = min(int(self.clock()) + 86400 * days, grant["expires"])
+            shares.setdefault(archive, {})[recipient] = {"sharer": sharer, "repository": repository,
+                                                         "expires": expires, "request": rid}
+            self._save_shares(shares)
+            return {"ok": True, "action": SHARE, "repository": repository, "recipient": recipient,
+                    "expires": expires, "state": "done"}
+
+    def unshare(self, client, archive, recipient):
+        """GREEN: the sharer or the recipient may end a share at any time (it only removes access)."""
+        if not _valid(_CLIENT, client) or not _valid(_CLIENT, recipient) or not _valid(_DIGEST, archive):
+            raise AuthorizationError("repository_grant_invalid")
+        with self._state():
+            shares = self._shares()
+            row = shares.get(archive, {}).get(recipient)
+            if row is None or client not in (row["sharer"], recipient):
+                raise AuthorizationError("archive_share_not_found")
+            del shares[archive][recipient]
+            if not shares[archive]:
+                del shares[archive]
+            self._save_shares(shares)
+            return {"ok": True, "removed": True, "recipient": recipient}
+
+    def shares_of(self, client):
+        """Shares this client made or received; manifest digests, peers and expiry only."""
+        if not _valid(_CLIENT, client):
+            raise AuthorizationError("repository_grant_invalid")
+        with self._state():
+            rows = []
+            for archive, recipients in sorted(self._shares().items()):
+                for recipient, row in sorted(recipients.items()):
+                    if client in (row["sharer"], recipient):
+                        rows.append({"manifest_sha256": archive, "sharer": row["sharer"], "recipient": recipient,
+                                     "repository": row["repository"], "expires": row["expires"]})
+            return {"shares": rows}
 
     def begin_fetch(self, client, repository, *, seconds):
         """Release the grant store lock before starting network IO."""

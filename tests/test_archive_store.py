@@ -102,8 +102,8 @@ class StoreTests(unittest.TestCase):
         access = {"repository": "project", "authorization_profile": "e" * 64}
         source = {"provider": "github", "url": "https://github.com/fixture/archive.git"}
         allowed = True
-        def authorizer(client, registered, origin):
-            return allowed and client == "scope.chatgpt" and registered == access and origin == source
+        def authorizer(client, registered, origin, **share):
+            return allowed and not share and client == "scope.chatgpt" and registered == access and origin == source
 
         store = archive_store.Store(self.store.path, private_read=authorizer)
         adopted = store.adopt_stream(BytesIO(encoded), client="scope.chatgpt", repository_access=access, **binding)
@@ -119,6 +119,68 @@ class StoreTests(unittest.TestCase):
         with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_not_found"):
             store.history("scope.chatgpt", adopted["archive_id"], self.new)
         self.assertTrue((store.path / adopted["archive_id"] / "archive" / "source.bundle").is_file())
+
+    def test_shared_private_archive_is_read_only_and_rechecked_through_the_share(self):
+        raw = (self.archive / "manifest.json").read_bytes()
+        encoded = len(raw).to_bytes(4, "big") + raw + (self.archive / "source.bundle").read_bytes()
+        binding = {key: value for key, value in self.binding.items() if key != "clients"}
+        access = {"repository": "project", "authorization_profile": "e" * 64}
+        source = {"provider": "github", "url": "https://github.com/fixture/archive.git"}
+        shared, calls = {"scope.claude"}, []
+
+        def authorizer(client, registered, origin, **share):
+            calls.append((client, share))
+            if registered != access or origin != source:
+                return False
+            if client == "scope.chatgpt":
+                return share == {}
+            return client in shared and share == {"archive": binding["manifest_sha256"], "owner": "scope.chatgpt"}
+
+        store = archive_store.Store(self.store.path, private_read=authorizer)
+        adopted = store.adopt_stream(BytesIO(encoded), client="scope.chatgpt", repository_access=access, **binding)
+        archive_id = adopted["archive_id"]
+        self.assertEqual(store.list("scope.chatgpt")["archives"], [adopted])
+        self.assertEqual(store.list("scope.claude")["archives"],
+                         [{**adopted, "shared_by": "scope.chatgpt", "read_only": True}])
+        self.assertEqual(store.list("scope.other")["archives"], [])
+        # read routes work for the recipient and every inspection re-asks the installer with the share binding
+        calls.clear()
+        self.assertTrue(store.inspect(store.history, "scope.claude", archive_id, self.new)["items"])
+        self.assertEqual([c for c in calls if c[0] == "scope.claude"][-1][1]["owner"], "scope.chatgpt")
+        self.assertGreaterEqual(len([c for c in calls if c[0] == "scope.claude"]), 2)
+        self.assertEqual(store.inspect(store.file, "scope.claude", archive_id, self.new, "README")["text"], "new\n")
+        store.inspect(store.refs, "scope.claude", archive_id)
+        store.inspect(store.tree, "scope.claude", archive_id, self.new)
+        # owner-only: checkout preview, export and new shares
+        with patch.object(archive_store, "_DECKPLAY_SOURCE", adopted["source"]):
+            with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_not_found"):
+                store.deckplay_checkout_preview("scope.claude", archive_id, "refs/heads/main", self.new)
+            with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_not_found"):
+                with store._deckplay_transfer_bundle("scope.claude", archive_id, "refs/heads/main", self.new):
+                    pass
+            self.assertEqual(store.deckplay_checkout_preview("scope.chatgpt", archive_id, "refs/heads/main",
+                                                             self.new)["archive_id"], archive_id)
+        with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_not_found"):
+            store.share_binding("scope.claude", archive_id)
+        self.assertEqual(store.share_binding("scope.chatgpt", archive_id),
+                         {"manifest_sha256": binding["manifest_sha256"], "repository": "project"})
+        # a share that ends mid-inspection is refused; then the archive disappears for the recipient only
+        flips = iter([True, False])
+        with patch.object(store, "private_read", side_effect=lambda c, a, o, **sh: next(flips)):
+            with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_read_authorization_changed"):
+                store.inspect(store.history, "scope.claude", archive_id, self.new)
+        shared.clear()
+        self.assertEqual(store.list("scope.claude")["archives"], [])
+        with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_not_found"):
+            store.file("scope.claude", archive_id, self.new, "README")
+        self.assertEqual(store.list("scope.chatgpt")["archives"], [adopted])
+        # a store without the installer check (the root helper) never shows shared archives
+        self.assertEqual(archive_store.Store(self.store.path).list("scope.claude")["archives"], [])
+
+    def test_public_archive_cannot_be_shared(self):
+        adopted = self.store.adopt(self.archive, **self.binding)
+        with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_share_not_private"):
+            self.store.share_binding("scope.chatgpt", adopted["archive_id"])
 
     def _publication_fixture(self, directory):
         directory.mkdir()

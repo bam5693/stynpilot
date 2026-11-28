@@ -240,20 +240,28 @@ class Store:
         try:
             self._private_checks.scopes = []
             result = method(client, *args)
-            if any(not self.private_read(client, access, source) for access, source in self._private_checks.scopes):
+            if any(not self.private_read(client, access, source, **shared)
+                   for access, source, shared in self._private_checks.scopes):
                 raise git.ArchiveError("archive_read_authorization_changed")
             return result
         finally:
             del self._private_checks.scopes
             self._slots.release()
 
-    def _visible(self, entry, client):
+    def _visible(self, entry, client, *, owner_only=False):
         row = json.loads(vault._read_private(entry / "grant.json", 4096))
         if type(row) is not dict:
             return None
+        shared = {}
         if "repository_access" in row:
-            if set(row) != {"repository_access", "private_client", "manifest_sha256"} or row["private_client"] != client:
+            if set(row) != {"repository_access", "private_client", "manifest_sha256"}:
                 return None
+            if row["private_client"] != client:
+                # Another client's private archive: only through an owner-approved, read-only share that the
+                # installer re-checks on every inspection. Checkout and export stay with the capturing client.
+                if owner_only or type(row["private_client"]) is not str:
+                    return None
+                shared = {"archive": row["manifest_sha256"], "owner": row["private_client"]}
         elif type(row.get("clients")) is not list or client not in row["clients"]:
             return None
         manifest = entry / "archive" / "manifest.json"
@@ -265,26 +273,40 @@ class Store:
         if "repository_access" in row:
             access = row["repository_access"]
             _check_repository_access(access)
-            if self.private_read is None or not self.private_read(client, access, receipt["source"]):
+            if self.private_read is None or not self.private_read(client, access, receipt["source"], **shared):
                 return None
             if hasattr(self._private_checks, "scopes"):
-                self._private_checks.scopes.append((access, receipt["source"]))
+                self._private_checks.scopes.append((access, receipt["source"], shared))
+        if shared:
+            receipt = {**receipt, "shared_by": shared["owner"]}
         return receipt
 
     def list(self, client):
         with self._locked() as ready:
             if not ready:
                 return {"archives": []}
-            return {"archives": [{"archive_id": entry.name, **_public(row)} for entry in self._inventory()
-                                 if (row := self._visible(entry, client)) is not None]}
+            return {"archives": [{"archive_id": entry.name, **_public(row),
+                                  **({"shared_by": row["shared_by"], "read_only": True} if "shared_by" in row else {})}
+                                 for entry in self._inventory() if (row := self._visible(entry, client)) is not None]}
 
-    def _lookup(self, archive_id, client):
+    def share_binding(self, client, archive_id):
+        """For a sharing request: the exact manifest and repository of a private archive THIS client captured."""
+        with self._locked() as ready:
+            if not ready:
+                raise git.ArchiveError("archive_not_found")
+            bare, receipt = self._lookup(archive_id, client, owner_only=True)
+            row = json.loads(vault._read_private(self.path / archive_id / "grant.json", 4096))
+            if "repository_access" not in row:
+                raise git.ArchiveError("archive_share_not_private")
+            return {"manifest_sha256": row["manifest_sha256"], "repository": row["repository_access"]["repository"]}
+
+    def _lookup(self, archive_id, client, *, owner_only=False):
         if type(archive_id) is not str or not _ARCHIVE.fullmatch(archive_id):
             raise git.ArchiveError("archive_not_found")
         entry = self.path / archive_id
         try:
             _private_dir(entry)
-            receipt = self._visible(entry, client)
+            receipt = self._visible(entry, client, owner_only=owner_only)
         except FileNotFoundError:
             receipt = None
         if receipt is None:
@@ -297,7 +319,7 @@ class Store:
 
     def _deckplay_checkout_binding(self, client, archive_id, ref, commit):
         # Caller holds the store lock. Never accept a path or origin from MCP.
-        bare, receipt = self._lookup(archive_id, client)
+        bare, receipt = self._lookup(archive_id, client, owner_only=True)
         if receipt["source"] != _DECKPLAY_SOURCE:
             raise git.ArchiveError("archive_checkout_source_mismatch")
         if (type(ref) is not str or not ref.startswith("refs/heads/")

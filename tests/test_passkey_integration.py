@@ -624,6 +624,63 @@ class PasskeyAdministration(unittest.TestCase, Enrolling):
                     proof_for(phone, again, challenge, flags=0x01), challenge)
         self.assertNotIn(("enroll", self.jobs.projects_dir + "/app"), self.jobs.calls)
 
+    def share_fixture(self):
+        from unittest.mock import Mock
+        from stynpilot.broker import repository_auth as auth
+        import test_repository_auth as tra
+        provider = tra.FakeGitLab()
+        (self.tmp / "repo-state").mkdir(mode=0o700)
+        clock = [time.time()]
+        repos = auth.Store(self.tmp / "repo-state", {"fixture": tra.TARGET}, provider=auth.GitLab(provider),
+                           clock=lambda: clock[0])
+        repos.apply("repository_authorize", "chatgpt-connector", "fixture", ["read"], 2, tra.REQUEST)
+        repos.connect(tra.REQUEST, False)
+        clock[0] += 6
+        provider.ready = True
+        self.assertEqual(repos.connect(tra.REQUEST, True), {"state": "connected"})
+        self.executor.repositories = repos
+        self.executor._install_private_floor = Mock()
+        manifest = "ab" * 32
+        payload = {"kind": "runner", "action": "repository_archive_share", "name": "archive-share", "owner": OWNER,
+                   "device": DEVICE, "client": "chatgpt-connector", "recipient": "claude-connector",
+                   "repository": "fixture", "archive_id": manifest[:32], "manifest_sha256": manifest, "days": 7,
+                   **repos.describe("fixture"),
+                   "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 1200))}
+        return repos, payload
+
+    def test_an_archive_share_needs_the_owners_passkey_and_exact_payload(self):
+        phone = self.enroll(self.pk)
+        repos, payload = self.share_fixture()
+        source = {"provider": "gitlab", "url": repos.describe("fixture")["origin"]}
+        profile = repos.describe("fixture")["authorization_profile"]
+        read = lambda: repos.archive_read("claude-connector", "fixture", profile, source,
+                                          archive=payload["manifest_sha256"], owner="chatgpt-connector")["allowed"]
+        challenge = self.executor.challenge(payload, "approve")["challenge"]
+        self.denied("repository_access_requires_passkey", self.executor.runner_admin, payload,
+                    self.proof(payload, challenge), challenge)                       # Auth0 alone never shares
+        self.assertFalse(read())
+        for change in ({"archive_id": "c" * 32}, {"recipient": "chatgpt-connector"}, {"days": 31},
+                       {"authorization_profile": "0" * 64}, {"extra": 1}):
+            bad = {**payload, **change}
+            with self.subTest(change=change), self.assertRaises(ExecutionDenied):
+                c = self.executor.challenge(bad, "approve")["challenge"]
+                self.executor.runner_admin(bad, proof_for(phone, bad, c), c)
+        self.assertFalse(read())
+        challenge = self.executor.challenge(payload, "approve")["challenge"]
+        result = self.executor.runner_admin(payload, proof_for(phone, payload, challenge), challenge)
+        self.assertEqual((result["action"], result["recipient"], result["state"]),
+                         ("repository_archive_share", "claude-connector", "done"))
+        self.executor._install_private_floor.assert_called_once()
+        self.assertTrue(read())
+        self.assertEqual(self.executor.runner_call("repository_archive_shares", {"client": "claude-connector"})["shares"][0]["sharer"],
+                         "chatgpt-connector")
+        self.assertTrue(self.executor.runner_call("repository_archive_unshare", {"client": "claude-connector",
+                        "archive": payload["manifest_sha256"], "recipient": "claude-connector"})["removed"])
+        self.assertFalse(read())
+        self.denied("repository_grant_invalid", self.executor.runner_call, "repository_archive_read",
+                    {"client": "claude-connector", "repository": "fixture", "profile": profile, "source": source,
+                     "archive": payload["manifest_sha256"]})                          # half a share binding is malformed
+
     def test_every_approval_path_goes_through_the_one_gate(self):
         """Install, rollback, upgrade, runner, passkey and deny each call ``_decide`` and nothing else checks owner proof."""
         import inspect

@@ -475,10 +475,12 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
                     diagnostics=Diagnostics(), system=SystemStatus(backup_dir=config.state_dir / "backups", vault=service.vault),
                     vault=service.vault, broker=broker)
         from . import archive_store, repo_archive
-        def private_archive_read(client, access, source):
+        def private_archive_read(client, access, source, **shared):
+            # shared = {"archive": manifest_sha256, "owner": capturing client} for another client's archive; the
+            # installer then requires an owner-approved share AND the owner's own active read grant.
             try:
                 return broker.runner("repository_archive_read", {"client": client, "repository": access["repository"],
-                                     "profile": access["authorization_profile"], "source": source}).get("allowed") is True
+                                     "profile": access["authorization_profile"], "source": source, **shared}).get("allowed") is True
             except Exception:
                 return False
 

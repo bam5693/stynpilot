@@ -167,6 +167,13 @@ def render_summary(payload):
                     "Approved operations %s for %d days." % (", ".join(payload["operations"]), payload["days"]),
                     handoff + " This approval never authorizes a push.",
                     "Private access persists a systemd startup guard that requires StyNpilot Dev34 or newer.", expires]
+        if payload.get("action") == "repository_archive_share":
+            return ["Let AI client %s read %s's private archive %s of %s." % (payload["recipient"], payload["client"],
+                                                                             payload["archive_id"], payload["origin"]),
+                    "Read-only for up to %d days, and never longer than %s's own read grant. It can list, read and compare "
+                    "this archive; it cannot check it out, export it, fetch or push." % (payload["days"], payload["client"]),
+                    "Either AI client can end the share at any time; revoking or suspending repository access ends it too.",
+                    "Private access persists a systemd startup guard that requires StyNpilot Dev34 or newer.", expires]
         if payload.get("action") == "repository_revoke":
             return ["Revoke %s's private repository grant for %s." % (payload["client"], payload["origin"]),
                     "This clears the local grant and credential. Existing archives and repository files stay in place.", expires]

@@ -471,7 +471,7 @@ class Executor:
                 raise ExecutionDenied("deckplay_checkout_requires_passkey")
             if payload.get("action") == "workspace_access":
                 raise ExecutionDenied("workspace_access_requires_passkey")
-            if payload.get("action") in repository_auth.ACTIONS | gitlab_service.ACTIONS:
+            if payload.get("action") in repository_auth.ACTIONS | gitlab_service.ACTIONS | {repository_auth.SHARE}:
                 raise ExecutionDenied("repository_access_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
@@ -750,6 +750,8 @@ class Executor:
             return self._check_service_payload(payload)
         if action in repository_auth.ACTIONS:
             return self._check_repository_payload(payload)
+        if action == repository_auth.SHARE:
+            return self._check_share_payload(payload)
         lab_request = action == "lab_enroll"
         if self.jobs is None and not lab_request:
             raise ExecutionDenied("runner_not_available")
@@ -889,6 +891,35 @@ class Executor:
             raise ExecutionDenied("repository_grant_decision_unavailable")
         return payload
 
+    _SHARE_KEYS = frozenset({"client", "recipient", "repository", "archive_id", "manifest_sha256", "days", "origin",
+                             "authorization_profile"})
+
+    def _check_share_payload(self, payload):
+        if self.repositories is None or self.passkeys is None:
+            raise ExecutionDenied("repository_authorization_unavailable")
+        if (set(payload) != self._RUNNER_KEYS | self._SHARE_KEYS or payload["owner"] != self.owner
+                or payload["device"] != self.device or payload["name"] != "archive-share"
+                or type(payload["archive_id"]) is not str or type(payload["manifest_sha256"]) is not str
+                or payload["archive_id"] != payload["manifest_sha256"][:32]):
+            raise ExecutionDenied("repository_grant_invalid")
+        try:
+            self.repositories.validate_share(payload["client"], payload["recipient"], payload["repository"],
+                                             payload["manifest_sha256"], payload["days"])
+            expected = self.repositories.describe(payload["repository"])
+        except repository_auth.AuthorizationError as error:
+            raise ExecutionDenied(error.code) from None
+        if any(payload[key] != value for key, value in expected.items()):
+            raise ExecutionDenied("repository_authorization_profile_changed")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("repository_grant_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("repository_grant_decision_unavailable")
+        return payload
+
     def runner_admin(self, payload, proof_token, challenge):
         """Execute owner-approved runner changes through the single proof gate."""
         if type(payload) is dict and payload.get("action") in gitlab_service.SECRET_ACTIONS:
@@ -901,7 +932,8 @@ class Executor:
         try:
             with fence:
                 self._check_payload(payload)
-                self._no_other_change(repository_action=payload["action"] in repository_auth.ACTIONS | gitlab_service.ACTIONS)
+                self._no_other_change(repository_action=payload["action"] in
+                                      repository_auth.ACTIONS | gitlab_service.ACTIONS | {repository_auth.SHARE})
                 rid = self._decide(payload, proof_token, challenge, "approve", "runner")
                 try:
                     result = self._runner_do(payload)
@@ -964,7 +996,7 @@ class Executor:
         if action == gitlab_service.REVOKE:
             return {"ok": True, "action": action,
                     **self.repositories.change_service(payload["purpose"], payload["generation"])}
-        if action in ("repository_authorize", "deckplay_checkout") or (
+        if action in ("repository_authorize", "deckplay_checkout", repository_auth.SHARE) or (
                 action == "workspace_access" and payload["workspace_clients"]):
             from .private_floor import FloorError
             try:
@@ -974,6 +1006,9 @@ class Executor:
         if action in repository_auth.ACTIONS:
             return self.repositories.apply(action, payload["client"], payload["repository"], payload["operations"],
                                            payload["days"], payload_hash(payload)[0])
+        if action == repository_auth.SHARE:
+            return self.repositories.share(payload["client"], payload["recipient"], payload["repository"],
+                                           payload["manifest_sha256"], payload["days"], payload_hash(payload)[0])
         if action == "lab_enroll":
             return self.lab.enroll(payload["client"])
         if action == "workspace_access":
@@ -1041,7 +1076,8 @@ class Executor:
         if call in archive_jobs.CALLS:
             return self._archive_call(call, args)
         if call in {"repository_target", "repository_grants", "repository_connect", "repository_probe",
-                    "repository_archive_read", "gitlab_service_status"}:
+                    "repository_archive_read", "gitlab_service_status", "repository_archive_shares",
+                    "repository_archive_unshare"}:
             return self._repository_call(call, args)
         if self.jobs is None:
             raise ExecutionDenied("runner_not_available")
@@ -1084,8 +1120,12 @@ class Executor:
                    "repository_grants": (self.repositories.status, ("client",)),
                    "repository_probe": (self.repositories.probe, ("client", "repository")),
                    "repository_archive_read": (self.repositories.archive_read, ("client", "repository", "profile", "source")),
+                   "repository_archive_shares": (self.repositories.shares_of, ("client",)),
+                   "repository_archive_unshare": (self.repositories.unshare, ("client", "archive", "recipient")),
                    "repository_connect": (self.repositories.connect, ("request_id", "poll"))}
         method, keys = methods[call]
+        if call == "repository_archive_read" and set(args) == set(keys) | {"archive", "owner"}:
+            keys = keys + ("archive", "owner")       # another client's archive: the share decides, read-only
         if set(args) != set(keys):
             raise ExecutionDenied("repository_grant_invalid")
         if call == "repository_connect" and not self._private_floor_ready():

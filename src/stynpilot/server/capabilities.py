@@ -55,6 +55,17 @@ class DeckPlayCredentialRequest(DeckPlayCredentialPurpose):
     action: Literal["enroll", "revoke"]
 
 
+class ArchiveShareRequest(EmptyInput):
+    archive_id: str = Field(pattern=r"^[a-f0-9]{32}$", min_length=32, max_length=32)
+    recipient: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$", max_length=64)
+    days: int = Field(ge=1, le=30)
+
+
+class ArchiveUnshareInput(EmptyInput):
+    archive_id: str = Field(pattern=r"^[a-f0-9]{32}$", min_length=32, max_length=32)
+    recipient: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$", max_length=64)
+
+
 @dataclass(frozen=True)
 class Operation:
     name: str

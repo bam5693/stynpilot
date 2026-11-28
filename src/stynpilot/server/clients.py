@@ -203,6 +203,13 @@ class EnrolledClients:
     def active(self, client_id):
         return client_id in self._clients and client_id not in self._revoked()
 
+    def active_id(self, name, *, include_revoked=False):
+        """The client_id of the enrolled (and, by default, unrevoked) client called ``name`` (e.g. "claude"), else None."""
+        for client_id, entry in self._clients.items():
+            if entry["name"] == name:
+                return client_id if include_revoked or self.active(client_id) else None
+        return None
+
     def proposer(self, who):
         """``who`` is a verified Authorization. Returns a Proposer or raises ClientDenied."""
         client = getattr(who, "client", None)

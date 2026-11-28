@@ -118,7 +118,8 @@ class ApprovalFlow:
                     "deckplay_checkout": "deckplay_checkout_requires_passkey",
                     "workspace_access": "workspace_access_requires_passkey",
                     "repo_credential": "repository_credential_requires_passkey"}.get(payload.get("action"))
-        if payload.get("action") in ("repository_authorize", "repository_revoke", "repository_suspend", "repository_resume"):
+        if payload.get("action") in ("repository_authorize", "repository_revoke", "repository_suspend", "repository_resume",
+                                     "repository_archive_share"):
             required = "repository_access_requires_passkey"
         if payload.get("action") in gitlab_service.ACTIONS:
             required = "repository_access_requires_passkey"

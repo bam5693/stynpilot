@@ -249,3 +249,106 @@ class RepositoryAuthTests(unittest.TestCase):
         path.chmod(0o600)
         with self.assertRaisesRegex(auth.AuthorizationError, "repository_provider_config_invalid"):
             auth.load_targets(path)
+
+
+MANIFEST = "ab" * 32
+SHARE_REQUEST = "e" * 64
+
+
+class ArchiveShareTests(unittest.TestCase):
+    """Owner-approved read-only sharing of one archive: bounded by the sharer's own live grant."""
+    setUp, reopen = RepositoryAuthTests.setUp, RepositoryAuthTests.reopen
+    grant, connect = RepositoryAuthTests.grant, RepositoryAuthTests.connect
+
+    def read(self, client, owner="chatgpt", archive=MANIFEST):
+        source = {"provider": "gitlab", "url": TARGET["origin"]}
+        return self.store.archive_read(client, "fixture", self.store.describe("fixture")["authorization_profile"],
+                                       source, archive=archive, owner=owner)["allowed"]
+
+    def test_share_requires_the_sharers_live_grant_and_ends_with_it(self):
+        with self.assertRaisesRegex(auth.AuthorizationError, "repository_grant_unavailable"):
+            self.store.share("chatgpt", "claude", "fixture", MANIFEST, 7, SHARE_REQUEST)
+        self.connect()
+        self.assertFalse(self.read("claude"))
+        done = self.store.share("chatgpt", "claude", "fixture", MANIFEST, 7, SHARE_REQUEST)
+        self.assertEqual((done["state"], done["recipient"]), ("done", "claude"))
+        self.assertLessEqual(done["expires"], self.now + 86400)      # capped by the sharer's 1-day grant
+        self.assertTrue(self.read("claude"))
+        # exact manifest, exact sharer, exact recipient
+        self.assertFalse(self.read("claude", archive="cd" * 32))
+        self.assertFalse(self.read("claude", owner="other"))
+        self.assertFalse(self.read("third"))
+        self.assertFalse(self.read("claude", archive="not-a-digest"))
+        # the share gives no grant of the recipient's own and no fetch
+        self.assertEqual(self.store.status("claude")["grants"], [])
+        with self.assertRaisesRegex(auth.AuthorizationError, "repository_grant_unavailable"):
+            self.store._grant(json.loads((self.root / "repository-authorization/grants.json").read_text()),
+                              "claude", "fixture", "read")
+        self.store = self.reopen()
+        self.assertTrue(self.read("claude"))                          # survives restart
+        self.store.apply("repository_suspend", "chatgpt", "", [], 0, REQUEST)
+        self.assertFalse(self.read("claude"))
+        self.store.apply("repository_resume", "chatgpt", "", [], 0, REQUEST)
+        self.assertTrue(self.read("claude"))
+        self.store.apply("repository_revoke", "chatgpt", "fixture", [], 0, REQUEST)
+        self.assertFalse(self.read("claude"))
+
+    def test_share_expires_and_either_peer_can_end_it(self):
+        self.connect()
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 1, SHARE_REQUEST)
+        listing = self.store.shares_of("claude")["shares"]
+        self.assertEqual(listing, [{"manifest_sha256": MANIFEST, "sharer": "chatgpt", "recipient": "claude",
+                                    "repository": "fixture", "expires": listing[0]["expires"]}])
+        self.assertEqual(self.store.shares_of("third"), {"shares": []})
+        with self.assertRaisesRegex(auth.AuthorizationError, "archive_share_not_found"):
+            self.store.unshare("third", MANIFEST, "claude")
+        self.assertTrue(self.store.unshare("claude", MANIFEST, "claude")["removed"])
+        self.assertFalse(self.read("claude"))
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 1, SHARE_REQUEST)
+        self.assertTrue(self.store.unshare("chatgpt", MANIFEST, "claude")["removed"])
+        self.assertEqual(self.store.shares_of("chatgpt"), {"shares": []})
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 1, SHARE_REQUEST)
+        self.now += 86400
+        self.assertFalse(self.read("claude"))
+        self.assertEqual(self.store.shares_of("claude"), {"shares": []})
+
+    def test_share_validation_limits_and_untrusted_state(self):
+        self.connect()
+        for args in (("chatgpt", "chatgpt", "fixture", MANIFEST, 1), ("chatgpt", "claude", "fixture", MANIFEST, 0),
+                     ("chatgpt", "claude", "fixture", MANIFEST, 31), ("chatgpt", "claude", "fixture", "AB" * 32, 1),
+                     ("chatgpt", "bad client!", "fixture", MANIFEST, 1), ("chatgpt", "claude", "fixture", MANIFEST, True)):
+            with self.subTest(args=args), self.assertRaises(auth.AuthorizationError):
+                self.store.share(*args, SHARE_REQUEST)
+        with self.assertRaises(auth.AuthorizationError):
+            self.store.share("chatgpt", "claude", "unknown", MANIFEST, 1, SHARE_REQUEST)
+        with self.assertRaises(auth.AuthorizationError):
+            self.store.share("chatgpt", "claude", "fixture", MANIFEST, 1, "short")
+        for n in range(auth.MAX_SHARES):
+            self.store.share("chatgpt", "peer%d" % n, "fixture", MANIFEST, 1, SHARE_REQUEST)
+        with self.assertRaisesRegex(auth.AuthorizationError, "repository_grant_limit"):
+            self.store.share("chatgpt", "one-more", "fixture", MANIFEST, 1, SHARE_REQUEST)
+        self.store.share("chatgpt", "peer0", "fixture", MANIFEST, 1, SHARE_REQUEST)       # renewal of an existing one
+        path = self.root / "repository-authorization" / auth.SHARE_FILE
+        data = json.loads(path.read_text())
+        data["shares"][MANIFEST]["peer0"]["sharer"] = "peer0"                              # a self-share is never valid
+        path.write_text(json.dumps(data))
+        self.assertFalse(self.read("peer1"))                                               # whole file distrusted
+        with self.assertRaisesRegex(auth.AuthorizationError, "repository_state_untrusted"):
+            self.store.shares_of("chatgpt")
+
+    def test_shares_are_never_in_root_backups(self):
+        self.connect()
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 1, SHARE_REQUEST)
+        Runs(self.root / "runs.sqlite3")
+        InstallLedger(self.root / "installs.sqlite3")
+        for name in backup.ROOT_TREES:
+            (self.root / name).mkdir(mode=0o700)
+        archive = self.root / "with-share.tar"
+        backup.make_backup(self.root, archive, kind="root")
+        _, contents = backup.read_backup(archive, expected_kind="root")
+        self.assertFalse(any(auth.SHARE_FILE in name for name in contents))
+
+    def test_own_archive_reads_are_unchanged(self):
+        self.connect()
+        self.assertTrue(self.read("chatgpt", owner="chatgpt"))
+        self.assertTrue(self.read("chatgpt", owner=None, archive=None))

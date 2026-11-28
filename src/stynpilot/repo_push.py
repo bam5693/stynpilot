@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -9,12 +10,42 @@ import subprocess
 import sys
 import tempfile
 
-from . import repo_git
+from . import repo_archive, repo_git
+from .broker import gitlab_service
 
 ZERO = "0" * 40
 
 
-def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIGIN):
+@dataclass(frozen=True)
+class DeckPlayPublication:
+    """Exact reviewed transplant and an advertised ref containing its parent."""
+
+    tree: str
+    parent: str
+    anchor_ref: str
+
+    def validate(self, branch, destination):
+        if (not re.fullmatch(r"(?:work|test)/stynpilot-[a-z0-9][a-z0-9_-]{0,47}", branch)
+                or not all(type(value) is str and repo_archive.OID.fullmatch(value) and value != ZERO
+                           for value in (self.tree, self.parent))
+                or type(self.anchor_ref) is not str or not self.anchor_ref.startswith("refs/heads/")
+                or not repo_archive._ref_name(self.anchor_ref) or self.anchor_ref == destination):
+            raise repo_git.WorkspaceError("deckplay_publication_binding_invalid")
+
+    def verify(self, git, commit, remote):
+        parent, tree = self.parent.encode("ascii"), self.tree.encode("ascii")
+        if (git("rev-list", "--parents", "-n", "1", commit).split() != [commit.encode("ascii"), parent]
+                or git("rev-parse", commit + "^{tree}").strip() != tree):
+            raise repo_git.WorkspaceError("deckplay_publication_provenance_changed")
+        changed = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", self.parent, commit).split(b"\0")
+        if any(path.startswith((b".github/", b".gitlab/")) or path in (b".gitlab-ci.yml", b".gitmodules") for path in changed):
+            raise repo_git.WorkspaceError("deckplay_publication_configuration_changed")
+        anchor = git("ls-remote", "--refs", "--", remote, self.anchor_ref).splitlines()
+        if anchor != [parent + b"\t" + self.anchor_ref.encode("ascii")]:
+            raise repo_git.WorkspaceError("deckplay_publication_anchor_changed")
+
+
+def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIGIN, deckplay=None):
     """Native Git validates ancestry and its receive-pack protocol checks old ref state."""
     repo_git.validate_push(branch, commit, expected)
     if not 0 < len(bundle) <= repo_git.BUNDLE_LIMIT:
@@ -22,6 +53,12 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
     if remote == repo_git.ORIGIN and not re.fullmatch(r"[A-Za-z0-9_]{20,255}", token):
         raise repo_git.WorkspaceError("git_push_credential_unavailable")
     ref = "refs/heads/" + branch
+    if remote == gitlab_service.ORIGIN:
+        if not isinstance(deckplay, DeckPlayPublication):
+            raise repo_git.WorkspaceError("deckplay_publication_binding_invalid")
+        gitlab_service.digest(token)
+    if deckplay is not None:
+        deckplay.validate(branch, ref)
     with tempfile.TemporaryDirectory(prefix="stynpilot-push-") as scratch:
         folder = Path(scratch)
         archive = folder / "checkout.bundle"
@@ -58,8 +95,9 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
         # repository. It has no workspace hooks, config, files or credentials.
         if git("rev-parse", "--verify", ref + "^{commit}").strip() != commit.encode("ascii"):
             raise repo_git.WorkspaceError("git_push_commit_mismatch")
-        if remote == repo_git.ORIGIN:
-            auth = base64.b64encode(("x-access-token:" + token).encode("ascii")).decode("ascii")
+        if remote in (repo_git.ORIGIN, gitlab_service.ORIGIN):
+            username = "x-access-token" if remote == repo_git.ORIGIN else "oauth2"
+            auth = base64.b64encode((username + ":" + token).encode("ascii")).decode("ascii")
             auth_config = folder / "auth.conf"
             fd = os.open(auth_config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="ascii") as config:
@@ -79,13 +117,16 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
             return object_id.decode("ascii")
 
         current = remote_head()
+        if deckplay is not None:
+            deckplay.verify(git, commit, remote)
         if current == commit:
             return
         if current != expected:
             raise repo_git.WorkspaceError("git_push_remote_changed")
         # The pre-push hook checks the actual push advertisement. Native push
         # then enforces fast-forward and receive-pack performs old-OID CAS.
-        git("-c", "core.hooksPath=" + str(hooks), "push", "--porcelain",
+        push_options = ("--push-option=ci.skip",) if remote == gitlab_service.ORIGIN else ()
+        git("-c", "core.hooksPath=" + str(hooks), "push", "--porcelain", *push_options,
             "--no-follow-tags", "--recurse-submodules=no", "--", remote, ref + ":" + ref)
         if remote_head() != commit:
             raise repo_git.WorkspaceError("git_push_outcome_unverified")

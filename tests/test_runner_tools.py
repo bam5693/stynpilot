@@ -126,18 +126,18 @@ class RunnerToolTests(unittest.TestCase):
         self.router, self.clients = router, clients
         self.server = RunnerToolTests.make_server(self)
 
-    def make_server(self):
+    def make_server(self, **runner_options):
         from contextlib import nullcontext
         return create_server(router=self.router, resource_url=AUDIENCE, allowed_hosts=["ryzen.example.test"],
                              propose=dict(clients=self.clients, store=self.store, approval_url="https://ryzen.example.test/app",
                                           clock=lambda: self.now[0]),
                              runner=dict(broker=self.broker, projects_dir=str(self.projects), clock=lambda: self.now[0],
                                          limiter=self.limiter, lab_probe=self.lab_probe, inference_readiness_probe=self.readiness,
-                                         inference_worker_lease=nullcontext))
+                                         inference_worker_lease=nullcontext, **runner_options))
 
     def call(self, name, arguments, token="chatgpt"):
         who = Tokens.valid[token]
-        marker = auth_context_var.set(AuthenticatedUser(AccessToken(token=token, client_id="x", scopes=sorted(who.scopes))))
+        marker = auth_context_var.set(AuthenticatedUser(AccessToken(token=token, client_id=who.client or "unidentified-client", scopes=sorted(who.scopes))))
         try:
             result = asyncio.run(self.server.call_tool(name, arguments))
         finally:
@@ -233,6 +233,39 @@ class RunnerToolTests(unittest.TestCase):
                     self.assertTrue((await tool("stynpilot_invoke", **args))["ok"])
                     self.assertEqual(await rpc("tools/list", {}), names)
         asyncio.run(exercise())
+
+    def test_packaged_board_uses_existing_grants_and_returns_redacted_results(self):
+        from stynpilot.board import Board, TOOLS
+
+        self.assertTrue(set(TOOLS).isdisjoint(t.name for t in asyncio.run(self.server.list_tools())))
+        board = Board(self.tmp / "state" / "task-board.sqlite3")
+        board.enroll_assistant("chatgpt-connector", "chatgpt", "chatgpt", ["stynpilot"], can_assign=True)
+        board.enroll_assistant("claude-connector", "claude", "claude", ["stynpilot"])
+        self.server = self.make_server(task_board=board)
+        self.assertTrue(set(TOOLS) <= {tool.name for tool in asyncio.run(self.server.list_tools())})
+        request = {"project": "stynpilot", "title": "Verify fixture", "assignee_client_id": "claude-connector"}
+        for token in ("readonly", "stranger"):
+            self.assertFalse(self.call("commander_task_create", request, token)["ok"])
+        self.assertFalse(self.call("commander_task_create", {**request, "project": "deckplay-hq"})["ok"])
+        created = self.call("commander_task_create", request)["result"]
+        self.assertIsNone(self.call("commander_task_claim", {})["result"])
+        claimed = self.call("commander_task_claim", {}, "claude")["result"]
+        lease = {"task_id": claimed["task_id"], "lease_id": claimed["lease_id"]}
+        self.assertEqual(claimed["task_id"], created["task_id"])
+        self.assertFalse(self.call("commander_task_progress", {**lease, "percent": 50})["ok"])
+        self.assertTrue(self.call("commander_task_progress", {**lease, "percent": 50}, "claude")["ok"])
+        finished = self.call("commander_task_finish", {**lease, "outcome": "done",
+                             "summary": "password=synthetic-fixture-value"}, "claude")
+        self.assertTrue(finished["ok"], finished)
+        query = {"project": "stynpilot", "include_finished": True}
+        result = self.call("commander_task_list", query)["result"][0]
+        self.assertNotIn("synthetic-fixture-value", result["result"])
+        self.assertEqual(result["result"], "password=[REDACTED:secret-assignment]")
+        with board._tx() as db:
+            db.execute("UPDATE tasks SET result=? WHERE task_id=?", ("password=synthetic-old-fixture", claimed["task_id"]))
+        self.assertNotIn("synthetic-old-fixture", self.call("commander_task_list", query)["result"][0]["result"])
+        self.clients.revoke("claude-connector")
+        self.assertFalse(self.call("commander_task_list", query, "claude")["ok"])
 
     # -- asking the owner --------------------------------------------------------------------------------
     def test_setup_and_authorization_requests_are_filed_for_the_owner_only(self):

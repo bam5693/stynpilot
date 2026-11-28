@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import time
 from dataclasses import dataclass
@@ -481,6 +482,15 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
             logging.getLogger("stynpilot.archive").warning("archive recovery held: %s", getattr(error, "code", type(error).__name__))
         runner_tools = dict(broker=broker, projects_dir=os.path.join(home, "StyNpilot-Projects"), vault=service.vault,
                             archive_store=archives)
+        # An existing private board is provisioned by the owner. The service
+        # never derives board grants from the general workspace or token grants.
+        board_path = state / "task-board.sqlite3"
+        if os.path.lexists(board_path):
+            from .board import Board
+            try:
+                runner_tools["task_board"] = Board(board_path)
+            except (OSError, ValueError, sqlite3.Error):
+                logging.getLogger("stynpilot.board").warning("private task board unavailable")
         service.mcp = (start_mcp or run.start)(router=router, public_host=config.mcp_public_host,
                                                port=config.mcp_port, propose=propose, diag=diag, runner=runner_tools)
     except Exception:

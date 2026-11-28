@@ -23,7 +23,7 @@ from pathlib import Path
 PROPOSE_SCOPE = "workspace.propose"
 REVIEW_SCOPE = "workspace.review"
 UNIDENTIFIED_CLIENT = "unidentified-client"
-KINDS = ("chatgpt", "claude", "local")
+KINDS = ("chatgpt", "claude", "codex", "local")
 _CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 

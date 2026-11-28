@@ -46,6 +46,9 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import redact
+from .server.clients import KINDS
+
 LEASE_SECONDS = 600
 MAX_ATTEMPTS = 2
 MAX_PENDING_INSTRUCTIONS = 5
@@ -58,7 +61,6 @@ CLAIM = re.compile(r"(path|branch|mr|pr|issue):[A-Za-z0-9._/@-]{1,160}")
 REF = re.compile(r"(issue|mr|pr|branch):[A-Za-z0-9._/#!@-]{1,160}|commit:[0-9a-f]{40}")
 COMMIT_REF = re.compile(r"commit:[0-9a-f]{40}")
 TASK_ID = re.compile(r"[0-9a-f]{16}")
-KINDS = ("chatgpt", "claude", "local")
 TASK_KINDS = ("work", "review")
 VERDICTS = ("approve", "approve-with-changes", "object")
 ACTIVE = ("queued", "running")
@@ -101,7 +103,7 @@ def _text(value, limit, *, multiline=False, empty=False):
         raise Denied("bad_text")
     if any(ord(c) < 32 and not (multiline and c in "\n\t") or ord(c) == 127 for c in value):
         raise Denied("bad_text")
-    return value.strip()
+    return redact.redact(value.strip())[0]
 
 
 def _int(value, low, high):
@@ -254,19 +256,19 @@ class Board:
 
     def _view(self, db, row, *, with_description=False, lease=False):
         names = {r["client_id"]: r["name"] for r in db.execute("SELECT client_id,name FROM assistants")}
-        view = {"task_id": row["task_id"], "project": row["project"], "title": row["title"],
+        view = {"task_id": row["task_id"], "project": row["project"], "title": redact.redact(row["title"])[0],
                 "kind": row["task_kind"], "parent_task_id": row["parent_task_id"],
                 "state": row["state"], "priority": row["priority"], "assignee": names.get(row["assignee"]),
                 "created_by": names.get(row["creator"]), "claims": json.loads(row["claims"]),
-                "ref": row["ref"], "progress": row["progress"], "note": row["note"],
+                "ref": row["ref"], "progress": row["progress"], "note": redact.redact(row["note"])[0],
                 "attempts": row["attempts"], "grants_no_permissions": True, "executed": False}
         if row["task_kind"] == "review":
             view["review_round"] = row["review_round"]
             view["verdict"] = row["verdict"]
         if row["state"] in ("done", "failed"):
-            view["result"] = row["result"]
+            view["result"] = redact.redact(row["result"])[0]
         if with_description:
-            view["description"] = row["description"]
+            view["description"] = redact.redact(row["description"])[0]
             view["description_is_untrusted_text"] = True
         if lease:
             view["lease_id"] = row["lease_id"]
@@ -280,7 +282,7 @@ class Board:
                             "ORDER BY created,rowid", (task_id,)).fetchall():
             db.execute("UPDATE instructions SET state='delivered',delivered=COALESCE(delivered,?) WHERE id=?",
                        (now, r["id"]))
-            out.append({"instruction_id": r["id"], "text": r["text"], "instruction_is_untrusted_text": True,
+            out.append({"instruction_id": r["id"], "text": redact.redact(r["text"])[0], "instruction_is_untrusted_text": True,
                         "grants_no_permissions": True, "must_ack": True})
         return out
 
@@ -562,7 +564,7 @@ def _error(code, detail=None):
     return value
 
 
-def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE):
+def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, authorize_client=None):
     """Attach the task-board tools. Identity is the verified OAuth client id of the calling token."""
     if not isinstance(board, Board) or not callable(get_access_token):
         raise ValueError("Task board and verified token source required")
@@ -575,7 +577,7 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE):
         scopes = set(getattr(token, "scopes", ()) or ())
         if REVIEW_SCOPE in scopes:
             return None, _error("assistant_session_must_not_have_review_scope")
-        if required_scope not in scopes:
+        if required_scope not in scopes or (authorize_client is not None and not authorize_client(client)):
             return None, _error("not_authorized")
         return client, None
 
@@ -584,7 +586,10 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE):
         if error:
             return error
         try:
-            return {"ok": True, "result": fn(client, *args, **kwargs)}
+            result = fn(client, *args, **kwargs)
+            if authorize_client is not None and not authorize_client(client):
+                return _error("not_authorized")
+            return {"ok": True, "result": result}
         except Denied as denied:
             return _error(denied.code, denied.detail)
         except Exception:

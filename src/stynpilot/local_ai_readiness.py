@@ -52,21 +52,26 @@ def number(raw):
     return int(raw)
 
 
+def _ceiling(raw):
+    return None if raw.strip() == b"max" else number(raw)
+
+
 def evaluate_limits(values):
-    high = number(values["memory.high"])
-    memory = number(values["memory.max"])
-    swap = number(values["memory.swap.max"])
-    tasks = number(values["pids.max"])
-    quota, period = map(number, values["cpu.max"].split())
+    high = _ceiling(values["memory.high"])
+    memory = _ceiling(values["memory.max"])
+    swap = _ceiling(values["memory.swap.max"])
+    tasks = _ceiling(values["pids.max"])
+    raw_quota, raw_period = values["cpu.max"].split()
+    quota, period = _ceiling(raw_quota), number(raw_period)
     current = number(values["memory.current"])
     if not period:
         raise ValueError("invalid CPU period")
     checks = {
-        "memory_high": 0 < high <= min(MAX_HIGH, memory),
-        "memory_max": 0 < memory <= MAX_MEMORY,
+        "memory_high": high is not None and memory is not None and 0 < high <= min(MAX_HIGH, memory),
+        "memory_max": memory is not None and 0 < memory <= MAX_MEMORY,
         "swap_disabled": swap == 0,
-        "cpu_quota": 0 < quota <= MAX_CPU * period,
-        "tasks_max": 0 < tasks <= MAX_TASKS,
+        "cpu_quota": quota is not None and 0 < quota <= MAX_CPU * period,
+        "tasks_max": tasks is not None and 0 < tasks <= MAX_TASKS,
     }
     return checks, {"memory_high_bytes": high, "memory_max_bytes": memory,
                     "memory_swap_max_bytes": swap, "memory_current_bytes": current,

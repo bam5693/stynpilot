@@ -41,6 +41,20 @@ class ContainmentTests(unittest.TestCase):
             self.data[path]=value
             self.assertFalse(self.report()["resource_checks_passed"],key)
             self.data[path]=original
+    def test_unbounded_controls_report_failed_checks_and_keep_other_evidence(self):
+        changes = {"memory.high": b"max", "memory.swap.max": b"max", "pids.max": b"max",
+                   "cpu.max": b"max 100000"}
+        for key, raw in changes.items():
+            self.data["/sys/fs/cgroup" + self.cg + "/" + key] = raw
+        result = self.report()
+        self.assertEqual(result["error"], "local_ai_containment_required")
+        for check in ("memory_high", "swap_disabled", "tasks_max", "cpu_quota"):
+            self.assertIs(result["checks"][check], False)
+        self.assertIsNone(result["limits"]["memory_high_bytes"])
+        self.assertTrue(result["checks"]["loopback_listener"])
+        self.assertTrue(result["checks"]["stable_unit"])
+        self.assertFalse(result["resource_checks_passed"])
+
     def test_wrong_identity_or_cgroup(self):
         self.data["/proc/123/cgroup"]=b"0::/unrelated"
         self.assertFalse(self.report()["resource_checks_passed"])

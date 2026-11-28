@@ -185,6 +185,12 @@ class DeckPlaySnapshotTests(unittest.TestCase):
     def test_reviewed_content_table_is_exact_and_bounded(self):
         table = deckplay_snapshot._REVIEWED_CONTENT
         self.assertEqual(len(table), 112)
+        totals = {}
+        for _, findings in table.values():
+            for kind, n in findings:
+                totals[kind] = totals.get(kind, 0) + n
+        # the reviewed ledger: 899 findings in 112 blobs (private plan reference/DECKPLAY_DEV37_CONTENT_REVIEW_20261128.md)
+        self.assertEqual(totals, {"random-string": 558, "secret-assignment": 330, "url-password": 7, "bearer": 4})
         hexdigest = re.compile(r"[0-9a-f]{64}")
         known = {"random-string", "secret-assignment", "url-password", "bearer"}
         for key, (blob, findings) in table.items():

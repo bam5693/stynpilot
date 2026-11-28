@@ -1,4 +1,10 @@
+import http.server
 import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import tempfile
 import threading
 import time
 import unittest
@@ -105,6 +111,73 @@ class LocalAITests(unittest.TestCase):
         response.status = 302
         with self.assertRaises(ai.LocalAIError):
             ai.infer(ai.request_body("test"),threading.Event())
+
+    def test_contained_transport_catalog_and_inference_use_the_same_unix_socket(self):
+        calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send_json(self, data):
+                payload = json.dumps(data).encode("ascii")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                calls.append((self.command, self.path))
+                self.send_json({"models": [{"model": ai.MODEL, "digest": ai.MODEL_MANIFEST_SHA256}]})
+
+            def do_POST(self):
+                calls.append((self.command, self.path))
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_json({"done": True, "model": ai.MODEL, "response": "socket fixture"})
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "proxy.sock"
+            with socketserver.UnixStreamServer(str(path), Handler) as server:
+                path.chmod(0o660)
+                worker = threading.Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    factory = ai._UnixHTTPConnection
+                    with (patch.object(ai, "CONTAINED_SOCKET", path),
+                          patch.object(ai, "_UnixHTTPConnection",
+                                       side_effect=lambda endpoint, _, timeout: factory(endpoint, os.getuid(), timeout))):
+                        self.assertTrue(ai.pinned_model_present(ai.model_catalog(contained=True)))
+                        self.assertEqual(ai.infer(ai.request_body("test"), threading.Event(), contained=True),
+                                         "socket fixture")
+                finally:
+                    server.shutdown()
+                    worker.join()
+        self.assertEqual(calls, [("GET", "/api/tags"), ("POST", "/api/generate")])
+
+    def test_contained_transport_refuses_symbolic_world_accessible_and_wrong_peer_sockets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "proxy.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(path))
+                listener.listen()
+                link = root / "link.sock"
+                link.symlink_to(path)
+                with self.assertRaisesRegex(ai.LocalAIError, "local_ai_socket_untrusted"):
+                    ai._UnixHTTPConnection(link, os.getuid(), 1).connect()
+                path.chmod(0o666)
+                with self.assertRaisesRegex(ai.LocalAIError, "local_ai_socket_untrusted"):
+                    ai._UnixHTTPConnection(path, os.getuid(), 1).connect()
+                path.chmod(0o660)
+                connection = ai._UnixHTTPConnection(path, os.getuid(), 1)
+                credential = ai.struct.pack("3i", 1, os.getuid() + 1, os.getgid())
+                with (patch.object(socket.socket, "getsockopt", return_value=credential),
+                      self.assertRaisesRegex(ai.LocalAIError, "local_ai_socket_untrusted")):
+                    connection.connect()
+                self.assertIsNone(connection.sock)
+                root.chmod(0o770)
+                with self.assertRaisesRegex(ai.LocalAIError, "local_ai_socket_untrusted"):
+                    ai._UnixHTTPConnection(path, os.getuid(), 1).connect()
 
     def test_durable_claim_required_before_transport(self):
         calls = []

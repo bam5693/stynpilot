@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import http.client
 import json
+from pathlib import Path
 import secrets
 import socket
+import stat
+import struct
 import threading
 import time
 from contextlib import ExitStack
@@ -19,6 +22,7 @@ MAX_JOBS = 8
 TTL = 600
 DEADLINE = 240
 AUTH_POLL = 0.5
+CONTAINED_SOCKET = Path("/run/stynpilot-ollama/ollama.sock")
 
 
 class LocalAIError(Exception):
@@ -57,8 +61,45 @@ def parse_reply(raw):
     return data["response"]
 
 
-def model_catalog():
-    conn = http.client.HTTPConnection("127.0.0.1", 11435, timeout=3)
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over a trusted local proxy socket. Verify the peer before writing."""
+
+    def __init__(self, path, uid, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+        self._uid = uid
+
+    def connect(self):
+        directory = self._path.parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != self._uid or directory.st_mode & 0o022:
+            raise LocalAIError("local_ai_socket_untrusted")
+        info = self._path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != self._uid or info.st_mode & 0o007:
+            raise LocalAIError("local_ai_socket_untrusted")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(str(self._path))
+            credential = struct.Struct("3i")
+            _, uid, _ = credential.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credential.size))
+            if uid != self._uid:
+                raise LocalAIError("local_ai_socket_untrusted")
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def _connect(timeout, contained):
+    if contained:
+        # A system-owned proxy can bridge to Ollama inside a separate network
+        # namespace. Accept only the fixed, independently provisioned socket.
+        return _UnixHTTPConnection(CONTAINED_SOCKET, 0, timeout)
+    return http.client.HTTPConnection("127.0.0.1", 11435, timeout=timeout)
+
+
+def model_catalog(*, contained=False):
+    conn = _connect(3, contained)
     try:
         conn.request("GET", "/api/tags")
         with conn.getresponse() as response:
@@ -82,9 +123,9 @@ def pinned_model_present(raw):
     return len(matches) == 1 and matches[0].get("digest") == MODEL_MANIFEST_SHA256
 
 
-def infer(body, stop):
+def infer(body, stop, *, contained=False):
     # Never accept an endpoint, model, headers, tools, or a command from a caller.
-    conn = http.client.HTTPConnection("127.0.0.1", 11435, timeout=5)
+    conn = _connect(5, contained)
     interrupted = threading.Event()
     try:
         if stop.is_set():

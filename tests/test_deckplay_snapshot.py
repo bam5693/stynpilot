@@ -1,6 +1,8 @@
 """Snapshot tests: archived history stays outside the working bundle."""
 import hashlib
 import json
+import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -159,6 +161,52 @@ class DeckPlaySnapshotTests(unittest.TestCase):
             self.assertEqual(deckplay_snapshot.content_refusal(blob, tree=tree, path="other.js"), "sensitive")
             self.assertEqual(deckplay_snapshot.content_refusal(blob + b"password=fixture\n", tree=tree, path=path),
                              "sensitive")
+
+    def test_reviewed_content_pin_needs_exact_tree_path_bytes_and_findings(self):
+        tree, path = "b" * 40, "src/fixture.js"
+        blob = b"const token=readToken();\nconst link='docs/reports/2026-11-28-a-long-reviewed-report-name.md';\n"
+        findings = redact.redact(blob.decode())[1]
+        self.assertEqual(findings, {"secret-assignment": 1, "random-string": 1})
+        pin = {hashlib.sha256(path.encode()).hexdigest(): (hashlib.sha256(blob).hexdigest(), tuple(sorted(findings.items())))}
+        with (patch.object(deckplay_snapshot, "_REVIEWED_TREE", tree),
+              patch.object(deckplay_snapshot, "_REVIEWED_CONTENT", pin)):
+            refuse = deckplay_snapshot.content_refusal
+            self.assertIsNone(refuse(blob, tree=tree, path=path))
+            self.assertEqual(refuse(blob, tree="c" * 40, path=path), "sensitive")
+            self.assertEqual(refuse(blob, tree=tree, path="src/other.js"), "sensitive")
+            self.assertEqual(refuse(blob, tree=tree), "sensitive")
+            self.assertEqual(refuse(blob.replace(b"readToken", b"readTokens"), tree=tree, path=path), "sensitive")
+            self.assertEqual(refuse(blob + b"password='hunter2-real'\n", tree=tree, path=path), "sensitive")
+            # a scanner that finds something the review did not see refuses the file again
+            with patch.object(deckplay_snapshot.redact, "redact", lambda text: (text, {"secret-assignment": 2, "random-string": 1})):
+                self.assertEqual(refuse(blob, tree=tree, path=path), "sensitive")
+            self.assertEqual(refuse(b"\0" + blob, tree=tree, path=path), "binary")
+
+    def test_reviewed_content_table_is_exact_and_bounded(self):
+        table = deckplay_snapshot._REVIEWED_CONTENT
+        self.assertEqual(len(table), 112)
+        hexdigest = re.compile(r"[0-9a-f]{64}")
+        known = {"random-string", "secret-assignment", "url-password", "bearer"}
+        for key, (blob, findings) in table.items():
+            self.assertTrue(hexdigest.fullmatch(key) and hexdigest.fullmatch(blob))
+            kinds = dict(findings)
+            self.assertEqual(len(kinds), len(findings))
+            self.assertLessEqual(set(kinds), known)
+            self.assertTrue(all(type(n) is int and n > 0 for n in kinds.values()))
+        # never a second route for a file another table already decides, and no private-key or token kinds at all
+        self.assertFalse(set(table) & (set(deckplay_snapshot._WORKFLOW_REFERENCES) | set(deckplay_snapshot._REPORT_REFERENCES)))
+        self.assertEqual(deckplay_snapshot.POLICY, "deckplay-clean-snapshot-v7")
+
+    @unittest.skipUnless(os.environ.get("STYNPILOT_DECKPLAY_SOURCE"), "set STYNPILOT_DECKPLAY_SOURCE to a Git dir with the pinned commit")
+    def test_pinned_real_source_has_no_remaining_holds(self):
+        # Acceptance on the real reviewed commit (not stored in this repository): every entry is admitted.
+        commit = "88c9825582af1302622c0ced5f6fc28d6b83f056"
+        bare = Path(os.environ["STYNPILOT_DECKPLAY_SOURCE"])
+        blocked =deckplay_snapshot._review(bare, commit, deckplay_snapshot.time.monotonic() + 120)
+        self.assertEqual(blocked["source_tree"], deckplay_snapshot._REVIEWED_TREE)
+        self.assertEqual(blocked["entry_count"], 399)
+        self.assertTrue(blocked["eligible"], blocked)
+        self.assertFalse(any(blocked["blocked"].values()), blocked["blocked"])
 
     def test_stage_publication_keeps_original_ancestry_out_of_the_working_copy(self):
         archive_id, commit = self.adopt()

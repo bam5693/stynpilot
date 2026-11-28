@@ -15,12 +15,13 @@ import tempfile
 import time
 
 from . import archive_store, redact, repo_archive as git
+from .deckplay_reviewed_content import REVIEWED_CONTENT as _REVIEWED_CONTENT
 
 MAX_ENTRIES = 2048
 MAX_TOTAL = 64 << 20
 MAX_BLOB = 4 << 20
 MAX_SECONDS = 60
-POLICY = "deckplay-clean-snapshot-v6"
+POLICY = "deckplay-clean-snapshot-v7"
 REF = "refs/heads/stynpilot-import"
 
 # Filename entropy false positives from the reviewed DeckPlay source tree.
@@ -201,9 +202,17 @@ def content_refusal(data, *, tree="", path=""):
         expected = {_ENV_REFERENCE_PATH: _ENV_REFERENCE_BLOB, _REJECTED_URL_FIXTURE_PATH: _REJECTED_URL_FIXTURE_BLOB}
         if expected.get(path) == hashlib.sha256(data).hexdigest():
             return None
+    if findings and tree == _REVIEWED_TREE and _reviewed_content(path, data, findings):
+        return None
     if findings and findings != {"random-string": _reviewed_reference(tree, path, data)}:
         return "sensitive"
     return None
+
+
+def _reviewed_content(path, data, findings):
+    # Exact: this path, these bytes, and exactly the findings that were reviewed one by one (deckplay_reviewed_content).
+    pin = _REVIEWED_CONTENT.get(hashlib.sha256(path.encode("utf-8")).hexdigest())
+    return pin is not None and pin[0] == hashlib.sha256(data).hexdigest() and dict(pin[1]) == findings
 
 
 def _remaining(deadline):

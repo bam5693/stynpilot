@@ -1,9 +1,11 @@
+import json
 import unittest
 from pathlib import Path
-from stynpilot import local_ai_readiness as ready
+from stynpilot import local_ai, local_ai_readiness as ready
 
 class ContainmentTests(unittest.TestCase):
     def setUp(self):
+        self.inventory = {"models": [{"model": local_ai.MODEL, "digest": local_ai.MODEL_MANIFEST_SHA256}]}
         self.uid = 1000
         self.cg = "/user.slice/user-1000.slice/user@1000.service/app.slice/" + ready.UNIT
         self.info = f"ActiveState=active\nMainPID=123\nControlGroup={self.cg}\nKillMode=control-group\n"
@@ -26,11 +28,22 @@ class ContainmentTests(unittest.TestCase):
         if len(value)>limit: raise ValueError("oversize")
         return value
     def report(self):
-        return ready.inspect(run=self.run_cmd,read=self.read,uid=self.uid)
+        return ready.inspect(run=self.run_cmd, read=self.read, uid=self.uid,
+                             inventory=lambda: json.dumps(self.inventory).encode())
     def test_ready_and_private_environment(self):
         r=self.report()
         self.assertTrue(r["resource_checks_passed"],r)
         self.assertNotIn("synthetic-secret",repr(r))
+    def test_model_manifest_pin_ignores_namesakes_and_refuses_ambiguity(self):
+        model = self.inventory["models"][0]
+        self.assertTrue(self.report()["model_pin_verified"])
+        self.inventory["models"].append(model.copy())
+        self.assertFalse(self.report()["model_pin_verified"])
+        self.inventory["models"].pop()
+        model["digest"] = "0" * 64
+        self.assertTrue(self.report()["resource_checks_passed"])
+        self.assertEqual(self.report()["error"], "local_ai_model_pin_mismatch")
+
     def test_missing_or_unbounded_limits(self):
         for key,value in (("memory.max",b"max"),("memory.high",b"max"),
                           ("cpu.max",b"max 100000"),("pids.max",b"max"),
@@ -83,6 +96,6 @@ class ContainmentTests(unittest.TestCase):
                 calls.append(1)
                 return old if len(calls)==1 else old.replace("123","124")
             return self.listener
-        self.assertFalse(ready.inspect(run=run,read=self.read,uid=self.uid)["resource_checks_passed"])
+        self.assertFalse(ready.inspect(run=run,read=self.read,uid=self.uid,inventory=lambda: b"{}")["resource_checks_passed"])
         del self.data["/proc/123/comm"]
         self.assertFalse(self.report()["resource_checks_passed"])

@@ -310,14 +310,17 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     readiness_probe = inference_readiness_probe or local_ai_readiness.inspect
 
     @server.tool(name="local_ai_readiness", title="Inspect fixed local AI resource controls", annotations=READ_ONLY,
-                 description="Read-only bounded evidence for the owner-managed Ollama service. Reports effective cgroup limits, process identity, fixed environment checks and listener. Not proof of model availability, egress isolation or recovery readiness.")
+                 description="Read-only bounded evidence for the owner-managed Ollama service. Reports effective cgroup limits, process identity, fixed environment checks, listener and installed model manifest match.")
     def inference_readiness(device_id: str) -> dict:
         return run("local_ai_readiness", device_id, lambda owner: readiness_probe(), write=False)
 
     def submit_inference(owner, device_id, prompt):
         caller = inference_caller(owner, device_id)
-        if readiness_probe().get("resource_checks_passed") is not True:
+        readiness = readiness_probe()
+        if readiness.get("resource_checks_passed") is not True:
             raise local_ai.LocalAIError("local_ai_containment_required")
+        if readiness.get("model_pin_verified") is not True:
+            raise local_ai.LocalAIError("local_ai_model_pin_mismatch")
         inference_caller(owner, device_id)
         # Keep the original verified bearer in this job's volatile closure
         # only while work is active; never persist or log it or send to Ollama.

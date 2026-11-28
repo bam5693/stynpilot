@@ -484,7 +484,8 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
             except Exception:
                 return False
 
-        archives = archive_store.Store(state / "repository-archives", private_read=private_archive_read)
+        archives = archive_store.Store(state / "repository-archives", private_read=private_archive_read,
+                                       revoked_clients=revocations.revoked)
         try:
             archives.reconcile()
         except (OSError, repo_archive.ArchiveError) as error:

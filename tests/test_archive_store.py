@@ -136,9 +136,12 @@ class StoreTests(unittest.TestCase):
                 return share == {}
             return client in shared and share == {"archive": binding["manifest_sha256"], "owner": "scope.chatgpt"}
 
-        store = archive_store.Store(self.store.path, private_read=authorizer)
+        revoked = set()
+        store = archive_store.Store(self.store.path, private_read=authorizer, revoked_clients=lambda: frozenset(revoked))
         adopted = store.adopt_stream(BytesIO(encoded), client="scope.chatgpt", repository_access=access, **binding)
         archive_id = adopted["archive_id"]
+        # without the owner-side revocation source a shared archive is never shown (fail closed)
+        self.assertEqual(archive_store.Store(self.store.path, private_read=authorizer).list("scope.claude")["archives"], [])
         self.assertEqual(store.list("scope.chatgpt")["archives"], [adopted])
         self.assertEqual(store.list("scope.claude")["archives"],
                          [{**adopted, "shared_by": "scope.chatgpt", "read_only": True}])
@@ -169,6 +172,10 @@ class StoreTests(unittest.TestCase):
         with patch.object(store, "private_read", side_effect=lambda c, a, o, **sh: next(flips)):
             with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_read_authorization_changed"):
                 store.inspect(store.history, "scope.claude", archive_id, self.new)
+        revoked.add("scope.chatgpt")                     # owner revokes the SHARER client globally
+        self.assertEqual(store.list("scope.claude")["archives"], [])
+        revoked.clear()
+        self.assertEqual(len(store.list("scope.claude")["archives"]), 1)
         shared.clear()
         self.assertEqual(store.list("scope.claude")["archives"], [])
         with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_not_found"):

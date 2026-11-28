@@ -98,8 +98,10 @@ def _page(items, offset, limit):
 class Store:
     """The only writer is the owner adoption command. MCP can inspect grants only."""
 
-    def __init__(self, path, *, private_read=None):
+    def __init__(self, path, *, private_read=None, revoked_clients=None):
         self.private_read = private_read
+        # Owner-side global AI-client revocations (callable -> set of client IDs). A revoked sharer's shares end at once.
+        self.revoked_clients = revoked_clients
         self.path = Path(path).absolute()
         self._slots = threading.BoundedSemaphore(2)
         self._private_checks = threading.local()
@@ -260,6 +262,8 @@ class Store:
                 # Another client's private archive: only through an owner-approved, read-only share that the
                 # installer re-checks on every inspection. Checkout and export stay with the capturing client.
                 if owner_only or type(row["private_client"]) is not str:
+                    return None
+                if self.revoked_clients is None or row["private_client"] in self.revoked_clients():
                     return None
                 shared = {"archive": row["manifest_sha256"], "owner": row["private_client"]}
         elif type(row.get("clients")) is not list or client not in row["clients"]:

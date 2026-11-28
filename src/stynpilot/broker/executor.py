@@ -59,7 +59,7 @@ from .. import backup, release, vault
 from . import apt
 from .. import runner as runner_policy
 from .jobs import JobError
-from . import archive_jobs, lab, repository_auth
+from . import archive_jobs, gitlab_service, lab, repository_auth
 from .selftest import clean_diagnostics
 from .passkeys import PasskeyError
 from .release_authority import AuthorityError, _write_private
@@ -450,8 +450,10 @@ class Executor:
 
     def _decide(self, payload, proof_token, challenge, decision, kind, *, credential_sha256=None):
         rid, _ = payload_hash(payload)
-        if (payload.get("action") == "repo_credential" and decision == "approve") != (credential_sha256 is not None):
+        if (payload.get("action") in gitlab_service.SECRET_ACTIONS and decision == "approve") != (credential_sha256 is not None):
             raise ExecutionDenied("repository_credential_invalid")
+        if credential_sha256 is not None and (type(proof_token) is not str or not proof_token.startswith("{")):
+            raise ExecutionDenied("repository_credential_requires_passkey")
         if credential_sha256 is None:
             fingerprint, passkey = self._prove(rid, proof_token, challenge, decision)
         else:
@@ -469,7 +471,7 @@ class Executor:
                 raise ExecutionDenied("deckplay_checkout_requires_passkey")
             if payload.get("action") == "workspace_access":
                 raise ExecutionDenied("workspace_access_requires_passkey")
-            if payload.get("action") in repository_auth.ACTIONS:
+            if payload.get("action") in repository_auth.ACTIONS | gitlab_service.ACTIONS:
                 raise ExecutionDenied("repository_access_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
@@ -524,7 +526,7 @@ class Executor:
         self.runs.peek(challenge=challenge, request_id=rid, decision=decision)
         try:
             nonce = decision_nonce(decision, rid, rid, challenge)
-            if payload.get("action") == "repo_credential" and decision == "approve":
+            if payload.get("action") in gitlab_service.SECRET_ACTIONS and decision == "approve":
                 nonce = repository_credential_nonce(nonce, credential_sha256)
             elif credential_sha256 is not None:
                 raise ExecutionDenied("repository_credential_not_expected")
@@ -744,6 +746,8 @@ class Executor:
 
     def _check_runner_payload(self, payload):
         action = payload.get("action")
+        if action in gitlab_service.ACTIONS:
+            return self._check_service_payload(payload)
         if action in repository_auth.ACTIONS:
             return self._check_repository_payload(payload)
         lab_request = action == "lab_enroll"
@@ -837,6 +841,29 @@ class Executor:
             raise ExecutionDenied("runner_not_set_up")
         return payload
 
+    def _check_service_payload(self, payload):
+        if self.repositories is None or self.passkeys is None:
+            raise ExecutionDenied("repository_authorization_unavailable")
+        if (set(payload) != self._RUNNER_KEYS | {"client", "purpose", "generation"}
+                or payload["owner"] != self.owner or payload["device"] != self.device
+                or payload["name"] != gitlab_service.REPOSITORY
+                or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("repository_grant_invalid")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            status = self.repositories.service_status(payload["purpose"])
+        except repository_auth.AuthorizationError as error:
+            raise ExecutionDenied(error.code) from None
+        except (ValueError, TypeError):
+            raise ExecutionDenied("repository_grant_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if status["generation"] != payload["generation"]:
+            raise ExecutionDenied("repository_service_credential_changed")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("repository_grant_decision_unavailable")
+        return payload
+
     def _check_repository_payload(self, payload):
         action, repository = payload["action"], payload.get("repository")
         if self.repositories is None or self.passkeys is None:
@@ -864,7 +891,7 @@ class Executor:
 
     def runner_admin(self, payload, proof_token, challenge):
         """Execute owner-approved runner changes through the single proof gate."""
-        if type(payload) is dict and payload.get("action") == "repo_credential":
+        if type(payload) is dict and payload.get("action") in gitlab_service.SECRET_ACTIONS:
             raise ExecutionDenied("repository_credential_requires_phone")
         fence = nullcontext()
         if type(payload) is dict and payload.get("action") == "settle_inference":
@@ -874,7 +901,7 @@ class Executor:
         try:
             with fence:
                 self._check_payload(payload)
-                self._no_other_change(repository_action=payload["action"] in repository_auth.ACTIONS)
+                self._no_other_change(repository_action=payload["action"] in repository_auth.ACTIONS | gitlab_service.ACTIONS)
                 rid = self._decide(payload, proof_token, challenge, "approve", "runner")
                 try:
                     result = self._runner_do(payload)
@@ -897,15 +924,26 @@ class Executor:
     def repository_credential_install(self, payload, proof_token, challenge, credential):
         from ..repo_git import WorkspaceError
         from .repo_push import Transport, credential_digest
-        if type(payload) is not dict or payload.get("kind") != "runner" or payload.get("action") != "repo_credential":
+        if type(payload) is not dict or payload.get("kind") != "runner" or payload.get("action") not in gitlab_service.SECRET_ACTIONS:
             raise ExecutionDenied("repository_credential_not_expected")
         self._check_payload(payload)
-        self._no_other_change()
+        service = payload["action"] == gitlab_service.INSTALL
+        self._no_other_change(repository_action=service)
         try:
-            digest = credential_digest(credential)
+            digest = (gitlab_service.digest if service else credential_digest)(credential)
         except WorkspaceError as error:
             raise ExecutionDenied(error.code) from None
         rid = self._decide(payload, proof_token, challenge, "approve", "runner", credential_sha256=digest)
+        if service:
+            from .private_floor import FloorError
+            try:
+                self._install_private_floor()
+                details = self.repositories.change_service(payload["purpose"], payload["generation"], token=credential)
+                result = {"ok": True, "action": gitlab_service.INSTALL, **details}
+            except (FloorError, repository_auth.AuthorizationError, OSError, vault.VaultError) as error:
+                result = {"ok": False, "stopped": getattr(error, "code", "repository_credential_write_unverified")}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
         target = Transport(self.dir).credential
         try:
             vault._write_atomic(target.parent, target.name, credential.encode("ascii"), mode=0o600)
@@ -923,6 +961,9 @@ class Executor:
 
     def _runner_do(self, payload):
         action = payload["action"]
+        if action == gitlab_service.REVOKE:
+            return {"ok": True, "action": action,
+                    **self.repositories.change_service(payload["purpose"], payload["generation"])}
         if action in ("repository_authorize", "deckplay_checkout") or (
                 action == "workspace_access" and payload["workspace_clients"]):
             from .private_floor import FloorError
@@ -999,7 +1040,8 @@ class Executor:
             return self._lab_call(call, args)
         if call in archive_jobs.CALLS:
             return self._archive_call(call, args)
-        if call in {"repository_target", "repository_grants", "repository_connect", "repository_probe", "repository_archive_read"}:
+        if call in {"repository_target", "repository_grants", "repository_connect", "repository_probe",
+                    "repository_archive_read", "gitlab_service_status"}:
             return self._repository_call(call, args)
         if self.jobs is None:
             raise ExecutionDenied("runner_not_available")
@@ -1038,6 +1080,7 @@ class Executor:
         if self.repositories is None or self.passkeys is None:
             raise ExecutionDenied("repository_authorization_unavailable")
         methods = {"repository_target": (self.repositories.describe, ("repository",)),
+                   "gitlab_service_status": (self.repositories.service_status, ("purpose",)),
                    "repository_grants": (self.repositories.status, ("client",)),
                    "repository_probe": (self.repositories.probe, ("client", "repository")),
                    "repository_archive_read": (self.repositories.archive_read, ("client", "repository", "profile", "source")),

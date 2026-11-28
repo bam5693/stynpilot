@@ -42,6 +42,7 @@ from pathlib import Path
 
 from ..ledger import LedgerError
 from .executor import ExecutionDenied
+from .gitlab_service import ACTIONS as SERVICE_ACCOUNT_ACTIONS, SECRET_ACTIONS
 from .lab import CALLS as LAB_CALLS
 from .repository_auth import ACTIONS as REPOSITORY_ACTIONS
 
@@ -121,8 +122,9 @@ class BrokerService:
         approving = isinstance(payload, dict) and (
             (msg.get("op") == "backup_admin" and payload.get("action") == "restore_root")
             or (msg.get("op") == "runner_admin" and payload.get("action") in
-                ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access", *REPOSITORY_ACTIONS))
-            or (msg.get("op") == "repository_credential_install" and payload.get("action") == "repo_credential"))
+                ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access",
+                 *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS))
+            or (msg.get("op") == "repository_credential_install" and payload.get("action") in SECRET_ACTIONS))
         exclusive = approving or (msg.get("op") == "runner" and msg.get("call") in
                                   ("inference_claim", "inference_finish", "lab_start", "lab_cancel", "lab_checkout", "lab_fetch",
                                    "archive_capture_start", "archive_capture_cancel"))

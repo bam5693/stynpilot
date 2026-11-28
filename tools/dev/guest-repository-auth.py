@@ -1,5 +1,7 @@
 """Exercise installed MCP, phone passkey, broker, and synthetic provider over HTTPS."""
 import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -21,10 +23,16 @@ from softauth import SoftAuthenticator
 from stynpilot import managed_activity, repo_archive
 from stynpilot.approval_web import COOKIE
 from stynpilot.broker.passkeys import PasskeyStore
+from stynpilot.broker import gitlab_service
 from stynpilot.upgrade_worker import endpoint_answers
 from test_repository_auth import DEVICE, FakeGitLab, REFRESH, SECRET, TARGET
 
 HOST = "owner.example.test"
+SERVICE_TOKENS = {
+    "glpat-fixture-intake-token-0000": ("intake", 22),
+    "glpat-fixture-intake-token-0001": ("intake", 23),
+    "glpat-fixture-publisher-token-0000": ("publisher", 24),
+}
 
 
 def prepare_git_origin():
@@ -43,6 +51,9 @@ def prepare_git_origin():
     (source / "README").write_text("second revision\n")
     fixture.command(*git, "-C", str(source), "commit", "-qam", "second")
     fixture.command(*git, "clone", "-q", "--bare", str(source), str(bare))
+    service_bare = root / "deckplayhq-group" / "deckplay-hq.git"
+    service_bare.parent.mkdir()
+    fixture.command(*git, "clone", "-q", "--bare", str(source), str(service_bare))
     rows = fixture.command(*git, "-C", str(bare), "for-each-ref", "--format=%(objectname) %(refname)",
                            "refs/heads", "refs/tags")
     expected = {name: oid for oid, name in (line.split() for line in rows.splitlines())}
@@ -62,6 +73,7 @@ def mock_provider(git_root):
     app.hold_fetch = False
     app.fetch_started = threading.Event()
     app.fetch_release = threading.Event()
+    app.service_revoked = set()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -75,8 +87,11 @@ def mock_provider(git_root):
             self.wfile.write(data)
 
         def git_read(self, path, query, body=b""):
-            expected = "Basic " + base64.b64encode(("oauth2:" + SECRET + str(app.refresh_count)).encode()).decode()
-            if self.headers.get("Authorization") != expected:
+            credentials = (token for token in SERVICE_TOKENS if token not in app.service_revoked) if path.startswith(
+                "/deckplayhq-group/deckplay-hq.git/") else (SECRET + str(app.refresh_count),)
+            authorized = any(self.headers.get("Authorization") == "Basic " + base64.b64encode(
+                ("oauth2:" + token).encode()).decode() for token in credentials)
+            if not authorized:
                 self.reply(401, b"{}")
                 return
             env = dict(repo_archive._ENV, GIT_PROJECT_ROOT=str(git_root), GIT_HTTP_EXPORT_ALL="1",
@@ -95,8 +110,23 @@ def mock_provider(git_root):
             if target.path == "/oauth/device" and target.query == "user_code=EXAMPLE-123":
                 app.ready = True
                 self.reply(200, b"Synthetic provider approval", "text/plain")
-            elif self.path == "/team/fixture.git/info/refs?service=git-upload-pack":
+            elif target.path in {"/team/fixture.git/info/refs", "/deckplayhq-group/deckplay-hq.git/info/refs"} and target.query == "service=git-upload-pack":
                 self.git_read(target.path, target.query)
+            elif self.path in (gitlab_service.SELF, gitlab_service.ASSOCIATIONS):
+                token = self.headers.get("PRIVATE-TOKEN")
+                if token not in SERVICE_TOKENS or token in app.service_revoked:
+                    self.reply(401, b"{}")
+                    return
+                purpose, token_id = SERVICE_TOKENS[token]
+                _, principal, scope, role = gitlab_service.ACCOUNTS[purpose]
+                if self.path == gitlab_service.SELF:
+                    response = {"id": token_id, "user_id": principal, "scopes": [scope], "active": True,
+                                "revoked": False, "expires_at": (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat()}
+                else:
+                    response = {"groups": [], "projects": [{"id": gitlab_service.PROJECT, "visibility": "private",
+                                "web_url": gitlab_service.ORIGIN.removesuffix(".git"),
+                                "access_levels": {"project_access_level": role, "group_access_level": None}}]}
+                self.reply(200, json.dumps(response).encode())
             elif self.path == "/oauth/token/info":
                 status, data = app(self.path, bearer=self.headers.get("Authorization", "").removeprefix("Bearer "))
                 self.reply(status, json.dumps(data).encode())
@@ -109,7 +139,7 @@ def mock_provider(git_root):
                 self.reply(413, b"{}")
                 return
             raw = self.rfile.read(length)
-            if self.path == "/team/fixture.git/git-upload-pack":
+            if self.path in {"/team/fixture.git/git-upload-pack", "/deckplayhq-group/deckplay-hq.git/git-upload-pack"}:
                 if app.hold_fetch:
                     app.fetch_started.set()
                     app.fetch_release.wait(30)
@@ -121,6 +151,14 @@ def mock_provider(git_root):
             if self.path == "/oauth/token" and status == 200:
                 answer["expires_in"] = 45 if "device_code" in data else 7200
             self.reply(status, json.dumps(answer).encode())
+
+        def do_DELETE(self):
+            token = self.headers.get("PRIVATE-TOKEN")
+            if self.path != gitlab_service.SELF or token not in SERVICE_TOKENS:
+                self.reply(401, b"{}")
+                return
+            app.service_revoked.add(token)
+            self.reply(204, b"")
 
     server = ThreadingHTTPServer(("127.0.0.2", 443), Handler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -156,12 +194,14 @@ def main():
                 headers={"Authorization": "Bearer " + token, "Accept": "application/json, text/event-stream",
                          "MCP-Protocol-Version": "2025-03-26"})
             response.raise_for_status()
-            assert all(secret not in response.text for secret in (DEVICE, SECRET, REFRESH))
+            assert all(secret not in response.text for secret in (DEVICE, SECRET, REFRESH, *SERVICE_TOKENS))
             result = response.json()["result"]
             return result.get("structuredContent") or json.loads(result["content"][0]["text"])
 
         def approve(action, **args):
-            filed = call("commander_request_repository_access", action=action, **args)
+            return approve_filed(call("commander_request_repository_access", action=action, **args))
+
+        def approve_filed(filed, token=None, substitute=None):
             assert filed["ok"], filed
             rid = filed["result"]["request_id"]
             page = phone.get("/approve/" + rid)
@@ -169,11 +209,17 @@ def main():
             assert "Approval requires an enrolled passkey" in page.text
             options = json.loads(html.unescape(re.search("data-o='([^']+)'", page.text).group(1)))
             nonce = base64.urlsafe_b64decode(options["challenge"]["approve"] + "==")
+            if token is not None:
+                assert "GitLab service-account token" in page.text and token not in page.text
+                nonce = hashlib.sha256(b"stynpilot-repository-credential-v1\0" + nonce +
+                                       hashlib.sha256(token.encode()).digest()).digest()
             assertion = json.dumps(authenticator.assert_(nonce))
             path = "/approve/status/" + rid
-            reply = phone.post("/approve/passkey", headers={"Origin": "https://" + HOST, "Cookie": COOKIE + "=" + options["view"]},
-                               json={"view": options["view"], "csrf": options["csrf"],
-                                     "decision": "approve", "assertion": assertion})
+            headers = {"Origin": "https://" + HOST, "Cookie": COOKIE + "=" + options["view"]}
+            body = {"view": options["view"], "csrf": options["csrf"], "decision": "approve", "assertion": assertion}
+            if substitute is not None:
+                assert phone.post("/approve/passkey", headers=headers, json={**body, "credential": substitute}).status_code == 400
+            reply = phone.post("/approve/passkey", headers=headers, json=body if token is None else {**body, "credential": token})
             reply.raise_for_status()
             assert reply.json()["ok"], reply.text
             fixture.until(lambda: "<h1>Done</h1>" in phone.get(path).text, 20)
@@ -302,9 +348,36 @@ def main():
         assert refused.status_code == 400 and "repository_provider_scope_mismatch" in refused.text
         assert call("repository_private_readiness", **repository)["error"] == "repository_grant_unavailable"
         assert all(secret not in state_path.read_text() for secret in (SECRET, REFRESH))
+
+        def service_action(purpose, action, token=None, substitute=None):
+            request = call("stynpilot_invoke", operation="repository.request-deckplay-credential", version=1,
+                           arguments={"purpose": purpose, "action": action})
+            approve_filed(request, token, substitute)
+
+        intake, rotated, publisher = SERVICE_TOKENS
+        service_action("intake", "enroll", intake, substitute=publisher)
+        service_action("publisher", "enroll", publisher)
+        service_repo = {"repository": gitlab_service.REPOSITORY}
+        approve("authorize", operations=["read", "fetch"], days=1, **service_repo)
+        assert call("repository_private_readiness", **service_repo)["result"] == {"readable": True}
+        start = invoke("capture", **service_repo, refs=expected_refs, head="refs/heads/main")
+        assert start["ok"], start
+        completed_service = fixture.until(lambda: finished(start["result"]["job_id"]), 100)
+        assert completed_service["state"] == "done", completed_service
+        service_action("intake", "enroll", rotated)
+        assert intake in app.service_revoked
+        assert call("repository_private_readiness", **service_repo)["error"] == "repository_grant_unavailable"
+        assert call("repository_archive_list")["result"]["archives"] == []
+        service_action("publisher", "revoke")
+        assert publisher in app.service_revoked
+        assert rotated not in app.service_revoked
+        service_action("intake", "revoke")
+        assert rotated in app.service_revoked
+        assert all(secret not in state_path.read_text() for secret in SERVICE_TOKENS)
+        print("STYNPILOT_PACKAGED_GITLAB_SERVICE_ACCOUNTS_OK", flush=True)
         installer_log = fixture.command("journalctl", "-b", "-u", "stynpilot-installer.service", "--no-pager")
         owner_log = fixture.command("journalctl", "-b", "_SYSTEMD_USER_UNIT=stynpilot-owner.service", "--no-pager")
-        assert all(secret not in installer_log + owner_log for secret in (DEVICE, SECRET, REFRESH))
+        assert all(secret not in installer_log + owner_log for secret in (DEVICE, SECRET, REFRESH, *SERVICE_TOKENS))
         fixture.until(lambda: endpoint_answers({"port": 18443, "host": HOST}), 20)
 
     __import__("guest-archive-mcp").main(signing_key, require_redaction=True)

@@ -198,3 +198,27 @@ def installed():
     except (OSError, archive.ArchiveError):
         return 1
     return 0
+
+
+def installed_probe():
+    """Run a read-only native Git check without returning any refs or credentials."""
+    try:
+        _private_worker()
+        frame = sys.stdin.buffer.read(4097)
+        if len(frame) > 4096:
+            return 1
+        data = json.loads(frame)
+        if (type(data) is not dict or set(data) != {"origin", "credential"}
+                or type(data["credential"]) is not list or len(data["credential"]) != 2):
+            return 1
+        origin = archive.source_origin("gitlab", data["origin"])["url"]
+        with tempfile.TemporaryDirectory(prefix="stynpilot-private-probe-", dir="/tmp") as scratch:
+            bare = Path(scratch) / "probe.git"
+            archive._git(None, "init", "--bare", "--quiet", "--template=", str(bare))
+            with _credential_config("gitlab", origin, tuple(data["credential"])) as fd:
+                reply = _git(bare, fd, time.monotonic() + 12, "ls-remote", "--exit-code", "--", origin, "HEAD")
+            if re.fullmatch(rb"[a-f0-9]{40}\tHEAD\n", reply) is None:
+                return 1
+    except (OSError, ValueError, archive.ArchiveError):
+        return 1
+    return 0

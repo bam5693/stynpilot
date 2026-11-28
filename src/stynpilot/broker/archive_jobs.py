@@ -133,7 +133,7 @@ class Jobs:
         for _ in range(20):
             try:
                 with (root_restore.admission(self.state, exclusive=True),
-                      self.authorization.fetch_guard(binding)):
+                      self.authorization.fetch_guard(binding, verify_provider=True)):
                     if (self._read(job)["state"] != "running"
                             or managed_activity.current(self.state) != {"job_id": job, "kind": KIND}):
                         raise repo_archive.ArchiveError("archive_job_cancelled")

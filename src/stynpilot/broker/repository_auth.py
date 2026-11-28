@@ -20,7 +20,8 @@ import stat
 import time
 from urllib import error, parse, request
 
-from .. import repo_archive, vault
+from .. import repo_archive, repo_git, vault
+from . import gitlab_service
 
 ACTIONS = frozenset({"repository_authorize", "repository_revoke", "repository_suspend", "repository_resume"})
 OPERATIONS = ("read", "fetch")
@@ -181,8 +182,14 @@ def load_targets(path):
 
 
 class Store:
-    def __init__(self, state, targets, *, provider=None, clock=time.time):
-        self.root, self.targets, self.provider, self.clock = Path(state) / "repository-authorization", targets, provider or GitLab(), clock
+    def __init__(self, state, targets, *, provider=None, service_provider=None, service_probe=None, clock=time.time):
+        self.root, self.provider, self.clock = Path(state) / "repository-authorization", provider or GitLab(), clock
+        self.targets = {**targets, gitlab_service.REPOSITORY: {
+            "provider": "gitlab", "origin": gitlab_service.ORIGIN,
+            "principal": gitlab_service.ACCOUNTS["intake"][1], "mode": "service_account",
+        }}
+        self.service_provider = service_provider or gitlab_service.GitLabService()
+        self.service_probe = service_probe
 
     @contextmanager
     def _state(self):
@@ -208,10 +215,16 @@ class Store:
                 self._save(state)
                 os.write(lock, b"provisioned\n")
                 os.fsync(lock)
-            if (type(state) is not dict or set(state) not in ({"suspended", "grants"}, {"suspended", "grants", "epoch"})
+            if (type(state) is not dict or set(state) - {"suspended", "grants", "epoch", "service_credentials"}
+                    or not {"suspended", "grants"} <= state.keys()
                     or type(state["suspended"]) is not bool
                     or type(state["grants"]) is not dict or len(state["grants"]) > MAX_GRANTS):
                 raise AuthorizationError("repository_state_untrusted")
+            slots = state.get("service_credentials", {})
+            if type(slots) is not dict or any(key not in gitlab_service.ACCOUNTS for key in slots):
+                raise AuthorizationError("repository_state_untrusted")
+            for slot in slots.values():
+                self._validate_slot(slot)
             epoch = state.setdefault("epoch", 0)
             if type(epoch) is not int or not 0 <= epoch < 2**63 - 1:
                 raise AuthorizationError("repository_state_untrusted")
@@ -229,6 +242,12 @@ class Store:
 
     def _purge_expired(self, state, now):
         changed = False
+        for purpose, slot in state.get("service_credentials", {}).items():
+            if "token" in slot and slot["expires"] <= now:
+                state["service_credentials"][purpose] = {"generation": slot["generation"]}
+                if purpose == "intake":
+                    self._withdraw_service_grants(state)
+                changed = True
         for key, row in list(state["grants"].items()):
             if type(row) is not dict or type(row.get("expires")) is not int:
                 raise AuthorizationError("repository_state_untrusted")
@@ -265,6 +284,65 @@ class Store:
         target = self.target(repository)
         binding = hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest()
         return {"origin": target["origin"], "authorization_profile": binding}
+
+    @staticmethod
+    def _validate_slot(slot):
+        if (type(slot) is not dict or set(slot) not in ({"generation"}, {"generation", "token", "expires", "provider_id"})
+                or not _valid(_REQUEST, slot["generation"])):
+            raise AuthorizationError("repository_state_untrusted")
+        if "token" in slot:
+            if any(type(slot[key]) is not int or slot[key] < 1 for key in ("expires", "provider_id")):
+                raise AuthorizationError("repository_state_untrusted")
+            try:
+                gitlab_service.digest(slot["token"])
+            except repo_git.WorkspaceError:
+                raise AuthorizationError("repository_state_untrusted") from None
+
+    @staticmethod
+    def _slot(state, purpose):
+        if type(purpose) is not str or purpose not in gitlab_service.ACCOUNTS:
+            raise AuthorizationError("repository_service_purpose_invalid")
+        return state.get("service_credentials", {}).get(purpose, {"generation": "0" * 64})
+
+    def service_status(self, purpose):
+        with self._state() as state:
+            slot = self._slot(state, purpose)
+            return {"generation": slot["generation"], "expires": slot.get("expires"), "configured": "token" in slot}
+
+    @staticmethod
+    def _withdraw_service_grants(state):
+        for rid, row in list(state["grants"].items()):
+            if row["repository"] == gitlab_service.REPOSITORY:
+                del state["grants"][rid]
+
+    def change_service(self, purpose, generation, *, token=None):
+        with self._state() as state:
+            previous = self._slot(state, purpose)
+            if previous["generation"] != generation:
+                raise AuthorizationError("repository_service_credential_changed")
+            new = {"generation": secrets.token_hex(32)}
+            if token is not None:
+                self._enabled(state)
+                try:
+                    verified = self.service_provider.validate(purpose, token, int(self.clock()))
+                    if previous.get("provider_id") == verified["provider_id"]:
+                        raise repo_git.WorkspaceError("repository_service_rotation_requires_new_token")
+                    if self.service_probe is None:
+                        raise AuthorizationError("repository_service_transport_unavailable")
+                    self.service_probe(("gitlab", gitlab_service.ORIGIN), ("oauth2", token))
+                except repo_git.WorkspaceError as error:
+                    raise AuthorizationError(error.code) from None
+                except repo_archive.ArchiveError:
+                    raise AuthorizationError("repository_service_transport_refused") from None
+                new.update(verified, token=token)
+            if purpose == "intake":
+                self._withdraw_service_grants(state)
+            state.setdefault("service_credentials", {})[purpose] = new
+            self._save(state)
+        prior = previous.get("token")
+        return {"configured": token is not None, "expires": new.get("expires"),
+                "previous_provider_revocation": ("confirmed" if self.service_provider.revoke(prior) else "unverified")
+                if prior is not None else "not_applicable"}
 
     def validate(self, action, client, repository, operations, days):
         if not _valid(_CLIENT, client) or action not in ACTIONS or type(operations) is not list or type(days) is not int:
@@ -303,12 +381,23 @@ class Store:
                 if len(grants) >= MAX_GRANTS or not _valid(_REQUEST, rid):
                     raise AuthorizationError("repository_grant_limit")
                 source = self.target(repository)
+                service = source.get("mode") == "service_account"
+                if service and "token" not in self._slot(state, "intake"):
+                    raise AuthorizationError("repository_service_credential_unavailable")
+                if service:
+                    for key, row in list(grants.items()):
+                        if row["client"] == client and row["repository"] == repository:
+                            del grants[key]
                 grants[rid] = {"client": client, "repository": repository, "operations": operations,
                                "expires": now + 86400 * days, "connect_until": now + SIGN_IN_SECONDS,
                                "source": source, "state": "approved"}
+                if service:
+                    self._clear_session(grants[rid], "active")
             self._save(state)
             return {"ok": True, "action": action, "repository": repository,
-                    "state": "connect_required" if action == "repository_authorize" else "done"}
+                    **({"service_account": True} if action == "repository_authorize" and service else {}),
+                    "state": ("connect_required" if action == "repository_authorize"
+                              and self.target(repository).get("mode") != "service_account" else "done")}
 
     @staticmethod
     def _enabled(state):
@@ -331,6 +420,8 @@ class Store:
             now = int(self.clock())
             if row is None or now >= row["expires"] or row["source"] != self.target(row["repository"]):
                 raise AuthorizationError("repository_grant_unavailable")
+            if row["source"].get("mode") == "service_account":
+                raise AuthorizationError("repository_browser_sign_in_not_applicable")
             if row["state"] == "active":
                 return {"state": "connected"}
             if row["state"] not in ("approved", "connecting") or now >= row["connect_until"]:
@@ -384,6 +475,11 @@ class Store:
         raise AuthorizationError("repository_grant_unavailable")
 
     def _credential(self, state, row, target, *, seconds=60):
+        if target.get("mode") == "service_account":
+            slot = self._slot(state, "intake")
+            if slot.get("expires", 0) <= int(self.clock()) + seconds:
+                raise AuthorizationError("repository_service_credential_unavailable")
+            return ("oauth2", slot["token"])
         if row["token_until"] <= int(self.clock()) + seconds:
             refresh = row.pop("credential")["refresh"]
             row["state"] = "renewal_uncertain"
@@ -418,7 +514,10 @@ class Store:
             if minimum >= row["expires"]:
                 raise AuthorizationError("repository_fetch_grant_expires_too_soon")
             credential = self._credential(state, row, target, seconds=max(60, seconds))
-            if row["token_until"] <= minimum:
+            if target.get("mode") == "service_account":
+                self._verify_service_intake(state)
+            expires = self._slot(state, "intake").get("expires", 0) if target.get("mode") == "service_account" else row["token_until"]
+            if expires <= minimum:
                 raise AuthorizationError("repository_fetch_grant_expires_too_soon")
             return FetchLease(rid, client, repository, (target["provider"], target["origin"]),
                               minimum, state["epoch"], credential)
@@ -427,7 +526,9 @@ class Store:
         _, row, target = self._grant(state, lease.client, lease.repository, "fetch", request_id=lease.request_id)
         if ((target["provider"], target["origin"]) != lease.source or lease.expires <= int(self.clock())
                 or state["epoch"] != lease.epoch
-                or not secrets.compare_digest(row["credential"]["access"], lease.credential[1])):
+                or not secrets.compare_digest(
+                    (self._slot(state, "intake").get("token", "") if target.get("mode") == "service_account"
+                     else row["credential"]["access"]), lease.credential[1])):
             raise AuthorizationError("repository_fetch_grant_changed")
 
     def fetch_matches(self, state, lease):
@@ -438,15 +539,37 @@ class Store:
         return True
 
     @contextmanager
-    def fetch_guard(self, lease):
+    def fetch_guard(self, lease, *, verify_provider=False):
         """Hold the authorization lock while the broker writes the dispatch."""
         with self._state() as state:
             self._check_fetch(state, lease)
+            if verify_provider and lease.repository == gitlab_service.REPOSITORY:
+                self._verify_service_intake(state)
             yield
 
     def check_fetch(self, lease):
         with self.fetch_guard(lease):
             pass
 
+    def _verify_service_intake(self, state):
+        slot = self._slot(state, "intake")
+        try:
+            live = self.service_provider.validate("intake", slot["token"], int(self.clock()))
+        except (KeyError, repo_git.WorkspaceError):
+            raise AuthorizationError("repository_service_credential_unavailable") from None
+        if live != {key: slot[key] for key in ("provider_id", "expires")}:
+            raise AuthorizationError("repository_service_credential_changed")
+
     def probe(self, client, repository):
-        return self.use(client, repository, "read", self.provider.probe)
+        if self.target(repository).get("mode") != "service_account":
+            return self.use(client, repository, "read", self.provider.probe)
+        with self._state() as state:
+            _, row, target = self._grant(state, client, repository, "read")
+            credential = self._credential(state, row, target)
+            self._verify_service_intake(state)
+            if self.service_probe is None:
+                raise AuthorizationError("repository_service_transport_unavailable")
+            try:
+                return self.service_probe(("gitlab", gitlab_service.ORIGIN), credential)
+            except repo_archive.ArchiveError:
+                raise AuthorizationError("repository_service_transport_refused") from None

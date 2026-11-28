@@ -47,6 +47,14 @@ class DeckPlayWorkspaceAccessInput(EmptyInput):
     client_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]] = Field(max_length=8)
 
 
+class DeckPlayCredentialPurpose(EmptyInput):
+    purpose: Literal["intake", "publisher"]
+
+
+class DeckPlayCredentialRequest(DeckPlayCredentialPurpose):
+    action: Literal["enroll", "revoke"]
+
+
 @dataclass(frozen=True)
 class Operation:
     name: str

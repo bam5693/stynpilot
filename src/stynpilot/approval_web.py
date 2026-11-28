@@ -77,8 +77,11 @@ async function go(d){
     if(o.repository_credential&&d==='approve'){
       const field=document.getElementById('repository-credential');
       credential=field.value.trim();
-      if(!/^github_pat_[A-Za-z0-9_]{20,244}$/.test(credential)){
-        note('Enter a fine-grained GitHub token.');buttons.forEach(b=>b.disabled=false);return;
+      const gitlab=o.credential_provider==='gitlab';
+      const pattern=gitlab ? /^glpat-[A-Za-z0-9_-]{16,244}$/ : /^github_pat_[A-Za-z0-9_]{20,244}$/;
+      if(!pattern.test(credential)){
+        note(gitlab?'Enter the specified GitLab service-account token.':'Enter a fine-grained GitHub token.');
+        buttons.forEach(b=>b.disabled=false);return;
       }
       field.value='';
       const enc=new TextEncoder();
@@ -235,12 +238,15 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
             options = dict(passkey, view=view["view"], csrf=view["csrf"], status_url=view["status_url"],
                            return_url=safe_return(request.query_params.get("redirectUrl")),
                            repository_credential=bool(view.get("repository_credential")),
+                           credential_provider=view.get("credential_provider", "github"),
                            autostart=request.query_params.get("go") == "1" and not view.get("repository_credential"))
             warning = ("<p><b>Note:</b> at least one enrolled passkey is synced through your Google account, so anyone who can "
                        "sign in to that account could use it. Add a device-only passkey when you can.</p>"
                        if passkey["synced"] else "")
+            credential_label = ("GitLab service-account token" if view.get("credential_provider") == "gitlab"
+                                else "Fine-grained GitHub token")
             credential_field = (
-                "<label for=repository-credential>Fine-grained GitHub token</label>"
+                "<label for=repository-credential>" + credential_label + "</label>"
                 "<input id=repository-credential type=password maxlength=255 autocomplete=off "
                 "autocapitalize=none spellcheck=false>"
                 if view.get("repository_credential") else "")
@@ -420,9 +426,11 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
         result = record.get("result") or {}
         if result.get("stopped"):
             extra += "<p>Reason: <code>%s</code></p>" % html.escape(str(result["stopped"])[:80])
+        if result.get("previous_provider_revocation") == "unverified":
+            extra += "<p>Previous token removed from StyNpilot. Check its revocation in GitLab.</p>"
         if record.get("kind") == "passkey" and state == "done" and result.get("enrollment_open"):
             extra += "<p><a href='/approve/enroll/%s'>Create the passkey now</a> (fingerprint or screen lock).</p>" % html.escape(rid)
-        if state == "done" and result.get("action") == "repository_authorize":
+        if state == "done" and result.get("action") == "repository_authorize" and not result.get("service_account"):
             try:
                 csrf = await run_in_threadpool(flow.repository_session, rid, request.cookies.get(COOKIE, ""))
             except ApprovalError:

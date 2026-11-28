@@ -20,7 +20,7 @@ MAX_ENTRIES = 2048
 MAX_TOTAL = 64 << 20
 MAX_BLOB = 4 << 20
 MAX_SECONDS = 60
-POLICY = "deckplay-clean-snapshot-v5"
+POLICY = "deckplay-clean-snapshot-v6"
 REF = "refs/heads/stynpilot-import"
 
 # Filename entropy false positives from the reviewed DeckPlay source tree.
@@ -110,6 +110,8 @@ _REPORT_REFERENCES = {
 # with no literal credential in the assignment. Bind the whole reviewed blob.
 _ENV_REFERENCE_PATH = "tests/e2e/accounts.spec.js"
 _ENV_REFERENCE_BLOB = "08b82d174a465a103d82db6c13ad81484d5795883e83bec6d542c69acab11f68"
+_REJECTED_URL_FIXTURE_PATH = "tests/e2e/collection-sharing.spec.js"
+_REJECTED_URL_FIXTURE_BLOB = "4b7da273a4a6a3b8298f166a5431bdcfa2513fce2cb262dccd9fc9bac20d1e67"
 _MIGRATION_BLOBS = {
     "f92c89f31e4a8bf48adf8c9956d0794dfe0ffac1f5ea61d166748b8a6b83e93b":
         "dd9820c891621132252561cb8c87a62574861c60b72eb41d0c57ed46f18cc3f3",
@@ -195,9 +197,10 @@ def content_refusal(data, *, tree="", path=""):
     if "\0" in decoded:
         return "binary"
     findings = redact.redact(decoded)[1]
-    if (findings == {"secret-assignment": 1} and tree == _REVIEWED_TREE
-            and path == _ENV_REFERENCE_PATH and hashlib.sha256(data).hexdigest() == _ENV_REFERENCE_BLOB):
-        return None
+    if findings == {"secret-assignment": 1} and tree == _REVIEWED_TREE:
+        expected = {_ENV_REFERENCE_PATH: _ENV_REFERENCE_BLOB, _REJECTED_URL_FIXTURE_PATH: _REJECTED_URL_FIXTURE_BLOB}
+        if expected.get(path) == hashlib.sha256(data).hexdigest():
+            return None
     if findings and findings != {"random-string": _reviewed_reference(tree, path, data)}:
         return "sensitive"
     return None

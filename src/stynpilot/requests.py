@@ -40,11 +40,12 @@ _SAFE_RESULT = ("ok", "stopped", "installed", "rollback_id", "restored", "restor
                 "enrollment_open", "label", "kid", "passkeys_active",
                 "side", "mode", "restore", "generation", "rotation", "progress", "reencrypted", "left_with_old_key", "moved_unreadable",
                 "generations_kept", "owner_side_authorized", "finished_later",
-                "source_commit", "source_tree", "plan_sha256", "snapshot_commit")
+                "source_commit", "source_tree", "plan_sha256", "snapshot_commit",
+                "service_account", "configured", "expires", "previous_provider_revocation")
 KINDS = ("install", "rollback", "upgrade", "runner", "passkey", "release", "backup")
 MAX_PENDING_PER_CLIENT = 5
 _REQUEST_ID = re.compile(r"[a-f0-9]{64}\Z")
-_CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access"})
+_CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "gitlab_service_credential", "gitlab_service_revoke"})
 
 
 class RequestError(Exception):

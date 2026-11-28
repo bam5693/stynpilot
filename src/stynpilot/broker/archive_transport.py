@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import secrets
 import stat
 import subprocess
 
@@ -11,7 +12,7 @@ from .lab import LabError, SystemdLab
 
 _ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
           "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
-          "from stynpilot.repo_intake import installed;raise SystemExit(installed())")
+          "from stynpilot import repo_intake;raise SystemExit(repo_intake.{}())")
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 SECONDS = 205
 
@@ -30,7 +31,6 @@ class Transport:
     def capture(self, *, job, source, refs, head, credential, stream):
         if type(source) is not tuple or len(source) != 2 or source[0] != "gitlab":
             raise repo_archive.ArchiveError("archive_intake_provider_unsupported")
-        unit = capture_unit(job)
         data = json.dumps({"origin": source[1], "refs": refs, "head": head, "credential": credential},
                           separators=(",", ":")).encode()
         repo_intake._worker_request(data)
@@ -40,13 +40,26 @@ class Transport:
             raise repo_archive.ArchiveError("archive_intake_output_invalid")
         stream.seek(0)
         stream.truncate()
+        self._run(job, data, stream, "installed", SECONDS)
+        return self._verify_frame(stream, source, refs, head)
+
+    def probe(self, source, credential):
+        if type(source) is not tuple or len(source) != 2 or source[0] != "gitlab":
+            raise repo_archive.ArchiveError("archive_intake_provider_unsupported")
+        origin = repo_archive.source_origin(*source)["url"]
+        data = json.dumps({"origin": origin, "credential": credential}, separators=(",", ":")).encode()
+        self._run(secrets.token_hex(16), data, subprocess.DEVNULL, "installed_probe", 25)
+        return {"readable": True}
+
+    def _run(self, job, data, stream, entry, seconds):
+        unit = capture_unit(job)
         props = (
             "DynamicUser=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes",
             "NoNewPrivileges=yes", "CapabilityBoundingSet=", "ProtectControlGroups=yes",
             "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "UMask=0077",
             "KillMode=control-group", "ExitType=cgroup", "Slice=system.slice",
             "BindsTo=stynpilot-installer.service", "After=stynpilot-installer.service",
-            "TimeoutStartSec=10s", "TimeoutStopSec=5s", f"RuntimeMaxSec={SECONDS}",
+            "TimeoutStartSec=10s", "TimeoutStopSec=5s", f"RuntimeMaxSec={seconds}",
             "MemoryMax=2G", "MemorySwapMax=0", "TasksMax=32", "CPUQuota=200%",
             "LimitCORE=0", "CoredumpFilter=0x0", "LimitFSIZE=520M",
             "TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=1536M,mode=1777",
@@ -55,10 +68,10 @@ class Transport:
         command = ["/usr/bin/systemd-run", "--pipe", "--wait", "--quiet", "--collect",
                    "--service-type=exec", "--unit=" + unit]
         command.extend("--property=" + prop for prop in props)
-        command += ["--", "/usr/bin/python3", "-IB", "-c", _ENTRY]
+        command += ["--", "/usr/bin/python3", "-IB", "-c", _ENTRY.format(entry)]
         try:
             done = self.run(command, input=data, stdout=stream, stderr=subprocess.DEVNULL, check=False,
-                            timeout=SECONDS + 16, env=_ENV)
+                            timeout=seconds + 16, env=_ENV)
         except (OSError, subprocess.SubprocessError):
             raise repo_archive.ArchiveError("archive_intake_outcome_unverified") from None
         finally:
@@ -68,7 +81,6 @@ class Transport:
                 raise repo_archive.ArchiveError("archive_intake_quiescence_unverified") from None
         if done.returncode:
             raise repo_archive.ArchiveError("archive_intake_refused")
-        return self._verify_frame(stream, source, refs, head)
 
     @staticmethod
     def _verify_frame(stream, source, refs, head):

@@ -28,6 +28,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .broker.proof import summary_hash
+from .broker import gitlab_service
 from .requests import RequestError
 
 VIEW_LIFETIME = 600
@@ -119,6 +120,8 @@ class ApprovalFlow:
                     "repo_credential": "repository_credential_requires_passkey"}.get(payload.get("action"))
         if payload.get("action") in ("repository_authorize", "repository_revoke", "repository_suspend", "repository_resume"):
             required = "repository_access_requires_passkey"
+        if payload.get("action") in gitlab_service.ACTIONS:
+            required = "repository_access_requires_passkey"
         with self._lock:
             self._sweep()
             if len(self._views) >= MAX_VIEWS:
@@ -126,7 +129,8 @@ class ApprovalFlow:
             self._views[view] = {"request_id": request_id, "csrf": csrf, "passkey_required": required,
                                  "challenges": {"approve": approve, "deny": deny},
                                  "used": False, "attempts": 0, "expires": self.clock() + VIEW_LIFETIME}
-        return {"passkey_required": bool(required), "repository_credential": payload.get("action") == "repo_credential",
+        return {"passkey_required": bool(required), "repository_credential": payload.get("action") in gitlab_service.SECRET_ACTIONS,
+                "credential_provider": "gitlab" if payload.get("action") == gitlab_service.INSTALL else "github",
                 "passkey": passkey, "status_url": "/approve/status/" + request_id, "view": view, "csrf": csrf, "request_id": request_id, "kind": payload.get("kind", "install"),
                 "summary": list(approve["summary"]), "summary_sha256": approve["summary_sha256"],
                 "fingerprint": request_id[:12], "choices": ["approve", "deny"],
@@ -174,11 +178,12 @@ class ApprovalFlow:
             raise ApprovalError("unknown_request")
         challenge = item["challenges"][decision]["challenge"]
         kwargs = {}
-        if payload.get("action") == "repo_credential" and decision == "approve":
+        if payload.get("action") in gitlab_service.SECRET_ACTIONS and decision == "approve":
             from .broker.repo_push import credential_digest
             from .repo_git import WorkspaceError
             try:
-                kwargs["credential_sha256"] = credential_digest(credential)
+                validate = gitlab_service.digest if payload.get("action") == gitlab_service.INSTALL else credential_digest
+                kwargs["credential_sha256"] = validate(credential)
             except WorkspaceError as error:
                 raise ApprovalError(error.code) from None
         elif credential is not None:
@@ -260,7 +265,7 @@ class ApprovalFlow:
                 self._enroll_sessions[rid] = {"view": view, "expires": self.clock() + VIEW_LIFETIME}
         wanted = {"rollback": "rollback", "upgrade": "upgrade", "release": "release", "runner": "runner_admin",
                   "passkey": "passkey_admin", "backup": "backup_admin"}.get(payload.get("kind"), "install")
-        if payload.get("action") == "repo_credential":
+        if payload.get("action") in gitlab_service.SECRET_ACTIONS:
             wanted = "repository_credential_install"
         method = getattr(self.broker, wanted, None)
         if method is None:
@@ -292,7 +297,7 @@ class ApprovalFlow:
             csrf = item["csrf"]
         status = self.status(rid)
         result = status.get("result") or {}
-        if status["state"] != "done" or result.get("action") != "repository_authorize":
+        if status["state"] != "done" or result.get("action") != "repository_authorize" or result.get("service_account"):
             raise ApprovalError("repository_sign_in_not_for_this_browser")
         return csrf
 

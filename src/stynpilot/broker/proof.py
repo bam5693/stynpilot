@@ -32,6 +32,7 @@ import time
 import jwt
 
 from ..identity import account_id
+from . import gitlab_service
 
 _HEX64 = re.compile(r"[a-f0-9]{64}\Z")
 DECISIONS = ("approve", "deny")
@@ -144,10 +145,27 @@ def render_summary(payload):
     if payload.get("kind") == "runner":
         expires = "Expires %s UTC." % str(payload.get("expires_at")).replace("T", " ").rstrip("Z")
         name = str(payload.get("name"))
+        if payload.get("action") in gitlab_service.ACTIONS:
+            purpose = payload["purpose"]
+            name, principal, scope, _ = gitlab_service.ACCOUNTS[purpose]
+            target = f"{name} (GitLab user {principal}) for DeckPlay project {gitlab_service.PROJECT}."
+            if payload["action"] == gitlab_service.REVOKE:
+                return ["Remove the " + purpose + " credential for " + target,
+                        "StyNpilot blocks local use before attempting to revoke that token at GitLab.",
+                        "Review any unverified provider revocation in GitLab. The other credential is unchanged.", expires]
+            return ["Set up or rotate the " + purpose + " credential for " + target,
+                    "Use an expiring token issued to this account with only " + scope + ".",
+                    "StyNpilot verifies the GitLab identity, scope, expiration and project memberships before storing it.",
+                    "This approves credential setup only. Publishing requires a separate approval.",
+                    "This replaces the current credential and attempts to revoke it once the replacement is verified.",
+                    "Private access persists a systemd startup guard that requires StyNpilot Dev34 or newer.", expires]
         if payload.get("action") == "repository_authorize":
+            handoff = ("Uses the separately enrolled, read-only GitLab service account."
+                       if payload["repository"] == gitlab_service.REPOSITORY else
+                       "Continue in the provider browser with the dedicated project-only account.")
             return ["Authorize %s for %s." % (payload["client"], payload["origin"]),
                     "Approved operations %s for %d days." % (", ".join(payload["operations"]), payload["days"]),
-                    "Continue in the provider browser with the dedicated project-only account. This approval never authorizes a push.",
+                    handoff + " This approval never authorizes a push.",
                     "Private access persists a systemd startup guard that requires StyNpilot Dev34 or newer.", expires]
         if payload.get("action") == "repository_revoke":
             return ["Revoke %s's private repository grant for %s." % (payload["client"], payload["origin"]),

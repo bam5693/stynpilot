@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from mcp.types import ToolAnnotations
 
 from ..broker.proof import render_summary
+from ..broker import gitlab_service
 from ..requests import RequestError
 from ..workspace import Workspace, WorkspaceError
 from . import capabilities
@@ -773,6 +774,24 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     def archive_capture_cancel(device_id, job_id):
         return lab_call("repository.archive-cancel", device_id, "archive_capture_cancel", job=job_id)
 
+    def deckplay_credential_status(device_id, purpose):
+        return lab_call("repository.deckplay-credential-status", device_id, "gitlab_service_status", purpose=purpose)
+
+    def request_deckplay_credential(device_id, purpose, action):
+        def work(owner):
+            proposer = ctx.proposer
+            current = broker.runner("gitlab_service_status", {"purpose": purpose})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": gitlab_service.INSTALL if action == "enroll" else gitlab_service.REVOKE,
+                       "name": gitlab_service.REPOSITORY, "client": proposer.client, "purpose": purpose,
+                       "generation": current["generation"], "owner": owner, "device": device_id,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            result, _ = store.submit(kind="runner", software="deckplay-credential-" + purpose, device=device_id,
+                                     owner=owner, proposer=proposer, payload=payload,
+                                     summary=render_summary(payload), expires=expires.timestamp())
+            return receipt(result)
+        return run("repository.request-deckplay-credential", device_id, work, write=True)
+
     # Treat these as public API contracts. New operations extend discovery
     # without changing either tool signature or exposing the registered MCP tool table.
     operations = (
@@ -792,6 +811,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.ArchiveJobInput, archive_capture_status),
         capabilities.Operation("repository.archive-cancel", 1, "GREEN", "workspace.propose",
                                capabilities.ArchiveJobInput, archive_capture_cancel),
+        capabilities.Operation("repository.deckplay-credential-status", 1, "GREEN", "workspace.propose",
+                               capabilities.DeckPlayCredentialPurpose, deckplay_credential_status),
+        capabilities.Operation("repository.request-deckplay-credential", 1, "YELLOW", "workspace.propose",
+                               capabilities.DeckPlayCredentialRequest, request_deckplay_credential),
     )
 
     capabilities.register(server, operations=operations, run=run, bearer=bearer, router=router)

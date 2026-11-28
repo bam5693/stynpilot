@@ -138,7 +138,7 @@ class RunnerToolTests(unittest.TestCase):
         self.broker = FakeBroker()
         from unittest.mock import Mock
         self.lab_probe = Mock(return_value={"launch_enabled": False, "preflight_checks_passed": True})
-        self.readiness = Mock(return_value={"resource_checks_passed": True})
+        self.readiness = Mock(return_value={"resource_checks_passed": True, "model_pin_verified": True})
         self.limiter = RateLimit(per_minute=1000)
         self.router, self.clients = router, clients
         self.server = RunnerToolTests.make_server(self)

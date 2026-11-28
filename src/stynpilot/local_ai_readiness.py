@@ -6,10 +6,13 @@ point-in-time resource check, not a proof of recovery exclusion or egress.
 """
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import subprocess
 from pathlib import Path
+
+from . import local_ai
 
 UNIT = "stynpilot-local-ollama.service"
 GIB = 1024 ** 3
@@ -79,11 +82,11 @@ def evaluate_limits(values):
                     "tasks_max": tasks}
 
 
-def inspect(*, run=command, read=read_bounded, uid=None):
+def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.model_catalog):
     """Fail closed if any mandatory observation is missing or inconsistent."""
     uid = os.getuid() if uid is None else uid
     report = {"unit": UNIT, "resource_checks_passed": False, "checks": {},
-              "limits": {}, "error": None}
+              "limits": {}, "model_pin_verified": False, "error": None}
     checks = report["checks"]
     try:
         if uid <= 0:
@@ -129,8 +132,15 @@ def inspect(*, run=command, read=read_bounded, uid=None):
         # Re-read identity after sampling to reject a restart during observation.
         checks["stable_unit"] = dict(line.split("=", 1) for line in run(SHOW).splitlines()) == info
         report["resource_checks_passed"] = all(checks.values())
+        if checks["loopback_listener"] and checks["stable_unit"]:
+            try:
+                report["model_pin_verified"] = local_ai.pinned_model_present(inventory())
+            except (OSError, http.client.HTTPException, local_ai.LocalAIError):
+                pass
         if not report["resource_checks_passed"]:
             report["error"] = "local_ai_containment_required"
+        elif not report["model_pin_verified"]:
+            report["error"] = "local_ai_model_pin_mismatch"
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, UnicodeError):
         report["error"] = "local_ai_containment_unverified"
     return report

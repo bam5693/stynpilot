@@ -10,9 +10,11 @@ import time
 from contextlib import ExitStack
 
 MODEL = "qwen2.5-coder:7b"
+MODEL_MANIFEST_SHA256 = "dae161e27b0e90dd1856c8bb3209201fd6736d8eb66298e75ed87571486f4364"
 WORKSPACE = "local-ai-pilot"
 MAX_PROMPT = 8192
 MAX_REPLY = 65536
+MAX_MODEL_CATALOG = 32768
 MAX_JOBS = 8
 TTL = 600
 DEADLINE = 240
@@ -53,6 +55,31 @@ def parse_reply(raw):
             or data.get("model") != MODEL or type(data.get("response")) is not str):
         raise LocalAIError("local_ai_invalid_reply")
     return data["response"]
+
+
+def model_catalog():
+    conn = http.client.HTTPConnection("127.0.0.1", 11435, timeout=3)
+    try:
+        conn.request("GET", "/api/tags")
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise LocalAIError("local_ai_model_inventory_unavailable")
+            return response.read(MAX_MODEL_CATALOG + 1)
+    finally:
+        conn.close()
+
+
+def pinned_model_present(raw):
+    if not isinstance(raw, bytes) or len(raw) > MAX_MODEL_CATALOG:
+        return False
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return False
+    if type(data) is not dict or type(data.get("models")) is not list:
+        return False
+    matches = [entry for entry in data["models"] if type(entry) is dict and entry.get("model") == MODEL]
+    return len(matches) == 1 and matches[0].get("digest") == MODEL_MANIFEST_SHA256
 
 
 def infer(body, stop):

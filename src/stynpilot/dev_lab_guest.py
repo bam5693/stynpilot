@@ -2,10 +2,15 @@
 
 import hashlib
 import os
+from pathlib import Path
 import selectors
 import signal
+import shutil
+import stat
 import subprocess
 import time
+
+from . import dev_lab_policy, dev_lab_source
 
 LOG_LIMIT = 8 << 20
 
@@ -31,6 +36,65 @@ def verify_base_image(image):
         actual = hashlib.file_digest(stream, "sha256").hexdigest().encode("ascii")
     if matches[0] != actual:
         raise ValueError("guest image does not match its signed digest")
+
+
+def smoke_media(source, commit, digest, work):
+    """Build fixed read-only KVM media for a verified source artifact."""
+    scenario = dev_lab_policy.scenario_request(commit, "guest_boot_smoke")
+    if type(digest) is not str or not dev_lab_source.SHA256.fullmatch(digest):
+        raise dev_lab_policy.LabError("lab_source_digest_required")
+    work = Path(work)
+    info = work.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise dev_lab_policy.LabError("lab_scratch_not_private")
+    source_media = work / "source-media"
+    source_media.mkdir(mode=0o700)
+    copied = source_media / "source.tar"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(source, flags), "rb") as stream, copied.open("xb") as target:
+        size = os.fstat(stream.fileno())
+        if not stat.S_ISREG(size.st_mode) or not 0 < size.st_size <= dev_lab_source.MAX_ARCHIVE:
+            raise dev_lab_policy.LabError("lab_source_archive_invalid")
+        remaining = size.st_size
+        while remaining and (block := stream.read(min(65536, remaining))):
+            target.write(block)
+            remaining -= len(block)
+        if remaining or stream.read(1):
+            raise dev_lab_policy.LabError("lab_source_archive_invalid")
+    verified = work / "verified"
+    verified.mkdir(mode=0o700)
+    dev_lab_source.stage(copied, verified, commit, digest)
+    shutil.rmtree(verified)
+    (source_media / "sha256sums").write_text(f"{digest}  source.tar\n", encoding="ascii")
+    (source_media / "commit").write_text(commit + "\n", encoding="ascii")
+    seed = work / "seed"
+    seed.mkdir(mode=0o700)
+    (seed / "meta-data").write_text("instance-id: stynpilot-guest-source-smoke\nlocal-hostname: stynpilot-guest\n",
+                                    encoding="ascii")
+    (seed / "user-data").write_text(
+        "#cloud-config\n"
+        "bootcmd:\n"
+        "  - [systemctl, stop, --no-block, systemd-networkd-wait-online.service]\n"
+        "runcmd:\n"
+        "  - |\n"
+        "    set -eu\n"
+        "    trap 'systemctl poweroff --no-block' EXIT\n"
+        "    test \"$(cat /sys/class/dmi/id/product_name)\" = STYNPILOT-DISPOSABLE\n"
+        "    test \"$(ls /sys/class/net)\" = lo\n"
+        "    mkdir -p /mnt/stynpilot-lab\n"
+        "    mount -o ro,nosuid,nodev,noexec /dev/sr1 /mnt/stynpilot-lab\n"
+        "    cd /mnt/stynpilot-lab\n"
+        f"    test \"$(cat commit)\" = {commit}\n"
+        f"    test \"$(cat sha256sums)\" = '{digest}  source.tar'\n"
+        "    sha256sum --strict -c sha256sums >/dev/ttyS0\n"
+        "    echo STYNPILOT_GUEST_BOOT_OK >/dev/ttyS0\n",
+        encoding="ascii")
+    seed_iso, payload_iso = work / "seed.iso", work / "payload.iso"
+    for volume, directory, iso in (("cidata", seed, seed_iso), ("SPARTIFACT", source_media, payload_iso)):
+        subprocess.run(["/usr/bin/genisoimage", "-quiet", "-output", iso, "-volid", volume,
+                        "-joliet", "-rock", directory], env={"LC_ALL": "C"},
+                       timeout=20, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return seed_iso, payload_iso, scenario
 
 
 def boot_command(prepared, overlay, seed, payload=None, *, memory_mib=3072):

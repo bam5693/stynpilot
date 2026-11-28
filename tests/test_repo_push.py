@@ -65,6 +65,34 @@ class PushTests(unittest.TestCase):
             repo_git.validate_push("main", self.base, repo_push.ZERO)
         self.assertEqual(self.base, self.git(self.remote, "rev-parse", "refs/heads/work/demo"))
 
+    def test_deckplay_bound_transport_preserves_approved_ancestry_and_workflows(self):
+        self.publish(self.base, repo_push.ZERO)
+        self.git(self.remote, "update-ref", "refs/heads/main", self.base)
+        branch = "work/stynpilot-fixture"
+        self.git(self.local, "switch", "-c", branch)
+        commit = self.commit("reviewed change")
+
+        def push(commit, expected, anchor="refs/heads/main", tree=None):
+            bundle = repo_git.run(repo_git.EXPORT, [branch, commit], self.local)
+            proof = repo_push.DeckPlayPublication(tree or self.git(self.local, "rev-parse", commit + "^{tree}"),
+                                                  self.base, anchor)
+            repo_push.push_bundle(bundle, branch, commit, expected, "", remote=str(self.remote), deckplay=proof)
+
+        with self.assertRaisesRegex(repo_git.WorkspaceError, "deckplay_publication_anchor_changed"):
+            push(commit, repo_push.ZERO, anchor="refs/heads/missing")
+        with self.assertRaisesRegex(repo_git.WorkspaceError, "deckplay_publication_provenance_changed"):
+            push(commit, repo_push.ZERO, tree="f" * 40)
+        push(commit, repo_push.ZERO)
+        self.assertEqual(commit, self.git(self.remote, "rev-parse", "refs/heads/" + branch))
+        self.assertEqual(self.base, self.git(self.remote, "rev-parse", "refs/heads/main"))
+        self.git(self.local, "reset", "--hard", self.base)
+        (self.local / ".gitlab-ci.yml").write_text("workflow fixture\n")
+        self.git(self.local, "add", ".gitlab-ci.yml")
+        configuration = self.commit("changed workflow")
+        with self.assertRaisesRegex(repo_git.WorkspaceError, "deckplay_publication_configuration_changed"):
+            push(configuration, commit)
+        self.assertEqual(commit, self.git(self.remote, "rev-parse", "refs/heads/" + branch))
+
     def test_push_hook_checks_the_remote_state_on_the_actual_connection(self):
         self.publish(self.base, repo_push.ZERO)
         intervening = self.commit("intervening")

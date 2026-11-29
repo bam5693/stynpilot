@@ -187,6 +187,14 @@ def render_summary(payload):
                       "Refused if GitHub or a mirror changed since this was prepared. Each mirror is all-or-nothing; "
                       "CI is skipped on GitLab.", expires]
             return lines
+        if payload.get("action") == "board_enroll":
+            return ["Give AI client %s (%s, \"%s\") its own identity on the shared task board." % (
+                        payload.get("client"), payload.get("client_kind"), payload.get("client_name")),
+                    "Projects: %s. %s" % (", ".join(payload.get("projects") or []),
+                                          "It may assign tasks to other assistants." if payload.get("can_assign")
+                                          else "It may assign tasks only to itself."),
+                    "The board only coordinates work: it grants no permission and runs nothing. Every action still "
+                    "needs its own GREEN scope or your approval. You can revoke this identity at any time.", expires]
         if payload.get("action") == "mirror_destination":
             return ["Register the Raspberry Pi as DeckPlay's local mirror and backup destination: %s" % payload.get("url"),
                     "Enter a Forgejo access token for that repository only (repository read and write). The phone binds it "

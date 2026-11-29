@@ -187,6 +187,27 @@ class Board:
         except (Denied, sqlite3.IntegrityError):
             raise ValueError("Invalid or duplicate assistant") from None
 
+    def apply_enrollment(self, client_id, name, kind, projects, *, can_assign=False):
+        """Owner-approved enrollment (Dev40): add the identity, or update its projects/assign flag. Idempotent, so the
+        owner service can replay every completed approval at start-up. Never re-enables a revoked identity."""
+        projects = sorted({_name(p) for p in projects}) if type(projects) in (list, tuple) else None
+        if (type(client_id) is not str or not CLIENT.fullmatch(client_id) or kind not in KINDS
+                or not projects or len(projects) > 16):
+            raise ValueError("Valid client id, kind and one to sixteen projects required")
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM assistants WHERE client_id=?", (client_id,)).fetchone()
+            if row is None:
+                db.execute("INSERT INTO assistants VALUES(?,?,?,?,?,?,?,?)",
+                           (client_id, _name(name), kind, json.dumps(projects), 1 if can_assign is True else 0, 5, 20, 1))
+                self._event(db, "owner", "enroll", None, name)
+                return "enrolled"
+            if (json.loads(row["projects"]), bool(row["can_assign"])) == (projects, can_assign is True):
+                return "unchanged"
+            db.execute("UPDATE assistants SET projects=?, can_assign=? WHERE client_id=?",
+                       (json.dumps(projects), 1 if can_assign is True else 0, client_id))
+            self._event(db, "owner", "enrollment_changed", None, name)
+            return "updated"
+
     def revoke_assistant(self, client_id):
         """Disable one identity. Its tasks are blocked and their claims released; others are untouched."""
         now = self.clock()
@@ -652,4 +673,6 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
             ("commander_task_summary", "Summarize a project's task board", "Read-only counts per assistant.",
              summary, READ_ONLY)):
         server.tool(name=name, title=title, description=text, annotations=ann)(fn)
-    return board
+    # The same functions, for the stable ``stynpilot_invoke`` operations (no reconnect needed).
+    return {"create": create, "claim": claim, "progress": progress, "finish": finish, "withdraw": withdraw,
+            "instruct": instruct, "ack": ack, "list": listing, "summary": summary}

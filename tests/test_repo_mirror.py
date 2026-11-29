@@ -201,3 +201,25 @@ class InstallerMirrorTests(unittest.TestCase):
         self.assertEqual(self.calls[-1][0]["pi_url"], url)
         self.assertEqual(set(self.calls[-1][1]), {"github", "gitlab", "pi"})
         self.assertTrue(planned["ok"])
+
+
+class InstallerBoardEnrollmentTests(InstallerMirrorTests):
+    test_plan_is_read_only_and_sync_needs_the_exact_passkey_approval = None
+    test_pi_destination_registration_is_a_phone_typed_token = None
+
+    def test_board_identity_needs_the_owners_passkey_for_exactly_that_identity(self):
+        from datetime import datetime, timedelta, timezone
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = {"kind": "runner", "action": "board_enroll", "name": "task-board", "owner": "owner",
+                   "device": "dtdev_SYNTHETIC900", "client": "claude-connector", "client_kind": "claude",
+                   "client_name": "claude", "projects": ["deckplay-hq", "stynpilot"], "can_assign": False,
+                   "expires_at": expires}
+        for bad in ({**payload, "projects": ["stynpilot", "deckplay-hq"]}, {**payload, "client_kind": "root"},
+                    {**payload, "can_assign": "yes"}, {**payload, "projects": []}, {**payload, "extra": 1}):
+            self.assertFalse(self.approve(bad)["ok"], bad)
+        self.assertEqual(self.approve(payload, passkey=False)["error"], "board_enrollment_requires_passkey")
+        answer = self.approve(payload)
+        self.assertEqual(answer["result"], {"ok": True, "action": "board_enroll", "client": "claude-connector",
+                                            "state": "approved"})
+        self.assertIn("grants no permission", " ".join(answer["summary"]))
+        self.assertFalse(self.approve(payload).get("ok"))

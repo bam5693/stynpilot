@@ -939,6 +939,22 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("repository.request-mirror-destination", device_id, work, write=True)
 
+    def request_board_enrollment(device_id, projects, can_assign=False):
+        """YELLOW: this AI client's own identity on the shared task board (owner passkey)."""
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(minutes=30)
+            payload = {"kind": "runner", "action": "board_enroll", "name": "task-board", "owner": owner,
+                       "device": device_id, "client": proposer.client, "client_kind": proposer.kind,
+                       "client_name": proposer.name, "projects": sorted(set(projects)), "can_assign": can_assign,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="task-board-" + proposer.name, device=device_id,
+                                     owner=owner, proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("board.request-enrollment", device_id, work, write=True)
+
     def request_batch(device_id, request_ids, resume_request_id):
         """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
         from ..broker import batch as batching
@@ -976,6 +992,40 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
     # Treat these as public API contracts. New operations extend discovery
     # without changing either tool signature or exposing the registered MCP tool table.
+    board_fns = None
+    if task_board is not None:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+        from ..board import register as register_board
+
+        def board_authorized(client):
+            header = bearer()
+            if header is None:
+                return False
+            try:
+                actor, _ = gate.check(header, router.ownership.device_id)
+            except (AccessDenied, ClientDenied):
+                return False
+            return actor.client == client
+
+        board_fns = register_board(server, task_board, get_access_token=get_access_token, authorize_client=board_authorized)
+
+    def board_op(name, model, key):
+        def handler(device_id, **arguments):
+            if device_id != router.ownership.device_id:
+                return {"ok": False, "error": "device_not_owned_or_expired"}
+            return board_fns[key](**arguments)
+        return capabilities.Operation(name, 1, "GREEN", "workspace.propose", model, handler)
+    board_ops = () if board_fns is None else (
+        board_op("board.create", capabilities.BoardCreate, "create"),
+        board_op("board.claim", capabilities.EmptyInput, "claim"),
+        board_op("board.progress", capabilities.BoardProgress, "progress"),
+        board_op("board.finish", capabilities.BoardFinish, "finish"),
+        board_op("board.withdraw", capabilities.BoardTask, "withdraw"),
+        board_op("board.instruct", capabilities.BoardInstruct, "instruct"),
+        board_op("board.ack", capabilities.BoardAck, "ack"),
+        board_op("board.list", capabilities.BoardProject, "list"),
+        board_op("board.summary", capabilities.BoardSummary, "summary"))
+
     operations = (
         capabilities.Operation("runner.status", 1, "GREEN", "health.read", capabilities.EmptyInput, runner_status),
         capabilities.Operation("workspace.list", 1, "GREEN", "health.read", capabilities.EmptyInput, workspace_list),
@@ -1024,6 +1074,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayPublishRequest, request_deckplay_publish),
         capabilities.Operation("deckplay.request-github-credential", 1, "YELLOW", "workspace.propose",
                                capabilities.EmptyInput, request_deckplay_github_credential),
+        capabilities.Operation("board.request-enrollment", 1, "YELLOW", "workspace.propose",
+                               capabilities.BoardEnrollmentRequest, request_board_enrollment),
         capabilities.Operation("repository.mirror-plan", 1, "GREEN", "workspace.propose",
                                capabilities.EmptyInput, mirror_plan),
         capabilities.Operation("repository.request-mirror-sync", 1, "YELLOW", "workspace.propose",
@@ -1036,23 +1088,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                   capabilities.EmptyInput, archive_shares),
            capabilities.Operation("repository.archive-unshare", 1, "GREEN", "workspace.propose",
                                   capabilities.ArchiveUnshareInput, archive_unshare)) if archive_store is not None else ()),
+        *board_ops,
     )
 
     capabilities.register(server, operations=operations, run=run, bearer=bearer, router=router)
 
 
-    if task_board is not None:
-        from mcp.server.auth.middleware.auth_context import get_access_token
-        from ..board import register as register_board
-
-        def board_authorized(client):
-            header = bearer()
-            if header is None:
-                return False
-            try:
-                actor, _ = gate.check(header, router.ownership.device_id)
-            except (AccessDenied, ClientDenied):
-                return False
-            return actor.client == client
-
-        register_board(server, task_board, get_access_token=get_access_token, authorize_client=board_authorized)

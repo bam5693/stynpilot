@@ -53,7 +53,7 @@ _CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "gitlab_ser
                             "repository_archive_share", "batch", "repo_push", "lab_enroll", "repository_authorize",
                             "repository_revoke", "repository_suspend", "repository_resume", "deckplay_publish",
                             "local_ai_contain", "local_ai_contain_rollback", "repository_mirror_sync",
-                            "mirror_destination"})
+                            "mirror_destination", "board_enroll"})
 
 
 class RequestError(Exception):
@@ -325,6 +325,13 @@ class RequestStore:
         if row["result"]:
             receipt["result"] = json.loads(row["result"])
         return receipt
+
+    def completed(self, action):
+        """Owner-side replay: payloads of this owner store's DONE runner requests for one action, oldest first."""
+        with self._tx() as db:
+            rows = db.execute("SELECT payload FROM requests WHERE kind='runner' AND state='done' ORDER BY created").fetchall()
+        found = [json.loads(row["payload"]) for row in rows]
+        return [p for p in found if p.get("action") == action]
 
     def payload(self, request_id_value):
         """The exact stored payload, for the owner's approval page and the executor (never for AIs)."""

@@ -529,6 +529,8 @@ class Executor:
                 raise ExecutionDenied("local_ai_containment_requires_passkey")
             if payload.get("action") == "repository_mirror_sync":
                 raise ExecutionDenied("mirror_requires_passkey")
+            if payload.get("action") == "board_enroll":
+                raise ExecutionDenied("board_enrollment_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
         return rid
@@ -816,6 +818,8 @@ class Executor:
             return self._check_contain_payload(payload)
         if action in ("repository_mirror_sync", "mirror_destination"):
             return self._check_mirror_payload(payload)
+        if action == "board_enroll":
+            return self._check_board_payload(payload)
         lab_request = action == "lab_enroll"
         if self.jobs is None and not lab_request:
             raise ExecutionDenied("runner_not_available")
@@ -1366,6 +1370,8 @@ class Executor:
             return self._deckplay_publish(payload)
         if action in (CONTAIN, UNCONTAIN):
             return self._local_ai_contain(payload)
+        if action == "board_enroll":
+            return {"ok": True, "action": action, "client": payload["client"], "state": "approved"}
         if action == "repository_mirror_sync":
             from . import mirror
             from .repo_push import Transport
@@ -1474,6 +1480,35 @@ class Executor:
             raise ExecutionDenied("plan_invalid_or_expired")
         if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
             raise ExecutionDenied("mirror_decision_unavailable")
+        return payload
+
+    _BOARD_KEYS = frozenset({"client", "client_kind", "client_name", "projects", "can_assign"})
+
+    def _check_board_payload(self, payload):
+        """Owner-approved task-board identity (Dev40 #6). The installer only proves the owner's passkey decision for
+        exactly this identity and project list; the owner service applies it to its own board after approval."""
+        from ..server.clients import KINDS
+        from ..board import NAME as board_names
+        projects = payload.get("projects")
+        if (set(payload) != self._RUNNER_KEYS | self._BOARD_KEYS or payload["owner"] != self.owner
+                or payload["device"] != self.device or payload["name"] != "task-board"
+                or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])
+                or payload["client_kind"] not in KINDS
+                or type(payload["client_name"]) is not str or not board_names.fullmatch(payload["client_name"])
+                or type(projects) is not list or not 1 <= len(projects) <= 16 or sorted(set(projects)) != projects
+                or any(type(p) is not str or not board_names.fullmatch(p) for p in projects)
+                or type(payload["can_assign"]) is not bool):
+            raise ExecutionDenied("board_enrollment_invalid")
+        if self.passkeys is None:
+            raise ExecutionDenied("board_enrollment_unavailable")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("board_enrollment_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("board_enrollment_decision_unavailable")
         return payload
 
     def _archive_call(self, call, args):

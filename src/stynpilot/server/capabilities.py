@@ -57,6 +57,62 @@ class MirrorDestinationRequest(EmptyInput):
                      max_length=300)
 
 
+_BOARD_NAME = r"^[a-z0-9][a-z0-9._-]{0,63}$"
+
+
+class BoardEnrollmentRequest(EmptyInput):
+    projects: list[Annotated[str, Field(pattern=_BOARD_NAME)]] = Field(min_length=1, max_length=16)
+    can_assign: bool = False
+
+
+class BoardCreate(EmptyInput):
+    project: str = Field(pattern=_BOARD_NAME)
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=8000)
+    assignee_client_id: str = Field(default="", max_length=128)
+    claims: list[Annotated[str, Field(max_length=170)]] = Field(default_factory=list, max_length=16)
+    priority: int = Field(default=3, ge=1, le=5)
+    ref: str = Field(default="", max_length=200)
+    kind: Literal["work", "review"] = "work"
+    parent_task_id: str = Field(default="", max_length=64)
+
+
+class BoardTask(EmptyInput):
+    task_id: str = Field(min_length=1, max_length=64)
+
+
+class BoardLease(BoardTask):
+    lease_id: str = Field(min_length=1, max_length=64)
+
+
+class BoardProgress(BoardLease):
+    percent: int = Field(ge=0, le=100)
+    note: str = Field(default="", max_length=2000)
+
+
+class BoardFinish(BoardLease):
+    outcome: Literal["done", "failed"]
+    summary: str = Field(default="", max_length=8000)
+    verdict: str = Field(default="", max_length=32)
+
+
+class BoardInstruct(BoardTask):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class BoardAck(BoardLease):
+    instruction_id: str = Field(min_length=1, max_length=64)
+
+
+class BoardProject(EmptyInput):
+    project: str = Field(pattern=_BOARD_NAME)
+    include_finished: bool = False
+
+
+class BoardSummary(EmptyInput):
+    project: str = Field(pattern=_BOARD_NAME)
+
+
 class LabEnrollmentInput(EmptyInput):
     repository: str = Field(pattern=r"^bam5693/stynpilot$", min_length=17, max_length=17)
 

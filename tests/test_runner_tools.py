@@ -645,6 +645,42 @@ class RunnerToolTests(unittest.TestCase):
         self.clients.revoke("claude-connector")
         self.assertFalse(self.call("commander_task_list", query, "claude")["ok"])
 
+    def test_board_enrollment_is_requested_then_applied_only_from_approved_requests(self):
+        from stynpilot.board import Board
+        from stynpilot.service import apply_board_enrollments, _board_after_run
+        board = Board(self.tmp / "state" / "task-board.sqlite3")
+        self.server = self.make_server(task_board=board)
+
+        def invoke(operation, arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        self.assertFalse(invoke("board.create", {"project": "stynpilot", "title": "x"})["ok"])   # not enrolled yet
+        for token, projects in (("chatgpt", ["deckplay-hq", "stynpilot"]), ("claude", ["stynpilot"])):
+            filed = invoke("board.request-enrollment", {"projects": projects, "can_assign": token == "chatgpt"}, token)
+            self.assertTrue(filed["ok"], filed)
+            payload = self.store.payload(filed["result"]["request_id"])
+            self.assertEqual(payload["action"], "board_enroll")
+            self.assertFalse(filed["result"]["approved_by_ai"])
+            self.assertEqual(apply_board_enrollments(board, self.store), 0 if token == "chatgpt" else 1)  # pending: not applied
+            self.store.transition(filed["result"]["request_id"], "pending", "approved")
+            self.store.transition(filed["result"]["request_id"], "approved", "running")
+            self.store.transition(filed["result"]["request_id"], "running", "done", result={"ok": True})
+            _board_after_run([board])(payload, filed["result"]["request_id"], {"ok": True})
+        self.assertEqual(apply_board_enrollments(board, self.store), 2)              # replay is idempotent
+        with board._tx() as db:
+            names = {r["client_id"]: (r["name"], r["kind"], r["can_assign"]) for r in db.execute("SELECT * FROM assistants")}
+        self.assertEqual(names, {"chatgpt-connector": ("chatgpt", "chatgpt", 1), "claude-connector": ("claude", "claude", 0)})
+        created = invoke("board.create", {"project": "stynpilot", "title": "Review Dev40",
+                                          "assignee_client_id": "claude-connector"})
+        self.assertTrue(created["ok"], created)
+        claimed = invoke("board.claim", {}, "claude")["result"]
+        self.assertEqual(claimed["task_id"], created["result"]["task_id"])
+        self.assertTrue(invoke("board.progress", {"task_id": claimed["task_id"], "lease_id": claimed["lease_id"],
+                                                  "percent": 40}, "claude")["ok"])
+        self.assertTrue(invoke("board.summary", {"project": "stynpilot"})["ok"])
+        self.assertFalse(invoke("board.create", {"project": "stynpilot", "title": "x"}, "readonly")["ok"])
+        self.assertEqual(invoke("board.request-enrollment", {"projects": ["Bad Name"]})["error"],
+                         "capability_arguments_invalid")
+
     # -- asking the owner --------------------------------------------------------------------------------
     def test_setup_and_authorization_requests_are_filed_for_the_owner_only(self):
         out = self.call("commander_request_runner_setup", self.d())

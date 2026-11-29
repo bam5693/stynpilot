@@ -302,6 +302,27 @@ def _owner_after_approval(get_vault, *, sleep=time.sleep, attempts=20):
     return after
 
 
+def apply_board_enrollments(board, store, payloads=None):
+    """Apply owner-approved task-board identities (idempotent). Bad entries are skipped, never partially applied."""
+    applied = 0
+    for payload in (store.completed("board_enroll") if payloads is None else payloads):
+        try:
+            board.apply_enrollment(payload["client"], payload["client_name"], payload["client_kind"],
+                                   payload["projects"], can_assign=payload["can_assign"])
+            applied += 1
+        except (KeyError, TypeError, ValueError):
+            logging.getLogger("stynpilot.board").warning("approved board enrollment could not be applied")
+    return applied
+
+
+def _board_after_run(board_ref):
+    def after(payload, rid, result):
+        if payload.get("action") == "board_enroll" and result.get("ok") and board_ref[0] is not None:
+            apply_board_enrollments(board_ref[0], None, [payload])
+        return result
+    return after
+
+
 def _owner_before_run(state, get_vault, restore_status=None):
     """Owner-side steps before the installer is asked: the upgrade backup, and the durable rotation marker."""
     upgrade = _owner_backup_before_upgrade(state)
@@ -425,13 +446,15 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
     store = RequestStore(state / "requests.sqlite3", clock=clock)
     broker = broker or BrokerClient(config.broker_socket)
     service_vault = [None]                                  # the owner vault, once it exists (the approval flow needs it later)
+    board_ref = [None]                                      # the owner's task board, once opened below
     flow = ApprovalFlow(store=store, broker=broker,
                         exchange=exchange or token_exchange(token_endpoint=config.token_endpoint,
                                                             client_id=config.approval_client_id,
                                                             redirect_uri=config.redirect_uri),
                         authorize={"endpoint": config.authorize_endpoint, "client_id": config.approval_client_id,
                                    "redirect_uri": config.redirect_uri},
-                        clock=clock, background=True, before_run=_owner_before_run(state, lambda: service_vault[0], broker.status))
+                        clock=clock, background=True, before_run=_owner_before_run(state, lambda: service_vault[0], broker.status),
+                        after_run=_board_after_run(board_ref))
     recovered, waiting = flow.recover(patient=True)        # settle what the installer already knows, BEFORE accepting anything
     service = OwnerService(flow, None, None, recovered, waiting)
     try:
@@ -501,13 +524,17 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
                             archive_store=archives)
         # An existing private board is provisioned by the owner. The service
         # never derives board grants from the general workspace or token grants.
+        # Dev40: the board always exists (an empty board admits nobody). Identities come ONLY from completed,
+        # passkey-approved ``board_enroll`` requests in this owner's own request store, replayed here at start-up and
+        # applied right after each approval.
         board_path = state / "task-board.sqlite3"
-        if os.path.lexists(board_path):
-            from .board import Board
-            try:
-                runner_tools["task_board"] = Board(board_path)
-            except (OSError, ValueError, sqlite3.Error):
-                logging.getLogger("stynpilot.board").warning("private task board unavailable")
+        from .board import Board
+        try:
+            runner_tools["task_board"] = board = Board(board_path)
+            board_ref[0] = board
+            apply_board_enrollments(board, store)
+        except (OSError, ValueError, sqlite3.Error):
+            logging.getLogger("stynpilot.board").warning("private task board unavailable")
         service.mcp = (start_mcp or run.start)(router=router, public_host=config.mcp_public_host,
                                                port=config.mcp_port, propose=propose, diag=diag, runner=runner_tools)
     except Exception:

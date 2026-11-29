@@ -431,6 +431,12 @@ class JobRunner:
         argv = runner.build_argv(recipe_id, args, real)
         recipe = runner.RECIPES[recipe_id]
         limits = {"seconds": recipe.seconds, "memory_mb": recipe.memory_mb, "tasks": recipe.tasks, "writes": recipe.writes}
+        if recipe.tmp_mb != runner.TMP_MB:
+            limits["tmp_mb"] = recipe.tmp_mb
+        if recipe.public_network:
+            if not getattr(self.backend, "enforces_limits", False):
+                raise JobError("public_network_needs_the_systemd_sandbox")      # never unfiltered network
+            limits.update(network=True, resolver=True, public_only=True)
         return self._start(real, recipe_id, argv, limits, recipe.seconds)
 
     @staticmethod

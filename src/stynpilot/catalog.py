@@ -49,6 +49,39 @@ _ENTRIES = {
         "packages": ("htop",),
         "note": "Small, read-only system monitor from the Ubuntu archive. Used to prove the general install path.",
     },
+    # Dev41 development toolchain (Ubuntu archive only). Catalog entries can be grouped into ONE approval with
+    # approvals.request-batch; each keeps its own backup and rollback.
+    "nodejs": {
+        "kind": "apt",
+        "title": "Node.js and npm (JavaScript runtime and package manager)",
+        "packages": ("nodejs", "npm"),
+        "note": "For JavaScript projects: npm test and lockfile dependency setup (npm-ci recipe) in the sandbox.",
+    },
+    "postgresql": {
+        "kind": "apt",
+        "title": "PostgreSQL (database server, for local tests)",
+        "packages": ("postgresql",),
+        "note": "Ubuntu starts its default cluster on 127.0.0.1:5432 after install; project tests use their own throwaway "
+                "cluster inside the sandbox (postgres-test recipe) and never this one.",
+    },
+    "build-essential": {
+        "kind": "apt",
+        "title": "Build tools (gcc, make, libc headers)",
+        "packages": ("build-essential",),
+        "note": "Compilers for projects with native code.",
+    },
+    "python3-venv": {
+        "kind": "apt",
+        "title": "Python virtual environments",
+        "packages": ("python3-venv", "python3-pip"),
+        "note": "Isolated Python environments for project tests.",
+    },
+    "sqlite3": {
+        "kind": "apt",
+        "title": "SQLite command-line tool",
+        "packages": ("sqlite3",),
+        "note": "Inspect local SQLite test databases.",
+    },
 }
 CATALOG = MappingProxyType(_ENTRIES)
 

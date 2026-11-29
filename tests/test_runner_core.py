@@ -240,3 +240,35 @@ class SandboxUnit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublicNetworkRecipeTests(unittest.TestCase):
+    """Dev41: npm ci fetches lockfile-pinned packages from the public internet only, with no lifecycle scripts."""
+    def test_npm_ci_is_exact_and_takes_no_arguments(self):
+        from stynpilot import runner
+        recipe = runner.RECIPES["npm-ci"]
+        self.assertTrue(recipe.public_network)
+        self.assertIn("--ignore-scripts", recipe.argv)
+        self.assertIn("--userconfig=/dev/null", recipe.argv)
+        for args in (["--foreground-scripts"], ["--ignore-scripts=false"], ["left-pad"]):
+            with self.assertRaises(runner.RunnerError):
+                runner.build_argv("npm-ci", args, "/home/owner/StyNpilot-Projects/demo")
+        self.assertFalse(any(r.public_network for name, r in runner.RECIPES.items() if name != "npm-ci"))
+
+    def test_public_only_units_deny_this_computer_and_local_networks(self):
+        from stynpilot import runner
+        cmd = runner.unit_command("a" * 32, ["/usr/bin/npm", "ci"], "/home/owner/StyNpilot-Projects/demo", seconds=60,
+                                  memory_mb=512, tasks=32, network=True, resolver=True, public_only=True)
+        props = [cmd[i + 1] for i, v in enumerate(cmd) if v == "-p"]
+        deny = [p for p in props if p.startswith("IPAddressDeny=")]
+        self.assertEqual(len(deny), 1)
+        for net in ("localhost", "10.0.0.0/8", "100.64.0.0/10", "192.168.0.0/16", "172.16.0.0/12", "link-local"):
+            self.assertIn(net, deny[0].split("=", 1)[1].split())
+        self.assertIn("IPAddressAllow=127.0.0.53/32", props)            # only the local DNS stub
+        self.assertIn("PrivateNetwork=no", props)
+        with self.assertRaises(runner.RunnerError):
+            runner.unit_command("a" * 32, ["/usr/bin/npm"], "/home/owner/StyNpilot-Projects/demo", seconds=60,
+                                memory_mb=256, tasks=32, public_only=True)
+        plain = runner.unit_command("a" * 32, ["/usr/bin/npm"], "/home/owner/StyNpilot-Projects/demo", seconds=60,
+                                    memory_mb=256, tasks=32)
+        self.assertIn("PrivateNetwork=yes", plain)

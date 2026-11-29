@@ -31,6 +31,20 @@ ENV_REQUIRED = {
 SHOW = ("/usr/bin/systemctl", "--user", "show", "--no-pager",
         "--property=ActiveState,MainPID,ControlGroup,KillMode", UNIT)
 LISTEN = ("/usr/bin/ss", "-H", "-ltnp", "sport", "=", ":11435")
+# Dev41: the owner service is itself a sandboxed user service, and on the live Ryzen it may not read another
+# process's /proc/<pid>/environ (stage "environment" failed). Then the unit's own configured Environment is used.
+ENV_SHOW = ("/usr/bin/systemctl", "--user", "show", "--no-pager", "--property=Environment", UNIT)
+
+
+def unit_environment(run):
+    """The unit's configured Environment= as KEY=VALUE bytes entries; refuses quoting it cannot parse exactly."""
+    lines = run(ENV_SHOW).splitlines()
+    if len(lines) != 1 or not lines[0].startswith("Environment="):
+        raise ValueError("unit environment unavailable")
+    value = lines[0][len("Environment="):]
+    if any(c in value for c in "\"'\\\t"):
+        raise ValueError("unit environment not exactly parseable")
+    return [item.encode() for item in value.split(" ") if item]
 
 
 def read_bounded(path, limit=65536):
@@ -122,17 +136,25 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
         # Inspect only these fixed environment settings, never return raw environment.
         # Duplicate keys are refused rather than choosing one.
         stage = "environment"
-        env = read(proc / "environ")
+        try:
+            items = read(proc / "environ").split(b"\0")
+            report["environment_source"] = "process"
+        except PermissionError:
+            items = unit_environment(run)
+            report["environment_source"] = "unit"
         for key, expected in ENV_REQUIRED.items():
-            entries = [item[len(key)+1:] for item in env.split(b"\0") if item.startswith(key+b"=")]
+            entries = [item[len(key)+1:] for item in items if item.startswith(key+b"=")]
             checks[key.decode().lower()] = entries == [expected]
         stage = "listener"
         lines = run(LISTEN).splitlines()
         fields = lines[0].split() if len(lines) == 1 else []
+        owner_shown = "users:" in lines[0] if len(lines) == 1 else True
         checks["loopback_listener"] = (
-            len(fields) >= 6 and fields[0] == "LISTEN"
-            and fields[3] == "127.0.0.1:11435"
-            and re.search(r"\bpid=" + str(pid) + r"\b", lines[0]) is not None)
+            len(fields) >= 5 and fields[0] == "LISTEN" and fields[3] == "127.0.0.1:11435"
+            and (re.search(r"\bpid=" + str(pid) + r"\b", lines[0]) is not None if owner_shown else True))
+        # Without permission to see other processes' sockets, ss shows no owner: then this is the ONLY listener on
+        # the port, on loopback, while the identified unit stays active (re-checked below). Reported, not hidden.
+        report["listener_source"] = "process" if owner_shown else "address_only"
         # Re-read identity after sampling to reject a restart during observation.
         checks["stable_unit"] = dict(line.split("=", 1) for line in run(SHOW).splitlines()) == info
         report["resource_checks_passed"] = all(checks.values())

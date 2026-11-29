@@ -107,10 +107,16 @@ class Recipe:
     memory_mb: int = 2048
     tasks: int = 256
     writes: bool = True               # may the command write inside the workspace (ProtectSystem + ReadWritePaths)
+    public_network: bool = False      # Dev41: dependency fetches only; public internet, never local/private addresses
+    tmp_mb: int = 256                 # size of the private memory-backed /tmp (counts against memory_mb)
 
 
 _GIT = ("/usr/bin/git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
         "-c", "protocol.allow=never", "-c", "core.pager=cat")
+_PGTEST = ("/usr/bin/python3", "-IB", "-c",
+           "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
+           "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
+           "from stynpilot.pgtest import main;raise SystemExit(main())")
 _GIT_WORKER = ("/usr/bin/python3", "-IB", "-c",
                "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
                "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
@@ -124,6 +130,18 @@ RECIPES = {r.id: r for r in (
            positional="relpath"),
     Recipe("make", "make", ("/usr/bin/make",), flags=frozenset({"-k", "-n", "-s"}), flag_patterns=(_JOBS,), positional="word"),
     Recipe("npm-test", "npm test", ("/usr/bin/npm", "test"), max_extra=0),
+    # Dev41 dependency setup (GREEN): exactly what package-lock.json lists (npm verifies each package's integrity), NO
+    # lifecycle scripts (so no downloaded code runs), user/global npm config ignored, public internet only.
+    Recipe("npm-ci", "npm ci (lockfile, no scripts)",
+           ("/usr/bin/npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--userconfig=/dev/null",
+            "--globalconfig=/dev/null", "--cache=/tmp/npm-cache", "--update-notifier=false"),
+           max_extra=0, seconds=900, memory_mb=2048, tasks=256, public_network=True, tmp_mb=1024),
+    # Dev41 local database tests (GREEN, no network): a throwaway PostgreSQL cluster in the job's private /tmp, unix
+    # socket only (no TCP at all), then ``npm test`` / ``pytest`` with PGHOST/DATABASE_URL pointing at it; gone after.
+    Recipe("postgres-npm-test", "npm test with a throwaway PostgreSQL", _PGTEST + ("npm-test",), max_extra=0,
+           seconds=900, memory_mb=2048, tmp_mb=768),
+    Recipe("postgres-pytest", "pytest with a throwaway PostgreSQL", _PGTEST + ("pytest",), max_extra=0,
+           seconds=900, memory_mb=2048, tmp_mb=768),
     Recipe("cargo-test", "cargo test", ("/usr/bin/cargo", "test", "--offline"), flags=frozenset({"-q", "--release"}), positional="word"),
     Recipe("ruff-check", "ruff check", ("/usr/bin/ruff", "check", "--no-cache"), flags=frozenset({"--statistics"}),
            positional="relpath", seconds=300, writes=False),
@@ -213,7 +231,14 @@ IO_WRITE_BPS = 64 * 1024 * 1024    # EXACT bytes per second ceiling per disk (sy
 RESOLVER_FILE = "/run/systemd/resolve/stub-resolv.conf"
 
 
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False):
+# Addresses a public-network job may never reach: this computer, the local network, the tailnet (the Pi, the approval
+# page), link-local metadata. IPAddressAllow wins over IPAddressDeny, so ONLY the local DNS stub is re-opened.
+PRIVATE_NETS = ("localhost", "link-local", "multicast", "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12",
+                "192.168.0.0/16", "198.18.0.0/15", "fc00::/7")
+DNS_STUB = "127.0.0.53/32"
+
+
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, public_only=False, tmp_mb=TMP_MB):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -224,6 +249,8 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
     for number in (seconds, memory_mb, tasks):
         if type(number) is not int or not 0 < number <= 86400:
             raise RunnerError("limit_invalid")
+    if type(tmp_mb) is not int or not 16 <= tmp_mb <= 4096 or (tmp_mb != TMP_MB and tmp_mb >= memory_mb):
+        raise RunnerError("limit_invalid")         # a bigger /tmp (memory-backed) must still fit in the memory limit
     if not argv or any(type(a) is not str or "\x00" in a for a in argv) or not os.path.isabs(argv[0]):
         raise RunnerError("argv_invalid")
     for m in masked:
@@ -237,7 +264,7 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         "WorkingDirectory=" + workspace,
         # who it can see and touch
         "ProtectSystem=strict", "ProtectHome=tmpfs", "BindPaths=" + workspace if writes else "BindReadOnlyPaths=" + workspace,
-        "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev,size=%dM" % TMP_MB, "TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=%dM" % RUN_MB,
+        "TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev,size=%dM" % tmp_mb, "TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=%dM" % RUN_MB,
         "PrivateDevices=yes", "ProtectProc=invisible", "ProcSubset=pid", "ProtectKernelTunables=yes",
         "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes", "ProtectClock=yes",
         "ProtectHostname=yes", "InaccessiblePaths=" + " ".join("-" + p for p in HIDDEN_PATHS + tuple(masked)),
@@ -256,6 +283,10 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=200%",
         "KillMode=control-group", "TimeoutStopSec=5",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
+    if public_only and not network:
+        raise RunnerError("public_only_requires_network")
+    if public_only:
+        props += ["IPAddressDeny=" + " ".join(PRIVATE_NETS), "IPAddressAllow=" + DNS_STUB]
     if network and resolver:
         # /etc/resolv.conf is a link into /run, which this sandbox replaces with an empty tmpfs; without this the unit has network but
         # cannot resolve a name. Expose ONLY that one read-only file (never the /run/systemd/resolve folder, which holds sockets).

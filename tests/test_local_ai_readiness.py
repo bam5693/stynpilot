@@ -99,3 +99,44 @@ class ContainmentTests(unittest.TestCase):
         self.assertFalse(ready.inspect(run=run,read=self.read,uid=self.uid,inventory=lambda: b"{}")["resource_checks_passed"])
         del self.data["/proc/123/comm"]
         self.assertFalse(self.report()["resource_checks_passed"])
+
+
+class SandboxedOwnerServiceTests(ContainmentTests):
+    """Dev41: the live owner service may not read another process's environ or socket owners."""
+    def setUp(self):
+        super().setUp()
+        self.unit_env = "Environment=" + " ".join((k + b"=" + v).decode() for k, v in ready.ENV_REQUIRED.items())
+        del self.data["/proc/123/environ"]
+        self.listener = "LISTEN 0 4096 127.0.0.1:11435 0.0.0.0:*"
+
+    def run_cmd(self, argv):
+        if argv == ready.ENV_SHOW:
+            return self.unit_env + "\n"
+        return super().run_cmd(argv)
+
+    def read(self, path, limit=65536):
+        if str(path) == "/proc/123/environ":
+            raise PermissionError("environ not readable from the owner service sandbox")
+        return super().read(path, limit)
+
+    def test_ready_and_private_environment(self):
+        report = self.report()
+        self.assertTrue(report["resource_checks_passed"], report)
+        self.assertEqual((report["environment_source"], report["listener_source"]), ("unit", "address_only"))
+
+    def test_environment_required_and_duplicate_refused(self):
+        old = self.unit_env
+        for s in (old.replace("OLLAMA_NO_CLOUD=1", "OLLAMA_NO_CLOUD=0"), old + " OLLAMA_HOST=127.0.0.1:11435",
+                  "Environment=", old.replace("OLLAMA_HOST=", 'OLLAMA_HOST="') + '"', ""):
+            with self.subTest(s=s):
+                self.unit_env = s
+                self.assertFalse(self.report()["resource_checks_passed"])
+
+    def test_listener_scope_and_identity(self):
+        old = self.listener
+        for s in (old.replace("127.0.0.1:", "0.0.0.0:"), old + "\n" + old, "",
+                  old + ' users:(("python3",pid=456,fd=3))'):
+            self.listener = s
+            self.assertFalse(self.report()["resource_checks_passed"])
+
+    test_model_manifest_pin_ignores_namesakes_and_refuses_ambiguity = None

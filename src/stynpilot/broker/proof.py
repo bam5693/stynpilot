@@ -170,6 +170,19 @@ def render_summary(payload):
                     "Approved operations %s for %d days." % (", ".join(payload["operations"]), payload["days"]),
                     handoff + " This approval never authorizes a push.",
                     "Private access persists a systemd startup guard that requires StyNpilot Dev34 or newer.", expires]
+        if payload.get("action") == "local_ai_contain":
+            return ["Limit the local AI service (Ollama, stynpilot-local-ollama) on this computer, as asked by %s."
+                    % payload.get("client"),
+                    "Exactly: memory soft limit 7 GiB, hard limit 9 GiB, no swap, at most 4 CPU cores, at most 128 tasks. "
+                    "Applied live by your own user service manager; Ollama keeps running and nothing is restarted.",
+                    "StyNpilot records the current values first, then checks the real limits. If they are not all in force "
+                    "it puts the old values back by itself. You can undo it later with one more approval.",
+                    "Nothing else changes: no files, models, network or other services.", expires]
+        if payload.get("action") == "local_ai_contain_rollback":
+            return ["Undo the local AI service limits approved in request %s, as asked by %s."
+                    % (str(payload.get("contain_request"))[:12], payload.get("client")),
+                    "Puts back exactly the memory, swap, CPU and task values StyNpilot recorded before that change. "
+                    "Ollama keeps running; nothing else changes.", expires]
         if payload.get("action") == "deckplay_publish":
             plan = payload.get("plan") or {}
             exists = payload.get("expected_remote") != "0" * 40

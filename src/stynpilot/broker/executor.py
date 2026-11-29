@@ -68,6 +68,8 @@ from .proof import ProofDenied, decision_nonce, render_summary, repository_crede
 from .upgrade import UpgradeRefused, Upgrader
 
 PUBLISH = "deckplay_publish"
+CONTAIN, UNCONTAIN = "local_ai_contain", "local_ai_contain_rollback"
+_CONTAIN_NAME = "stynpilot-local-ollama"
 _PUBLISH_KEYS = frozenset({"client", "checkout_request", "plan", "plan_sha256", "branch", "work_commit", "work_tree",
                            "expected_remote", "anchor_ref", "generation"})
 _PUBLISH_BRANCH = re.compile(r"(?:work|test)/stynpilot-[a-z0-9][a-z0-9_-]{0,47}\Z")
@@ -523,6 +525,8 @@ class Executor:
                 raise ExecutionDenied("batch_requires_passkey")
             if payload.get("action") == PUBLISH:
                 raise ExecutionDenied("deckplay_publication_requires_passkey")
+            if payload.get("action") in (CONTAIN, UNCONTAIN):
+                raise ExecutionDenied("local_ai_containment_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
         return rid
@@ -806,6 +810,8 @@ class Executor:
             return self._check_batch_payload(payload)
         if action == PUBLISH:
             return self._check_publish_payload(payload)
+        if action in (CONTAIN, UNCONTAIN):
+            return self._check_contain_payload(payload)
         lab_request = action == "lab_enroll"
         if self.jobs is None and not lab_request:
             raise ExecutionDenied("runner_not_available")
@@ -1033,6 +1039,54 @@ class Executor:
             raise ExecutionDenied("runner_not_set_up")
         return payload
 
+    def _check_contain_payload(self, payload):
+        """The one fixed Ollama containment change (or putting back exactly what it replaced)."""
+        rollback = payload["action"] == UNCONTAIN
+        keys = self._RUNNER_KEYS | {"client"} | ({"contain_request"} if rollback else set())
+        if (set(payload) != keys or payload["owner"] != self.owner or payload["device"] != self.device
+                or payload["name"] != _CONTAIN_NAME or type(payload["client"]) is not str
+                or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("local_ai_containment_invalid")
+        if self.passkeys is None or type(self.owner_uid) is not int or self.owner_uid <= 0:
+            raise ExecutionDenied("local_ai_containment_unavailable")
+        if rollback:
+            rid = payload["contain_request"]
+            if type(rid) is not str or not re.fullmatch(r"[0-9a-f]{64}", rid):
+                raise ExecutionDenied("local_ai_containment_invalid")
+            done = self.runs.status(rid)
+            if (done["state"] != "done" or (done.get("result") or {}).get("action") != CONTAIN
+                    or type((done.get("result") or {}).get("before")) is not dict):
+                raise ExecutionDenied("local_ai_containment_rollback_unavailable")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("local_ai_containment_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        try:
+            claim = managed_activity.current(self.dir)
+        except managed_activity.ActivityError as error:
+            raise ExecutionDenied(error.code) from None
+        if claim:
+            raise ExecutionDenied("local_ai_or_lab_activity_running")      # never change limits under a live job
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("local_ai_containment_decision_unavailable")
+        return payload
+
+    def _local_ai_contain(self, payload):
+        from .. import local_ai_containment as containment
+        try:
+            if payload["action"] == UNCONTAIN:
+                before = self.runs.status(payload["contain_request"])["result"]["before"]
+                return {"ok": True, "action": UNCONTAIN, **containment.roll_back(self.owner_uid, before)}
+            done = containment.apply(self.owner_uid)
+        except managed_activity.ActivityError as error:
+            if error.code in ("local_ai_containment_not_applied_restored", "local_ai_service_not_running",
+                              "local_ai_containment_rollback_invalid") and payload["action"] == CONTAIN:
+                return {"ok": False, "action": CONTAIN, "stopped": error.code, "changed_anything": False}
+            raise
+        return {"ok": True, "action": CONTAIN, "state": "contained", "limits": done["limits"], "before": done["before"]}
+
     _SHARE_KEYS = frozenset({"client", "recipient", "repository", "archive_id", "manifest_sha256", "days", "origin",
                              "authorization_profile"})
 
@@ -1087,6 +1141,11 @@ class Executor:
                     if payload["action"] == "deckplay_checkout" and stopped.code in (
                             "checkout_outcome_unverified", "projects_helper_timed_out", "deckplay_checkout_quiescence_unverified"):
                         self._attention(rid, None, stopped.code, "Check the DeckPlay workspace and receipt before retrying.")
+                        result["needs_owner_intervention"] = True
+                    if payload["action"] in (CONTAIN, UNCONTAIN) and stopped.code in (
+                            "local_ai_containment_rollback_unverified", "local_ai_containment_unverified"):
+                        self._attention(rid, None, stopped.code,
+                                        "Check the Ollama service limits (systemctl --user show stynpilot-local-ollama).")
                         result["needs_owner_intervention"] = True
                 except Exception as error:
                     result = {"ok": False, "stopped": "unexpected_%s" % type(error).__name__, "changed_anything": None,
@@ -1284,6 +1343,8 @@ class Executor:
                     "plan_sha256": payload["plan_sha256"], "snapshot_commit": receipt["snapshot_commit"]}
         if action == PUBLISH:
             return self._deckplay_publish(payload)
+        if action in (CONTAIN, UNCONTAIN):
+            return self._local_ai_contain(payload)
         if action == "repo_push":
             from .. import repo_git
             from .repo_push import Transport

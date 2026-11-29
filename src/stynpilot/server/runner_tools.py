@@ -860,6 +860,23 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("deckplay.request-publish", device_id, work, write=True)
 
+    def request_local_ai_containment(device_id, rollback_request_id=None):
+        """YELLOW: the one fixed Ollama containment change, or undoing exactly a completed one."""
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(minutes=30)
+            payload = {"kind": "runner", "action": "local_ai_contain", "name": "stynpilot-local-ollama",
+                       "owner": owner, "device": device_id, "client": proposer.client,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if rollback_request_id is not None:
+                payload.update(action="local_ai_contain_rollback", contain_request=rollback_request_id)
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="local-ai-containment", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("local-ai.request-containment", device_id, work, write=True)
+
     def request_batch(device_id, request_ids, resume_request_id):
         """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
         from ..broker import batch as batching
@@ -908,6 +925,27 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.LabEvidenceInput, dev_lab_job_output),
         capabilities.Operation("dev-lab.request-enrollment", 1, "YELLOW", "workspace.propose",
                                capabilities.LabEnrollmentInput, request_dev_lab_enrollment),
+        # Dev40: the whole offline KVM lab and local-AI cycle through the two stable tools (no reconnect needed).
+        capabilities.Operation("dev-lab.status", 1, "GREEN", "health.read", capabilities.EmptyInput, dev_lab_status),
+        capabilities.Operation("dev-lab.prepare", 1, "GREEN", "workspace.propose",
+                               capabilities.LabPrepareInput, dev_lab_prepare),
+        capabilities.Operation("dev-lab.start", 1, "GREEN", "workspace.propose",
+                               capabilities.LabStartInput, dev_lab_start),
+        capabilities.Operation("dev-lab.jobs", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, dev_lab_jobs),
+        capabilities.Operation("dev-lab.job-status", 1, "GREEN", "workspace.propose",
+                               capabilities.LabJobInput, dev_lab_job_status),
+        capabilities.Operation("dev-lab.cancel", 1, "GREEN", "workspace.propose",
+                               capabilities.LabJobInput, dev_lab_cancel),
+        capabilities.Operation("local-ai.readiness", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               inference_readiness),
+        capabilities.Operation("local-ai.submit", 1, "GREEN", "workspace.propose",
+                               capabilities.LocalAISubmitInput, local_ai_submit),
+        capabilities.Operation("local-ai.status", 1, "GREEN", "workspace.propose",
+                               capabilities.LabJobInput, local_ai_status),
+        capabilities.Operation("local-ai.cancel", 1, "GREEN", "workspace.propose",
+                               capabilities.LabJobInput, local_ai_cancel),
+        capabilities.Operation("local-ai.request-containment", 1, "YELLOW", "workspace.propose",
+                               capabilities.LocalAIContainmentInput, request_local_ai_containment),
         capabilities.Operation("repository.archive-capture", 1, "GREEN", "workspace.propose",
                                capabilities.ArchiveCaptureInput, capture_private_archive),
         capabilities.Operation("repository.archive-status", 1, "GREEN", "workspace.propose",

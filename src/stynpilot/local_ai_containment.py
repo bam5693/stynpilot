@@ -1,0 +1,137 @@
+"""Owner-approved resource containment for the owner's local Ollama user service (Dev40, assignment #4).
+
+One fixed change, no AI-chosen values: the owner's own systemd user manager applies the readiness limits to the fixed
+unit with ``systemctl --user set-property`` (live, no restart; the manager itself persists them in the owner's
+``~/.config/systemd/user.control``; root never writes in the owner's home). The installer then reads the unit's real
+cgroup controls and accepts the change only if every readiness limit holds. Otherwise, and on request later, it puts
+back exactly the values it observed before.
+"""
+from __future__ import annotations
+
+import pwd
+from fractions import Fraction
+import re
+import secrets
+import subprocess
+
+from . import inference_settlement, local_ai_readiness
+from .local_ai_readiness import UNIT
+from .managed_activity import ActivityError
+
+LIMITS = ("MemoryHigh=7G", "MemoryMax=9G", "MemorySwapMax=0", "CPUQuota=400%", "TasksMax=128")
+PROPERTIES = ("ActiveState", "ControlGroup", "MemoryHigh", "MemoryMax", "MemorySwapMax", "CPUQuotaPerSecUSec",
+              "TasksMax")
+_BYTES = re.compile(r"(?:[0-9]{1,20}|infinity)\Z")
+_QUOTA = re.compile(r"(?:infinity|([0-9]{1,6})(?:\.([0-9]{1,6}))?(s|ms|us))\Z")
+_CONTROLS = ("memory.high", "memory.max", "memory.swap.max", "pids.max", "cpu.max", "memory.current")
+
+
+def owner_systemctl(uid, argv, *, timeout=20):
+    """``systemctl --user`` as the owner, in the same fixed transient helper the settlement uses."""
+    if type(uid) is not int or uid <= 0:
+        raise ActivityError("inference_owner_invalid")
+    account = pwd.getpwuid(uid)
+    unit = "stynpilot-ollama-contain-" + secrets.token_hex(8)
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    cmd = ["/usr/bin/systemd-run", "--pipe", "--wait", "--collect", "--quiet", "--unit", unit,
+           "--uid=" + str(uid), "--gid=" + str(account.pw_gid),
+           "-p", "RuntimeMaxSec=" + str(timeout), "-p", "TimeoutStopSec=5",
+           "-p", "ProtectSystem=strict", "-p", "ProtectHome=read-only", "-p", "PrivateNetwork=yes",
+           "-p", "PrivateTmp=yes", "-p", "NoNewPrivileges=yes",
+           "-p", "CapabilityBoundingSet=", "-p", "RestrictAddressFamilies=AF_UNIX",
+           "-p", "MemoryMax=128M", "-p", "TasksMax=32",
+           "--setenv=XDG_RUNTIME_DIR=/run/user/" + str(uid),
+           "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + str(uid) + "/bus",
+           "--", "/usr/bin/systemctl", "--user", *argv]
+    try:
+        result = subprocess.run(cmd, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=timeout + 7, check=False)
+    except subprocess.TimeoutExpired:
+        try:
+            subprocess.run(["/usr/bin/systemctl", "kill", "--signal=SIGKILL", unit + ".service"], cwd="/", env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=2, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise ActivityError("local_ai_containment_unverified") from None
+    if result.returncode or len(result.stdout) > 16384:
+        raise ActivityError("local_ai_containment_unverified")
+    return result.stdout.decode("utf-8")
+
+
+def show(uid, systemctl):
+    rows = systemctl(uid, ["show", "--no-pager", "--property=" + ",".join(PROPERTIES), UNIT]).splitlines()
+    fields = dict(row.split("=", 1) for row in rows if "=" in row)
+    if len(fields) != len(rows) or set(fields) != set(PROPERTIES):
+        raise ActivityError("local_ai_containment_unverified")
+    expected = str(inference_settlement.service_cgroup(uid)).removeprefix("/sys/fs/cgroup")
+    if fields["ActiveState"] != "active" or fields["ControlGroup"] != expected:
+        raise ActivityError("local_ai_service_not_running")
+    return fields
+
+
+def restorable(before):
+    """The exact ``set-property`` arguments that put the observed values back; refuses anything unexpected."""
+    if type(before) is not dict or set(before) != set(PROPERTIES) - {"ActiveState", "ControlGroup"}:
+        raise ActivityError("local_ai_containment_rollback_invalid")
+    args = []
+    for name in ("MemoryHigh", "MemoryMax", "MemorySwapMax", "TasksMax"):
+        value = before[name]
+        if type(value) is not str or not _BYTES.fullmatch(value):
+            raise ActivityError("local_ai_containment_rollback_invalid")
+        args.append("%s=%s" % (name, value))
+    quota = before["CPUQuotaPerSecUSec"]
+    found = _QUOTA.fullmatch(quota) if type(quota) is str else None
+    if found is None:
+        raise ActivityError("local_ai_containment_rollback_invalid")
+    if quota == "infinity":
+        args.append("CPUQuota=")                       # systemd: empty = no quota
+    else:
+        whole, fraction, unit = found.groups()
+        exact = Fraction(whole + "." + (fraction or "0")) * {"s": 10 ** 6, "ms": 10 ** 3, "us": 1}[unit]
+        if exact.denominator != 1:
+            raise ActivityError("local_ai_containment_rollback_invalid")
+        micro = int(exact)
+        if not 0 < micro <= 10 ** 9 or micro % 10 ** 4:
+            raise ActivityError("local_ai_containment_rollback_invalid")
+        args.append("CPUQuota=%d%%" % (micro // 10 ** 4))
+    return args
+
+
+def contained(uid, read=local_ai_readiness.read_bounded):
+    group = inference_settlement.service_cgroup(uid)
+    try:
+        checks, observed = local_ai_readiness.evaluate_limits({name: read(group / name, 128) for name in _CONTROLS})
+    except (OSError, ValueError, KeyError):
+        raise ActivityError("local_ai_containment_unverified") from None
+    return all(checks.values()), observed
+
+
+def apply(uid, *, systemctl=owner_systemctl, read=local_ai_readiness.read_bounded):
+    """Apply the fixed limits live. Returns the observed limits and what was there before (for a later rollback).
+    If the limits cannot be proven in force, the previous values are put back before this raises."""
+    fields = show(uid, systemctl)
+    before = {k: fields[k] for k in PROPERTIES if k not in ("ActiveState", "ControlGroup")}
+    back = restorable(before)                          # refuse up front if we could not undo it
+    try:
+        systemctl(uid, ["set-property", UNIT, *LIMITS])
+        ok, observed = contained(uid, read)
+        if ok and show(uid, systemctl)["ActiveState"] == "active":
+            return {"limits": observed, "before": before}
+    except ActivityError:
+        pass
+    try:
+        systemctl(uid, ["set-property", UNIT, *back])
+        if {k: v for k, v in show(uid, systemctl).items() if k in before} != before:
+            raise ActivityError("local_ai_containment_rollback_unverified")
+    except ActivityError:
+        raise ActivityError("local_ai_containment_rollback_unverified") from None
+    raise ActivityError("local_ai_containment_not_applied_restored")
+
+
+def roll_back(uid, before, *, systemctl=owner_systemctl):
+    back = restorable(before)
+    systemctl(uid, ["set-property", UNIT, *back])
+    if {k: v for k, v in show(uid, systemctl).items() if k in before} != before:
+        raise ActivityError("local_ai_containment_rollback_unverified")
+    return {"restored": before}

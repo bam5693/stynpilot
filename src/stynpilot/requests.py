@@ -51,7 +51,8 @@ _REQUEST_ID = re.compile(r"[a-f0-9]{64}\Z")
 # same push filed twice is one) and visible only to their filer and the owner. Dev39 review B1.
 _CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "gitlab_service_credential", "gitlab_service_revoke",
                             "repository_archive_share", "batch", "repo_push", "lab_enroll", "repository_authorize",
-                            "repository_revoke", "repository_suspend", "repository_resume", "deckplay_publish"})
+                            "repository_revoke", "repository_suspend", "repository_resume", "deckplay_publish",
+                            "local_ai_contain", "local_ai_contain_rollback"})
 
 
 class RequestError(Exception):

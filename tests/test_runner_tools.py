@@ -453,6 +453,44 @@ class RunnerToolTests(unittest.TestCase):
         for rid in rids:
             self.assertEqual(self.store.status(rid, owner=OWNER, device=DEVICE)["state"], "superseded")
 
+    def test_lab_and_local_ai_cycle_is_reachable_through_the_stable_tools(self):
+        def invoke(operation, arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        ops = {op["name"]: op for op in self.call("stynpilot_capabilities", self.d(), "readonly")["result"]["operations"]}
+        for name in ("dev-lab.status", "dev-lab.prepare", "dev-lab.start", "dev-lab.jobs", "dev-lab.job-status",
+                     "dev-lab.cancel", "local-ai.readiness", "local-ai.submit", "local-ai.status", "local-ai.cancel"):
+            self.assertEqual(ops[name]["permission"], "GREEN", name)
+        self.assertTrue(invoke("dev-lab.status", {}, "readonly")["ok"])
+        start = {"repository": "bam5693/stynpilot", "commit": "a" * 40, "artifact_sha256": "b" * 64}
+        self.assertTrue(invoke("dev-lab.start", start)["ok"])
+        self.assertIn(("lab_start", {"client": "chatgpt-connector", **start, "scenario": "offline_normal"}),
+                      self.broker.calls)
+        self.assertTrue(invoke("dev-lab.cancel", {"job_id": "c" * 32})["ok"])
+        self.assertIn(("lab_cancel", {"client": "chatgpt-connector", "job": "c" * 32}), self.broker.calls)
+        for operation, arguments in (("dev-lab.start", {**start, "commit": "main"}),
+                                     ("dev-lab.cancel", {"job_id": "../x"}),
+                                     ("dev-lab.prepare", {"repository": "other/repo", "commit": "a" * 40, "version": "1"}),
+                                     ("local-ai.submit", {"prompt": "x" * 9000}),
+                                     ("local-ai.status", {"job_id": "short"})):
+            self.assertEqual(invoke(operation, arguments)["error"], "capability_arguments_invalid", operation)
+        self.assertFalse(invoke("dev-lab.start", start, "readonly")["ok"])
+        self.assertFalse(invoke("local-ai.submit", {"prompt": "hi"}, "readonly")["ok"])
+
+    def test_local_ai_containment_is_one_fixed_yellow_request(self):
+        def invoke(arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation="local-ai.request-containment", arguments=arguments,
+                                                        version=1), token)
+        filed = invoke({})
+        self.assertTrue(filed["ok"], filed)
+        payload = self.store.payload(filed["result"]["request_id"])
+        self.assertEqual({k: payload[k] for k in ("action", "name", "client")},
+                         {"action": "local_ai_contain", "name": "stynpilot-local-ollama", "client": "chatgpt-connector"})
+        undo = invoke({"rollback_request_id": filed["result"]["request_id"]})
+        self.assertEqual(self.store.payload(undo["result"]["request_id"])["contain_request"], filed["result"]["request_id"])
+        for bad in ({"limits": "none"}, {"rollback_request_id": "x"}):
+            self.assertEqual(invoke(bad)["error"], "capability_arguments_invalid")
+        self.assertFalse(invoke({}, "readonly")["ok"])
+
     def test_four_distinct_push_requests_become_one_owner_approval(self):
         """Dev39 review B1, through the public push tool exactly as an assistant uses it."""
         def push(n, token="claude"):

@@ -21,6 +21,31 @@ class LabEvidenceInput(EmptyInput):
     limit: int = Field(default=8192, ge=1, le=16384)
 
 
+class LabJobInput(EmptyInput):
+    job_id: str = Field(pattern=r"^[a-f0-9]{32}$", min_length=32, max_length=32)
+
+
+class LabPrepareInput(EmptyInput):
+    repository: str = Field(pattern=r"^bam5693/stynpilot$", min_length=17, max_length=17)
+    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    version: str = Field(pattern=r"^[0-9][0-9A-Za-z.+~-]{0,39}$")
+
+
+class LabStartInput(EmptyInput):
+    repository: str = Field(pattern=r"^bam5693/stynpilot$", min_length=17, max_length=17)
+    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    artifact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    scenario: str = Field(default="offline_normal", pattern=r"^[a-z][a-z0-9_]{0,31}$")
+
+
+class LocalAISubmitInput(EmptyInput):
+    prompt: str = Field(min_length=1, max_length=8192)
+
+
+class LocalAIContainmentInput(EmptyInput):
+    rollback_request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
 class LabEnrollmentInput(EmptyInput):
     repository: str = Field(pattern=r"^bam5693/stynpilot$", min_length=17, max_length=17)
 

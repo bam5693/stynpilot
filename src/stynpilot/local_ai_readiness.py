@@ -88,6 +88,7 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
     report = {"unit": UNIT, "resource_checks_passed": False, "checks": {},
               "limits": {}, "model_pin_verified": False, "error": None}
     checks = report["checks"]
+    stage = "service"
     try:
         if uid <= 0:
             raise ValueError("unprivileged owner required")
@@ -111,6 +112,7 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
         if read(proc / "cgroup", 4096).strip() != ("0::" + cgroup).encode():
             raise ValueError("process not in service cgroup")
         checks["service_identity"] = True
+        stage = "cgroup_limits"
         root = Path("/sys/fs/cgroup" + cgroup)
         names = ("memory.high", "memory.max", "memory.swap.max",
                  "pids.max", "cpu.max", "memory.current")
@@ -119,10 +121,12 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
         report["limits"] = observed
         # Inspect only these fixed environment settings, never return raw environment.
         # Duplicate keys are refused rather than choosing one.
+        stage = "environment"
         env = read(proc / "environ")
         for key, expected in ENV_REQUIRED.items():
             entries = [item[len(key)+1:] for item in env.split(b"\0") if item.startswith(key+b"=")]
             checks[key.decode().lower()] = entries == [expected]
+        stage = "listener"
         lines = run(LISTEN).splitlines()
         fields = lines[0].split() if len(lines) == 1 else []
         checks["loopback_listener"] = (
@@ -143,4 +147,5 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
             report["error"] = "local_ai_model_pin_mismatch"
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, UnicodeError):
         report["error"] = "local_ai_containment_unverified"
+        report["unverified_stage"] = stage          # a fixed word, never the exception text
     return report

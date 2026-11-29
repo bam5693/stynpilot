@@ -127,6 +127,8 @@ class ApprovalFlow:
             required = "batch_requires_passkey"
         if payload.get("action") == "deckplay_publish":
             required = "deckplay_publication_requires_passkey"
+        if payload.get("action") in ("local_ai_contain", "local_ai_contain_rollback"):
+            required = "local_ai_containment_requires_passkey"
         with self._lock:
             self._sweep()
             if len(self._views) >= MAX_VIEWS:

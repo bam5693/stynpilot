@@ -1072,9 +1072,7 @@ class Executor:
             rid = payload["contain_request"]
             if type(rid) is not str or not re.fullmatch(r"[0-9a-f]{64}", rid):
                 raise ExecutionDenied("local_ai_containment_invalid")
-            done = self.runs.status(rid)
-            if (done["state"] != "done" or (done.get("result") or {}).get("action") != CONTAIN
-                    or type((done.get("result") or {}).get("before")) is not dict):
+            if self._containment_before(rid) is None:
                 raise ExecutionDenied("local_ai_containment_rollback_unavailable")
         try:
             expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -1092,16 +1090,42 @@ class Executor:
             raise ExecutionDenied("local_ai_containment_decision_unavailable")
         return payload
 
+    _CONTAINMENT_RECORD = "local-ai-containment.json"
+
+    def _containment_before(self, rid):
+        """The values a containment run recorded BEFORE changing anything: from its finished run, or (after a crash or
+        an unproven put-back) from the root-private record it wrote first. None if neither exists for ``rid``."""
+        done = self.runs.status(rid)
+        result = done.get("result") or {}
+        if done["state"] == "done" and result.get("action") == CONTAIN and type(result.get("before")) is dict:
+            return result["before"]
+        try:
+            record = json.loads(vault._read_private(self.dir / self._CONTAINMENT_RECORD, 4096))
+        except (OSError, vault.VaultError, ValueError):
+            return None
+        if type(record) is dict and record.get("request_id") == rid and type(record.get("before")) is dict:
+            return record["before"]
+        return None
+
     def _local_ai_contain(self, payload):
         from .. import local_ai_containment as containment
+        rid = payload_hash(payload)[0]
+
+        def persist(before):
+            try:
+                vault._write_atomic(self.dir, self._CONTAINMENT_RECORD,
+                                    json.dumps({"request_id": rid, "before": before}, sort_keys=True).encode(), mode=0o600)
+            except (OSError, vault.VaultError):
+                raise managed_activity.ActivityError("local_ai_containment_record_failed") from None
         try:
             if payload["action"] == UNCONTAIN:
-                before = self.runs.status(payload["contain_request"])["result"]["before"]
+                before = self._containment_before(payload["contain_request"])
                 return {"ok": True, "action": UNCONTAIN, **containment.roll_back(self.owner_uid, before)}
-            done = containment.apply(self.owner_uid)
+            done = containment.apply(self.owner_uid, persist=persist)
         except managed_activity.ActivityError as error:
             if error.code in ("local_ai_containment_not_applied_restored", "local_ai_service_not_running",
-                              "local_ai_containment_rollback_invalid") and payload["action"] == CONTAIN:
+                              "local_ai_containment_rollback_invalid", "local_ai_containment_record_failed",
+                              "local_ai_containment_unverified_before_change") and payload["action"] == CONTAIN:
                 return {"ok": False, "action": CONTAIN, "stopped": error.code, "changed_anything": False}
             raise
         return {"ok": True, "action": CONTAIN, "state": "contained", "limits": done["limits"], "before": done["before"]}

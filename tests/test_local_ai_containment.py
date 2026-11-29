@@ -49,16 +49,19 @@ class FakeManager:
 
 
 class ContainmentTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = []
+
     def test_applies_exactly_the_readiness_limits_live_and_records_what_was_there(self):
         manager = FakeManager()
-        done = containment.apply(UID, systemctl=manager, read=manager.read)
+        done = containment.apply(UID, persist=self.saved.append, systemctl=manager, read=manager.read)
         self.assertEqual(done["before"], LIVE)
         self.assertEqual(manager.calls[1], ["set-property", "stynpilot-local-ollama.service", *containment.LIMITS])
         self.assertEqual(done["limits"]["memory_high_bytes"], 7 << 30)
         self.assertEqual(done["limits"]["memory_swap_max_bytes"], 0)
         self.assertEqual(done["limits"]["cpu_quota_us"], 400000)
         self.assertTrue(all("restart" not in call for call in manager.calls))
-        restored = containment.roll_back(UID, done["before"], systemctl=manager)
+        restored = containment.roll_back(UID, done["before"], systemctl=manager, read=manager.read)
         self.assertEqual(restored["restored"], LIVE)
         self.assertEqual({k: manager.props[k] for k in LIVE}, LIVE)
         self.assertIn("CPUQuota=600%", manager.calls[-2])
@@ -66,7 +69,7 @@ class ContainmentTests(unittest.TestCase):
     def test_a_limit_that_does_not_take_effect_is_put_back_before_reporting(self):
         manager = FakeManager(ignore={"TasksMax"})
         with self.assertRaisesRegex(ActivityError, "local_ai_containment_not_applied_restored"):
-            containment.apply(UID, systemctl=manager, read=manager.read)
+            containment.apply(UID, persist=self.saved.append, systemctl=manager, read=manager.read)
         self.assertEqual({k: manager.props[k] for k in LIVE}, LIVE)
 
     def test_a_failed_put_back_is_reported_as_unverified(self):
@@ -78,14 +81,55 @@ class ContainmentTests(unittest.TestCase):
                 return ""                                   # the put-back silently does nothing
             return original(uid, argv)
         with self.assertRaisesRegex(ActivityError, "local_ai_containment_rollback_unverified"):
-            containment.apply(UID, systemctl=stuck, read=manager.read)
+            containment.apply(UID, persist=self.saved.append, systemctl=stuck, read=manager.read)
+
+    def test_before_values_are_recorded_before_any_change(self):
+        manager = FakeManager()
+        order = []
+        original = manager.__call__
+
+        def watched(uid, argv):
+            order.append(argv[0])
+            return original(uid, argv)
+        containment.apply(UID, persist=lambda before: order.append(("persist", dict(before))), systemctl=watched,
+                          read=manager.read)
+        self.assertEqual(order[:2], ["show", ("persist", LIVE)])
+        self.assertEqual(order[2], "set-property")
+
+    def test_any_failure_after_the_change_is_put_back_and_proven_on_the_real_cgroup(self):
+        for failure in (OSError("lost"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), RuntimeError("x")):
+            with self.subTest(failure=type(failure).__name__):
+                manager = FakeManager()
+                original = manager.__call__
+                state = {"applied": False}
+
+                def flaky(uid, argv):
+                    out = original(uid, argv)
+                    if argv[0] == "set-property" and not state["applied"]:
+                        state["applied"] = True
+                        raise failure                       # the change WAS made, then the helper failed
+                    return out
+                with self.assertRaisesRegex(ActivityError, "local_ai_containment_not_applied_restored"):
+                    containment.apply(UID, persist=self.saved.append, systemctl=flaky, read=manager.read)
+                self.assertEqual({k: manager.props[k] for k in LIVE}, LIVE)
+
+    def test_a_put_back_that_systemd_reports_but_the_cgroup_does_not_show_is_unverified(self):
+        manager = FakeManager()
+        real_read = manager.read
+
+        def stale_cgroup(path, limit):               # memory.high never takes effect, pids.max stays at the new value
+            name = Path(path).name
+            return {"memory.high": b"max\n", "pids.max": b"128\n"}.get(name) or real_read(path, limit)
+        with self.assertRaisesRegex(ActivityError, "local_ai_containment_rollback_unverified"):
+            containment.apply(UID, persist=self.saved.append, systemctl=manager, read=stale_cgroup)
+        self.assertEqual(self.saved, [LIVE])                 # the original values are durable for the owner
 
     def test_stopped_service_or_foreign_cgroup_changes_nothing(self):
         for change in ({"ActiveState": "inactive"}, {"ControlGroup": "/system.slice/other.service"}):
             manager = FakeManager()
             manager.props.update(change)
             with self.assertRaisesRegex(ActivityError, "local_ai_service_not_running"):
-                containment.apply(UID, systemctl=manager, read=manager.read)
+                containment.apply(UID, persist=self.saved.append, systemctl=manager, read=manager.read)
             self.assertEqual(len(manager.calls), 1)
 
     def test_rollback_values_are_strictly_validated(self):
@@ -111,8 +155,9 @@ class ExecutorContainmentTests(unittest.TestCase):
         self.service = BrokerService(socket_path=self.root / "socket", executor=self.executor, allowed_uid=1)
         self.manager = FakeManager()
         apply, roll_back = containment.apply, containment.roll_back
-        for name, fn in (("apply", lambda uid: apply(uid, systemctl=self.manager, read=self.manager.read)),
-                         ("roll_back", lambda uid, before: roll_back(uid, before, systemctl=self.manager))):
+        for name, fn in (("apply", lambda uid, **kw: apply(uid, systemctl=self.manager, read=self.manager.read, **kw)),
+                         ("roll_back", lambda uid, before: roll_back(uid, before, systemctl=self.manager,
+                                                                     read=self.manager.read))):
             patcher = patch.object(containment, name, fn)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -146,6 +191,30 @@ class ExecutorContainmentTests(unittest.TestCase):
         self.assertEqual(answer["result"]["before"], LIVE)
         self.assertFalse(self.run_approved(payload).get("ok"))            # one approval, one change
         undo = self.payload(action="local_ai_contain_rollback", contain_request=payload_hash(payload)[0])
+        result = self.run_approved(undo)
+        self.assertTrue(result["result"]["ok"], result)
+        self.assertEqual({k: self.manager.props[k] for k in LIVE}, LIVE)
+
+    def test_after_a_crash_the_recorded_values_can_still_be_put_back(self):
+        from stynpilot.broker.executor import payload_hash
+        from stynpilot.managed_activity import ActivityError as managed_activity_error
+        payload = self.payload()
+
+        def dies(uid, persist):
+            fields = containment.show(uid, self.manager)
+            before = {k: fields[k] for k in LIVE}
+            persist(before)                                   # recorded, then the change, then the process dies
+            self.manager(uid, ["set-property", "stynpilot-local-ollama.service", *containment.LIMITS])
+            raise managed_activity_error("local_ai_containment_unverified")
+        with patch.object(containment, "apply", dies):
+            answer = self.run_approved(payload)
+        self.assertFalse(answer["result"]["ok"])
+        self.assertTrue(answer["result"].get("needs_owner_intervention"), answer)
+        self.assertNotEqual(self.manager.props["TasksMax"], LIVE["TasksMax"])        # limits really changed
+        undo = self.payload(action="local_ai_contain_rollback", contain_request=payload_hash(payload)[0])
+        for record in (self.root / "attention").glob("*.json"):                        # owner looked at it
+            (self.root / "attention-resolved").mkdir(exist_ok=True)
+            record.rename(self.root / "attention-resolved" / record.name)
         result = self.run_approved(undo)
         self.assertTrue(result["result"]["ok"], result)
         self.assertEqual({k: self.manager.props[k] for k in LIVE}, LIVE)

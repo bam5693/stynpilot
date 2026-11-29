@@ -335,7 +335,7 @@ class RequestStore:
         found = [(row["request_id"], row["decided"], json.loads(row["payload"])) for row in rows]
         return [item for item in found if item[2].get("action") == action]
 
-    def decided(self, request_id_value):
+    def decision_time(self, request_id_value):
         """The owner's decision time for one request (None if undecided)."""
         with self._tx() as db:
             row = db.execute("SELECT decided FROM requests WHERE request_id=?", (request_id_value,)).fetchone()

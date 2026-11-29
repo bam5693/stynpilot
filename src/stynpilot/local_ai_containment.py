@@ -46,7 +46,9 @@ def owner_systemctl(uid, argv, *, timeout=20):
     try:
         result = subprocess.run(cmd, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=timeout + 7, check=False)
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.SubprocessError) as error:
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise ActivityError("local_ai_containment_unverified") from None
         try:
             subprocess.run(["/usr/bin/systemctl", "kill", "--signal=SIGKILL", unit + ".service"], cwd="/", env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -56,7 +58,10 @@ def owner_systemctl(uid, argv, *, timeout=20):
         raise ActivityError("local_ai_containment_unverified") from None
     if result.returncode or len(result.stdout) > 16384:
         raise ActivityError("local_ai_containment_unverified")
-    return result.stdout.decode("utf-8")
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ActivityError("local_ai_containment_unverified") from None
 
 
 def show(uid, systemctl):
@@ -107,31 +112,60 @@ def contained(uid, read=local_ai_readiness.read_bounded):
     return all(checks.values()), observed
 
 
-def apply(uid, *, systemctl=owner_systemctl, read=local_ai_readiness.read_bounded):
-    """Apply the fixed limits live. Returns the observed limits and what was there before (for a later rollback).
-    If the limits cannot be proven in force, the previous values are put back before this raises."""
-    fields = show(uid, systemctl)
+def controls_match(uid, before, read=local_ai_readiness.read_bounded):
+    """Do the unit's REAL cgroup controls equal the recorded systemd values? (review S2: not just systemd's fields)"""
+    group = inference_settlement.service_cgroup(uid)
+    try:
+        def control(name):
+            return read(group / name, 128).decode("ascii").strip()
+        for prop, name in (("MemoryHigh", "memory.high"), ("MemoryMax", "memory.max"),
+                           ("MemorySwapMax", "memory.swap.max"), ("TasksMax", "pids.max")):
+            if control(name) != ("max" if before[prop] == "infinity" else before[prop]):
+                return False
+        quota, period = control("cpu.max").split()
+        wanted = [a for a in restorable(before) if a.startswith("CPUQuota=")][0][len("CPUQuota="):]
+        if wanted == "":
+            return quota == "max"
+        return quota != "max" and int(quota) * 100 == int(wanted[:-1]) * int(period)
+    except (OSError, ValueError, KeyError, IndexError, UnicodeError, ActivityError):
+        return False
+
+
+def _put_back(uid, before, back, systemctl, read):
+    try:
+        systemctl(uid, ["set-property", UNIT, *back])
+        fields = show(uid, systemctl)
+    except Exception:                                    # noqa: BLE001 - any failure here is "not proven"
+        raise ActivityError("local_ai_containment_rollback_unverified") from None
+    if {k: v for k, v in fields.items() if k in before} != before or not controls_match(uid, before, read):
+        raise ActivityError("local_ai_containment_rollback_unverified")
+
+
+def apply(uid, *, persist, systemctl=owner_systemctl, read=local_ai_readiness.read_bounded):
+    """Apply the fixed limits live. ``persist(before)`` must durably record the current values BEFORE anything is
+    changed (review S2), so they survive a crash and can be put back by a later approved rollback. Any failure after
+    the change was dispatched, of any type, triggers the put-back; a put-back that cannot be proven on the real
+    cgroup raises ``local_ai_containment_rollback_unverified`` (the caller raises owner attention)."""
+    try:
+        fields = show(uid, systemctl)
+    except ActivityError as error:                     # nothing dispatched yet: proven unchanged
+        raise ActivityError("local_ai_service_not_running" if error.code == "local_ai_service_not_running"
+                            else "local_ai_containment_unverified_before_change") from None
     before = {k: fields[k] for k in PROPERTIES if k not in ("ActiveState", "ControlGroup")}
     back = restorable(before)                          # refuse up front if we could not undo it
+    persist(before)                                    # durable before the first change
     try:
         systemctl(uid, ["set-property", UNIT, *LIMITS])
         ok, observed = contained(uid, read)
         if ok and show(uid, systemctl)["ActiveState"] == "active":
             return {"limits": observed, "before": before}
-    except ActivityError:
+    except Exception:                                    # noqa: BLE001 - every post-dispatch failure is put back
         pass
-    try:
-        systemctl(uid, ["set-property", UNIT, *back])
-        if {k: v for k, v in show(uid, systemctl).items() if k in before} != before:
-            raise ActivityError("local_ai_containment_rollback_unverified")
-    except ActivityError:
-        raise ActivityError("local_ai_containment_rollback_unverified") from None
+    _put_back(uid, before, back, systemctl, read)
     raise ActivityError("local_ai_containment_not_applied_restored")
 
 
-def roll_back(uid, before, *, systemctl=owner_systemctl):
+def roll_back(uid, before, *, systemctl=owner_systemctl, read=local_ai_readiness.read_bounded):
     back = restorable(before)
-    systemctl(uid, ["set-property", UNIT, *back])
-    if {k: v for k, v in show(uid, systemctl).items() if k in before} != before:
-        raise ActivityError("local_ai_containment_rollback_unverified")
+    _put_back(uid, before, back, systemctl, read)
     return {"restored": before}

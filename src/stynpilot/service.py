@@ -320,7 +320,7 @@ def apply_board_enrollments(board, store, decisions=None):
 def _board_after_run(board_ref, store):
     def after(payload, rid, result):
         if payload.get("action") == "board_enroll" and result.get("ok") and board_ref[0] is not None:
-            apply_board_enrollments(board_ref[0], None, [(rid, store.decided(rid), payload)])
+            apply_board_enrollments(board_ref[0], None, [(rid, store.decision_time(rid), payload)])
         return result
     return after
 

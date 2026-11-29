@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS enrollment_revisions(client_id TEXT PRIMARY KEY, revi
 CREATE TABLE IF NOT EXISTS instructions(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, from_client TEXT NOT NULL,
   text TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL, delivered REAL);
 CREATE INDEX IF NOT EXISTS instructions_task ON instructions(task_id, state);
+CREATE TABLE IF NOT EXISTS claim_holds(task_id TEXT PRIMARY KEY, project TEXT NOT NULL, claims TEXT NOT NULL,
+  holder TEXT NOT NULL, lease_id TEXT NOT NULL, job_id TEXT, created REAL NOT NULL);
 """
 
 
@@ -429,6 +431,10 @@ class Board:
                 for old in json.loads(row["claims"]):
                     if any(_overlap(_claim(old), new) for new in parsed):
                         conflicts.append({"task_id": row["task_id"], "claim": old})
+            for row in db.execute("SELECT task_id,claims FROM claim_holds WHERE project=?", (proj,)):
+                for old in json.loads(row["claims"]):
+                    if any(_overlap(_claim(old), new) for new in parsed):
+                        conflicts.append({"task_id": row["task_id"], "claim": old, "held_until_stopped": True})
             if conflicts:
                 raise Denied("conflict", conflicts)
             task_id, now = secrets.token_hex(8), self.clock()
@@ -442,8 +448,10 @@ class Board:
             return self._view(db, self._row(db, task_id))
         return self._run(client_id, "create", body)
 
-    def claim(self, client_id):
-        """Take this identity's highest-priority queued task. Returns None when there is nothing to do."""
+    def claim(self, client_id, *, hold=False):
+        """Take this identity's highest-priority queued task. Returns None when there is nothing to do. ``hold``
+        (owner-side local worker only): its claims are also HELD in the same transaction, and stay held whatever
+        happens to the task until ``release_hold`` after the worker is proven stopped (Dev43 review 2)."""
         def body(db):
             me = self._me(db, client_id)
             self._rate(db, me)
@@ -452,6 +460,7 @@ class Board:
                 raise Denied("already_running_a_task")
             marks = ",".join("?" * len(me["projects"]))
             row = db.execute("SELECT * FROM tasks WHERE assignee=? AND state='queued' AND project IN (%s) "
+                             "AND task_id NOT IN (SELECT task_id FROM claim_holds) "
                              "ORDER BY priority,created,rowid LIMIT 1" % marks,
                              (client_id, *me["projects"])).fetchone()
             if row is None:
@@ -461,6 +470,11 @@ class Board:
             db.execute("UPDATE tasks SET state='running',attempts=attempts+1,lease_id=?,lease_deadline=?,updated=? "
                        "WHERE task_id=? AND state='queued'", (lease, now + LEASE_SECONDS, now, row["task_id"]))
             self._event(db, client_id, "claim", row["task_id"])
+            if hold:
+                if db.execute("SELECT 1 FROM claim_holds WHERE task_id=?", (row["task_id"],)).fetchone():
+                    raise Denied("claims_still_held")
+                db.execute("INSERT INTO claim_holds VALUES(?,?,?,?,?,NULL,?)",
+                           (row["task_id"], row["project"], row["claims"], client_id, lease, now))
             view = self._view(db, self._row(db, row["task_id"]), with_description=True, lease=True)
             view["instructions"] = self._deliver(db, row["task_id"])
             return view
@@ -540,22 +554,67 @@ class Board:
             return bool(type(client_id) is str and db.execute(
                 "SELECT 1 FROM assistants WHERE client_id=? AND enabled=1", (client_id,)).fetchone())
 
+    def set_hold_job(self, task_id, lease_id, job_id):
+        with self._tx() as db:
+            if db.execute("UPDATE claim_holds SET job_id=? WHERE task_id=? AND lease_id=? AND job_id IS NULL",
+                          (job_id, task_id, lease_id)).rowcount != 1:
+                raise Denied("hold_unknown")
+
+    def holds(self, holder):
+        with self._tx() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM claim_holds WHERE holder=? ORDER BY created",
+                                                (holder,)).fetchall()]
+
+    def release_hold(self, task_id, lease_id):
+        """Drop a hold: ONLY after the worker that held it is proven stopped (or provably never started)."""
+        with self._tx() as db:
+            gone = db.execute("DELETE FROM claim_holds WHERE task_id=? AND lease_id=?", (task_id, lease_id)).rowcount
+            if gone:
+                self._event(db, "system", "claims_released", task_id)
+            return gone == 1
+
+    def _path_holder(self, db, proj, wanted, client_id):
+        for row in db.execute("SELECT task_id,assignee,claims FROM tasks WHERE project=? AND state IN "
+                              "('queued','running')", (proj,)):
+            if row["assignee"] == client_id:
+                continue
+            if any(_overlap(_claim(c), wanted) for c in json.loads(row["claims"]) if c.startswith("path:")):
+                return row["task_id"]
+        for row in db.execute("SELECT task_id,claims FROM claim_holds WHERE project=?", (proj,)):
+            if any(_overlap(_claim(c), wanted) for c in json.loads(row["claims"]) if c.startswith("path:")):
+                return row["task_id"]                 # held for a worker that is not proven stopped: nobody writes
+        return None
+
+    @contextmanager
+    def guard(self, project, rels, client_id):
+        """Dev43 review 3: check AND change files as one step. While the body runs, the board's lock is held, so no
+        task or hold can be created between the check and the file change (claim creation, claiming and holds all
+        commit under this same lock). Raises Denied('path_claimed_by_another_task') when a path is claimed."""
+        with self._lock:
+            try:
+                proj = _name(project)
+            except Denied:
+                proj = None                           # not a board project name: no task can claim it
+            # Any workspace-relative path is compared (not only names a claim could spell), so a file with an unusual
+            # name inside a claimed folder is still covered.
+            wanted = [("path", "/".join(p for p in str(rel).split("/") if p not in ("", "."))) for rel in rels]
+            if proj is not None:
+                with self._tx() as db:
+                    for one in wanted:
+                        if self._path_holder(db, proj, one, client_id) is not None:
+                            raise Denied("path_claimed_by_another_task")
+            yield
+
     def path_claimed_by_other(self, project, rel, client_id):
         """The id of an active task in ``project`` that claims ``rel`` (or a folder above or below it) and is held
         by another identity, else None. Lets direct file tools respect the board's claims too."""
         try:
-            wanted = _claim("path:" + rel)
             proj = _name(project)
         except Denied:
             return None
+        wanted = ("path", "/".join(p for p in str(rel).split("/") if p not in ("", ".")))
         with self._tx() as db:
-            for row in db.execute("SELECT task_id,assignee,claims FROM tasks WHERE project=? AND state IN "
-                                  "('queued','running')", (proj,)):
-                if row["assignee"] == client_id:
-                    continue
-                if any(_overlap(_claim(c), wanted) for c in json.loads(row["claims"]) if c.startswith("path:")):
-                    return row["task_id"]
-        return None
+            return self._path_holder(db, proj, wanted, client_id)
 
     def withdraw(self, client_id, task_id):
         """Cancel a task. Only its creator or assignee may. The worker's next checkpoint gets lease_lost."""

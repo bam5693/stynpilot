@@ -50,6 +50,9 @@ class JobError(Exception):
         self.code = code
 
 
+JOB_CGROUPS = "/sys/fs/cgroup/system.slice"
+
+
 class SystemdBackend:
     enforces_limits = True          # the self-test must SEE the limits from inside, or it fails
 
@@ -68,6 +71,28 @@ class SystemdBackend:
                 pass
         _kill_group(proc)
 
+    def stopped(self, job_id, pid=None):
+        """Confirmed only when systemd reports the unit inactive with no pending job AND its cgroup has no process left
+        (a missing unit and cgroup also count: --collect removes finished units). Any doubt is "not stopped"."""
+        unit = "stynpilot-job-" + job_id + ".service"
+        try:
+            done = subprocess.run(["systemctl", "show", "--no-pager", "--property=ActiveState,Job,ControlGroup", unit],
+                                  capture_output=True, text=True, timeout=5, check=False, env=_ENV)
+        except (subprocess.SubprocessError, OSError):
+            return False
+        data = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+        if done.returncode not in (0, 1) or data.get("ActiveState") not in ("inactive", "failed") \
+                or data.get("Job") not in ("", "0", None):
+            return False
+        events = Path(JOB_CGROUPS) / unit / "cgroup.events"
+        try:
+            values = dict(line.split() for line in events.read_text().splitlines())
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            return False
+        return values.get("populated") == "0"
+
 
 class LocalBackend:
     """Root sandbox only: same argv, same fixed environment, real uid/gid drop, no systemd."""
@@ -81,6 +106,18 @@ class LocalBackend:
 
     def cancel(self, job_id, proc):
         _kill_group(proc)
+
+    def stopped(self, job_id, pid=None):
+        """The job's whole process group is gone."""
+        if pid is None:
+            return False
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
 
 
 def _kill_group(proc):
@@ -122,6 +159,8 @@ class JobRunner:
             raise ValueError("disk_reserve_smaller_than_what_two_writers_can_add_before_they_are_stopped")   # production never starts so configured
         self._ws_lock = threading.RLock()                 # enrol/unenrol/job start never interleave
         self._live = {}                                   # job id -> (thread, process)
+        self._pids = {}                                   # job id -> process (group) id, kept until confirmed stopped
+        self._confirmed = set()                           # job ids proven stopped (no process left anywhere)
         self._db = sqlite3.connect(self.dir / "jobs.sqlite3", check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.executescript("""
@@ -546,6 +585,42 @@ class JobRunner:
             return True
         return False
 
+    # A coding job, and above all a board-delegated one, owns its workspace's writes: it never starts beside another
+    # job there that is not PROVEN stopped, and no writable job starts beside it until it is proven stopped. Both
+    # directions are decided here, under the workspace admission lock. "Proven stopped" is the backend's own check
+    # (unit inactive and cgroup empty), never the database state ('cancelled' is written before the kill).
+    EXCLUSIVE = ("opencode-run",)
+    EXCLUSION_WINDOW = 2 * 3600          # longer than any recipe's RuntimeMaxSec plus its stop: after it systemd has ended it
+
+    def stopped(self, job_id):
+        if job_id in self._confirmed:
+            return True
+        with self._lock:
+            if job_id in self._live:
+                return False
+            pid = self._pids.get(job_id)
+        try:
+            done = self.backend.stopped(job_id, pid)
+        except Exception:                                 # noqa: BLE001 - doubt is "not stopped"
+            done = False
+        if done is True:
+            self._confirmed.add(job_id)
+            self._pids.pop(job_id, None)
+        return done is True
+
+    def _exclusion(self, real, label, limits):
+        exclusive = label in self.EXCLUSIVE or bool(limits.get("writable"))
+        since = int(self.clock()) - self.EXCLUSION_WINDOW
+        rows = self._db.execute("select id, recipe from jobs where workspace=? and (state='running' or ended is null "
+                                "or ended>=? or started>=?)", (real, since, since)).fetchall()
+        for row in rows:
+            if row["id"] in self._confirmed:
+                continue
+            if exclusive or (row["recipe"] in self.EXCLUSIVE and limits.get("writes", True)):
+                if not self.stopped(row["id"]):
+                    raise JobError("workspace_busy_for_delegated_coding" if exclusive
+                                   else "workspace_busy_with_delegated_coding")
+
     def _start(self, real, label, argv, limits, seconds, need_enrolled=True, masked=None, run_user=None, input_data=None):
         self.ensure_user()
         with self._ws_lock:
@@ -562,9 +637,7 @@ class JobRunner:
                         raise JobError("workspace_git_busy")
                     if not self._db.execute("select 1 from workspaces where path=?", (real,)).fetchone():
                         raise JobError("workspace_not_enrolled")
-                    if limits.get("writable") and running:
-                        # Nothing else may be changing the folder while the claimed paths are checked and bound.
-                        raise JobError("workspace_busy_for_delegated_coding")
+                self._exclusion(real, label, limits)        # both directions, still under the admission lock
                 # Look at everything that exists NOW: ordinary files get sandbox access, protected names lose it and are hidden.
                 # Anything the helper cannot see completely is a refusal (never a partial scan).
                 done = self._ask("grant", name=os.path.basename(real))
@@ -606,6 +679,7 @@ class JobRunner:
                     raise JobError("could_not_start_the_job") from None
                 thread = threading.Thread(target=self._pump, args=(job_id, proc, seconds, not need_enrolled), daemon=True, name="stynpilot-job")
                 self._live[job_id] = (thread, proc)
+                self._pids[job_id] = proc.pid
                 self._db.execute("update jobs set started=? where id=?", (int(self.clock()), job_id))
         thread.start()
         self._prune()
@@ -774,6 +848,7 @@ class JobRunner:
             raise JobError("unknown_job")
         d = dict(row)
         d["argv"] = json.loads(d["argv"])
+        d["stopped"] = d["state"] != "running" and self.stopped(job_id)
         return d
 
     def output(self, job_id, offset=0, limit=32768):

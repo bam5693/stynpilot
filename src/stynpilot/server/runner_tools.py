@@ -426,12 +426,17 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         def watch():
             state = "running"
             try:
+                # Ended means PROVEN stopped (unit inactive, cgroup empty), never just a database state: a cancel
+                # writes 'cancelled' before the kill (Dev43 review 2). Until then the relay, the claim and the
+                # board's claim hold all stay.
                 while True:
                     try:
-                        state = broker.runner("job_status", {"job_id": started["job_id"], "client": client})["state"]
+                        status = broker.runner("job_status", {"job_id": started["job_id"], "client": client})
+                        state = status["state"]
+                        stopped = status.get("stopped") is True
                     except Exception:                  # noqa: BLE001
-                        state = "running"
-                    if state != "running":
+                        state, stopped = "running", False
+                    if state != "running" and stopped:
                         break
                     time.sleep(coding_poll)
             finally:
@@ -528,17 +533,20 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         ctx.private_workspace |= name == "deckplay-hq"
         return Workspace(os.path.join(projects, name))
 
-    def editable(name, *paths):
-        """Dev43 #5: direct file changes respect the board too; a path claimed by another identity's active task
-        (queued or running) is refused, so two workers never edit the same files at the same time."""
+    def mutate(name, paths, change):
+        """Dev43 #5 + review 3: a direct file change respects the board. The claim check and the change run as ONE
+        step under the board's lock, so no task or hold can appear between them. A path claimed by another
+        identity's active task, or held for a worker not yet proven stopped, is refused."""
         ws = workspace(name)
-        if task_board is not None:
-            from ..workspace import parts_of
-            for rel in paths:
-                holder = task_board.path_claimed_by_other(name, "/".join(parts_of(rel)), ctx.client)
-                if holder is not None:
-                    raise WorkspaceError("path_claimed_by_another_task")
-        return ws
+        if task_board is None:
+            return change(ws)
+        from ..board import Denied as BoardDenied
+        from ..workspace import parts_of
+        try:
+            with task_board.guard(name, ["/".join(parts_of(rel)) for rel in paths], ctx.client):
+                return change(ws)
+        except BoardDenied as denied:
+            raise WorkspaceError(denied.code) from None
 
     def receipt(result):
         if approval_url:
@@ -889,22 +897,22 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                  description=("Create a text file (or replace one with overwrite=true) inside an authorized project; missing folders are "
                               "created. Up to 1 MiB, atomic. Refused: credential-named files, .git, links, binary content."))
     def workspace_write(device_id: str, workspace_name: str, path: str, content: str, overwrite: bool = False) -> dict:
-        return run("workspace_write", device_id, lambda owner: editable(workspace_name, path).write(path, content, overwrite=overwrite), write=True)
+        return run("workspace_write", device_id, lambda owner: mutate(workspace_name, [path], lambda ws: ws.write(path, content, overwrite=overwrite)), write=True)
 
     @server.tool(name="workspace_edit", title="Edit a file in an authorized project folder", annotations=WORKS,
                  description=("Replace exact text in a file: old must occur exactly once unless replace_all=true. Read the file first."))
     def workspace_edit(device_id: str, workspace_name: str, path: str, old: str, new: str, replace_all: bool = False) -> dict:
-        return run("workspace_edit", device_id, lambda owner: editable(workspace_name, path).edit(path, old, new, replace_all=replace_all), write=True)
+        return run("workspace_edit", device_id, lambda owner: mutate(workspace_name, [path], lambda ws: ws.edit(path, old, new, replace_all=replace_all)), write=True)
 
     @server.tool(name="workspace_move", title="Move or rename a file in an authorized project folder", annotations=WORKS,
                  description="Move or rename a file or folder inside one authorized project. Existing files are replaced only with overwrite=true.")
     def workspace_move(device_id: str, workspace_name: str, source: str, destination: str, overwrite: bool = False) -> dict:
-        return run("workspace_move", device_id, lambda owner: editable(workspace_name, source, destination).move(source, destination, overwrite=overwrite), write=True)
+        return run("workspace_move", device_id, lambda owner: mutate(workspace_name, [source, destination], lambda ws: ws.move(source, destination, overwrite=overwrite)), write=True)
 
     @server.tool(name="workspace_delete", title="Delete (to the trash) in an authorized project folder", annotations=WORKS,
                  description="Move a file or folder to the project's .stynpilot-trash folder. Nothing is destroyed; the owner can restore it.")
     def workspace_delete(device_id: str, workspace_name: str, path: str) -> dict:
-        return run("workspace_delete", device_id, lambda owner: editable(workspace_name, path).trash(path), write=True)
+        return run("workspace_delete", device_id, lambda owner: mutate(workspace_name, [path], lambda ws: ws.trash(path)), write=True)
 
     @server.tool(name="job_run", title="Run an approved recipe in the sandbox", annotations=WORKS,
                  description=("Run ONE approved recipe (see runner_status: python-unittest, pytest, make, npm-test, cargo-test, ruff-check, "
@@ -1334,10 +1342,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         dispatcher = Dispatcher(
             task_board, can_start=can_start, coding_job=coding_job,
             job_cancel=lambda jid, client: broker.runner("job_cancel", {"job_id": jid, "client": client}),
+            job_stopped=lambda jid, client: broker.runner("job_status", {"job_id": jid, "client": client}).get("stopped") is True,
             job_output=output_tail,
             workspace_visible=visible, client_active=clients.active, write_task=write_task,
-            remove_task=lambda project, rel: Workspace(os.path.join(projects, project)).trash(rel),
-            state_path=task_board.path.parent / "local-worker.json")
+            remove_task=lambda project, rel: Workspace(os.path.join(projects, project)).trash(rel))
         server.stynpilot_local_worker = dispatcher.start()
 
 

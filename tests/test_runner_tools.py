@@ -551,7 +551,7 @@ class RunnerToolTests(unittest.TestCase):
                 state["socket_seen"] = sock.exists()
                 return {"job_id": "c" * 32, "argv": [], "limits": {}}
             if call == "job_status":
-                return {"state": state["job"]}
+                return {"state": state["job"], "stopped": state.get("stopped", False)}
             return original(call, args)
         self.broker.runner = runner
         ops = {op["name"]: op for op in self.call("stynpilot_capabilities", self.d(), "readonly")["result"]["operations"]}
@@ -569,7 +569,12 @@ class RunnerToolTests(unittest.TestCase):
         self.assertEqual((run_args["recipe"], run_args["args"], run_args["workspace"]), ("opencode-run", ["tasks/TASK.md"], "app"))
         self.assertTrue(state["socket_seen"])
         self.assertEqual(invoke({"workspace": "app", "task_file": "x.md"})["error"], "local_ai_busy")   # one at a time
-        state["job"] = "done"
+        state["job"] = "cancelled"                       # written before the kill: NOT yet proven stopped
+        import time as _time
+        _time.sleep(0.3)
+        self.assertNotIn("inference_finish", [c for c, _ in self.broker.calls])
+        self.assertTrue((relay_dir / (run_args["relay_id"] + ".sock")).exists())
+        state["job"], state["stopped"] = "done", True
         for _ in range(100):
             if "inference_finish" in [c for c, _ in self.broker.calls]:
                 break

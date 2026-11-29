@@ -149,8 +149,9 @@ class RepositoryArchiveTests(unittest.TestCase):
         fixture = "synthetic_read_only_credential"
         with self.assertRaises(KeyboardInterrupt):
             with repo_intake._credential_config("gitlab", origin, ("oauth2", fixture)) as fd:
-                seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
-                self.assertTrue(seals & fcntl.F_SEAL_WRITE)
+                seals = fcntl.fcntl(fd, repo_intake._F_GET_SEALS)   # this Python may lack the named constants
+                self.assertEqual(seals & repo_intake._SEALS, repo_intake._SEALS)
+                self.assertTrue(seals & getattr(fcntl, "F_SEAL_WRITE", 0x8))
                 self.assertFalse(os.get_inheritable(fd))
                 with self.assertRaises(PermissionError):
                     os.write(fd, b"changed")

@@ -74,6 +74,30 @@ def validate(recipe, args, workspace):
                 raise WorkspaceError("git_path_invalid")
 
 
+def _reference_guard(expected, ref, *, fast_forward):
+    """The reference-transaction hook text: the transaction may update exactly ``ref`` from ``expected`` (plus Git's
+    own AUTO_MERGE/ORIG_HEAD bookkeeping, and HEAD only as the identical update of that same branch)."""
+    return (
+        "#!/usr/bin/python3 -I\n"
+        "import sys\n"
+        "if sys.argv[1] != 'prepared':\n"
+        "    raise SystemExit(0)\n"
+        "entry = sys.stdin.read(4097).split()\n"
+        "if entry == ['0' * 40, '0' * 40, 'AUTO_MERGE']:\n"
+        "    raise SystemExit(0)\n"
+        f"if {fast_forward!r} and len(entry) == 3 and "
+        f"entry[1:] == [{expected!r}, 'ORIG_HEAD']:\n"
+        "    raise SystemExit(0)\n"
+        # Some Git versions (seen with 2.43) also list HEAD in the same transaction when they update the checked-out
+        # branch through it. Accepted ONLY as the identical update of the same branch (same old and new commit), never alone.
+        "if len(entry) == 6 and entry[3:5] == entry[0:2] and sorted([entry[2], entry[5]]) == "
+        f"sorted(['HEAD', {ref!r}]):\n"
+        "    entry = entry[0:2] + [" + repr(ref) + "]\n"
+        "raise SystemExit(0 if len(entry) == 3 and "
+        f"entry[0] == {expected!r} and entry[2] == {ref!r} else 1)\n"
+    )
+
+
 def run(recipe, args, folder):
     if recipe in (FETCH, EXPORT):
         # Network fetch stays StyNpilot-only. An approved export (a bundle of one exact local branch, no network) may
@@ -228,21 +252,7 @@ def run(recipe, args, folder):
     # from redirecting the commit after the worker's initial validation.
     with tempfile.TemporaryDirectory(prefix="stynpilot-git-hooks-") as hooks:
         guard = Path(hooks) / "reference-transaction"
-        guard.write_text(
-            "#!/usr/bin/python3 -I\n"
-            "import sys\n"
-            "if sys.argv[1] != 'prepared':\n"
-            "    raise SystemExit(0)\n"
-            "entry = sys.stdin.read(4097).split()\n"
-            "if entry == ['0' * 40, '0' * 40, 'AUTO_MERGE']:\n"
-            "    raise SystemExit(0)\n"
-            f"if {recipe == FAST_FORWARD!r} and len(entry) == 3 and "
-            f"entry[1:] == [{expected!r}, 'ORIG_HEAD']:\n"
-            "    raise SystemExit(0)\n"
-            "raise SystemExit(0 if len(entry) == 3 and "
-            f"entry[0] == {expected!r} and entry[2] == {ref!r} else 1)\n",
-            encoding="ascii",
-        )
+        guard.write_text(_reference_guard(expected, ref, fast_forward=recipe == FAST_FORWARD), encoding="ascii")
         guard.chmod(0o700)
         git(*operation, hooks=hooks)
     return git("rev-parse", "--verify", "HEAD").strip().decode("ascii")

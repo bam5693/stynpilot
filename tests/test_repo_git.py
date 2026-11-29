@@ -140,3 +140,25 @@ class WorkspaceGitTests(unittest.TestCase):
             with self.assertRaisesRegex(runner.RunnerError, "unknown_recipe"):
                 runner.build_argv(recipe, ["work/deckplay", new], str(self.folder))
         self.assertEqual(self.git("remote", "get-url", "origin"), repo_git.DECKPLAY_ORIGIN)
+
+
+class ReferenceGuardHookTests(unittest.TestCase):
+    """Dev43 review 6: the commit guard accepts Git's HEAD line (Git < 2.46) only as the SAME branch update."""
+
+    def hook(self, stdin, expected="a" * 40, ref="refs/heads/work/x"):
+        with tempfile.TemporaryDirectory() as hooks:
+            path = Path(hooks) / "reference-transaction"
+            path.write_text(repo_git._reference_guard(expected, ref, fast_forward=False))
+            path.chmod(0o700)
+            return subprocess.run([str(path), "prepared"], input=stdin.encode(), capture_output=True).returncode
+
+    def test_head_line_only_as_the_identical_update(self):
+        a, b, c = "a" * 40, "b" * 40, "c" * 40
+        ref = "refs/heads/work/x"
+        self.assertEqual(self.hook("%s %s %s\n" % (a, b, ref)), 0)
+        self.assertEqual(self.hook("%s %s HEAD\n%s %s %s\n" % (a, b, a, b, ref)), 0)
+        self.assertEqual(self.hook("%s %s %s\n%s %s HEAD\n" % (a, b, ref, a, b)), 0)
+        self.assertNotEqual(self.hook("%s %s HEAD\n" % (a, b)), 0)                       # HEAD alone
+        self.assertNotEqual(self.hook("%s %s HEAD\n%s %s %s\n" % (a, c, a, b, ref)), 0)  # different update
+        self.assertNotEqual(self.hook("%s %s refs/heads/main\n%s %s %s\n" % (a, b, a, b, ref)), 0)
+        self.assertNotEqual(self.hook("%s %s %s\n" % (c, b, ref)), 0)                     # wrong old value

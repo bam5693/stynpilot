@@ -90,14 +90,22 @@ def _credential_config(provider, origin, credential):
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb", closefd=False) as stream:
                 stream.write(content)
-            fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
-                        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW)
+            fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
+            if fcntl.fcntl(fd, _F_GET_SEALS) & _SEALS != _SEALS:
+                raise OSError("seals not in force")
             os.lseek(fd, 0, os.SEEK_SET)
         except OSError:
             raise archive.ArchiveError("archive_intake_credentials_unavailable") from None
         yield fd
     finally:
         os.close(fd)
+
+
+# Linux ABI values (fcntl.h): some Python builds omit the constants although the kernel supports sealing.
+_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_F_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
+_SEALS = (getattr(fcntl, "F_SEAL_SEAL", 0x1) | getattr(fcntl, "F_SEAL_SHRINK", 0x2) | getattr(fcntl, "F_SEAL_GROW", 0x4)
+          | getattr(fcntl, "F_SEAL_WRITE", 0x8))
 
 
 def _check_head(rows, refs, expected):

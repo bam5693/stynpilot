@@ -213,15 +213,85 @@ class Real(unittest.TestCase):
         with self.assertRaises(JobError):
             self.jr.cancel(job["job_id"])
 
+    # -- Dev43 review 1/2: delegated coding owns the workspace's writes, in BOTH admission orders ----------------
+    CODING = {"seconds": 30, "memory_mb": 256, "tasks": 16, "writes": True}
+    SLEEP = ("/usr/bin/python3", "-c", "import time; time.sleep(30)")
+
+    def coding(self, writable=False):
+        limits = dict(self.CODING, **({"writable": [self.ws + "/src"]} if writable else {}))
+        os.makedirs(os.path.join(self.ws, "src"), exist_ok=True)
+        return self.jr._start(self.ws, "opencode-run", self.SLEEP, limits, 30)
+
+    def stop(self, job_id):
+        self.jr.cancel(job_id)
+        self.jr.wait(job_id, 10)
+
     def test_a_delegated_coding_job_never_starts_beside_another_job_in_its_workspace(self):
-        # Dev43 #5: the claimed paths are checked and bound with nothing else changing the folder.
         self.jr.enroll(self.ws)
         job = self.jr.run(self.ws, "slow", [])
-        limits = {"seconds": 30, "memory_mb": 256, "tasks": 16, "writes": True, "writable": [self.ws + "/src"]}
+        for writable in (True, False):
+            with self.assertRaisesRegex(JobError, "workspace_busy_for_delegated_coding"):
+                self.coding(writable)
+        self.stop(job["job_id"])
+        self.assertTrue(self.jr.status(job["job_id"])["stopped"])
+
+    def test_no_writable_job_starts_beside_a_running_coding_job(self):
+        self.jr.enroll(self.ws)
+        runner.RECIPES["reader"] = runner.Recipe("reader", "reader", ("/usr/bin/true",), max_extra=0, seconds=30, writes=False)
+        self.addCleanup(runner.RECIPES.pop, "reader", None)
+        coding = self.coding()
+        for recipe in ("writer", "slow"):
+            with self.assertRaisesRegex(JobError, "workspace_busy_with_delegated_coding"):
+                self.jr.run(self.ws, recipe, [])
+        reader = self.jr.run(self.ws, "reader", [])                  # cannot change anything: allowed
+        self.assertEqual(self.jr.wait(reader["job_id"])["state"], "done")
+        self.stop(coding["job_id"])
+        self.assertTrue(self.jr.status(coding["job_id"])["stopped"])
+        self.assertEqual(self.jr.wait(self.jr.run(self.ws, "writer", [])["job_id"])["state"], "done")
+
+    def test_a_cancelled_but_still_running_coding_job_keeps_the_workspace(self):
+        """'cancelled' is written before the kill: only a PROVEN stop releases the workspace (failed cancellation)."""
+        self.jr.enroll(self.ws)
+        coding = self.coding()
+        real_cancel = self.jr.backend.cancel
+        self.jr.backend.cancel = lambda job_id, proc: None           # the kill does not happen
+        try:
+            self.jr.cancel(coding["job_id"])
+        finally:
+            self.jr.backend.cancel = real_cancel
+        status = self.jr.status(coding["job_id"])
+        self.assertEqual(status["state"], "cancelled")
+        self.assertFalse(status["stopped"])
+        with self.assertRaisesRegex(JobError, "workspace_busy_with_delegated_coding"):
+            self.jr.run(self.ws, "writer", [])
         with self.assertRaisesRegex(JobError, "workspace_busy_for_delegated_coding"):
-            self.jr._start(self.ws, "probe", ("/usr/bin/true",), limits, 30)
-        self.jr.cancel(job["job_id"])
-        self.jr.wait(job["job_id"], 10)
+            self.coding()
+        real_cancel(coding["job_id"], self.jr._live[coding["job_id"]][1])
+        self.jr.wait(coding["job_id"], 10)
+        self.assertTrue(self.jr.status(coding["job_id"])["stopped"])
+        self.assertEqual(self.jr.wait(self.jr.run(self.ws, "writer", [])["job_id"])["state"], "done")
+
+    def test_racing_admissions_admit_exactly_one(self):
+        import threading
+        self.jr.enroll(self.ws)
+        for first in ("coding", "writer"):
+            results, gate = [], threading.Barrier(2)
+
+            def go(kind):
+                gate.wait()
+                try:
+                    started = self.coding() if kind == "coding" else self.jr.run(self.ws, "slow", [])
+                    results.append((kind, started["job_id"]))
+                except JobError as error:
+                    results.append((kind, error.code))
+            threads = [threading.Thread(target=go, args=(k,)) for k in (first, "writer" if first == "coding" else "coding")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+            admitted = [r for r in results if not r[1].startswith("workspace_busy")]
+            self.assertEqual(len(admitted), 1, results)
+            self.stop(admitted[0][1])
 
     def test_the_number_of_concurrent_jobs_is_limited(self):
         self.jr.enroll(self.ws)

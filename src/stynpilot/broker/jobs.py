@@ -433,12 +433,6 @@ class JobRunner:
         limits = {"seconds": recipe.seconds, "memory_mb": recipe.memory_mb, "tasks": recipe.tasks, "writes": recipe.writes}
         if recipe.tmp_mb != runner.TMP_MB:
             limits["tmp_mb"] = recipe.tmp_mb
-        if recipe.npm_cache:
-            if not getattr(self.backend, "enforces_limits", False):
-                raise JobError("npm_cache_needs_the_systemd_sandbox")
-            if not os.path.isdir("/var/lib/private/stynpilot-npm-cache"):
-                raise JobError("npm_cache_empty_run_deps_fetch_first")
-            limits["npm_cache"] = True
         return self._start(real, recipe_id, argv, limits, recipe.seconds)
 
     @staticmethod

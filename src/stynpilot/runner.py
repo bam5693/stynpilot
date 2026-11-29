@@ -108,7 +108,6 @@ class Recipe:
     tasks: int = 256
     writes: bool = True               # may the command write inside the workspace (ProtectSystem + ReadWritePaths)
     tmp_mb: int = 256                 # size of the private memory-backed /tmp (counts against memory_mb)
-    npm_cache: bool = False           # Dev42: the installer-fetched npm cache, bound READ-ONLY, still no network
 
 
 _GIT = ("/usr/bin/git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -130,12 +129,6 @@ RECIPES = {r.id: r for r in (
            positional="relpath"),
     Recipe("make", "make", ("/usr/bin/make",), flags=frozenset({"-k", "-n", "-s"}), flag_patterns=(_JOBS,), positional="word"),
     Recipe("npm-test", "npm test", ("/usr/bin/npm", "test"), max_extra=0),
-    # Dev42 dependency setup, step 3 of 3 (GREEN, NO network): install exactly the lockfile from the cache the
-    # installer's fetch-only sandbox filled (deps.fetch-npm); no scripts; user/global npm config ignored.
-    Recipe("npm-ci-offline", "npm ci from the verified cache (no network, no scripts)",
-           ("/usr/bin/npm", "ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--userconfig=/dev/null",
-            "--globalconfig=/nonexistent/stynpilot-npmrc", "--cache=/run/stynpilot-npm-cache", "--logs-dir=/tmp/npm-logs",
-            "--update-notifier=false"), max_extra=0, seconds=900, memory_mb=2048, tasks=256, npm_cache=True),
     # Dev41 local database tests (GREEN, no network): a throwaway PostgreSQL cluster in the job's private /tmp, unix
     # socket only (no TCP at all), then ``npm test`` / ``pytest`` with PGHOST/DATABASE_URL pointing at it; gone after.
     Recipe("postgres-npm-test", "npm test with a throwaway PostgreSQL", _PGTEST + ("npm-test",), max_extra=0,
@@ -231,7 +224,7 @@ IO_WRITE_BPS = 64 * 1024 * 1024    # EXACT bytes per second ceiling per disk (sy
 RESOLVER_FILE = "/run/systemd/resolve/stub-resolv.conf"
 
 
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=False):
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -276,9 +269,6 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=200%",
         "KillMode=control-group", "TimeoutStopSec=5",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
-    if npm_cache:
-        # One fixed, read-only mount; the job still has PrivateNetwork=yes and AF_UNIX only.
-        props.append("BindReadOnlyPaths=/var/lib/private/stynpilot-npm-cache:/run/stynpilot-npm-cache")
     if network and resolver:
         # /etc/resolv.conf is a link into /run, which this sandbox replaces with an empty tmpfs; without this the unit has network but
         # cannot resolve a name. Expose ONLY that one read-only file (never the /run/systemd/resolve folder, which holds sockets).

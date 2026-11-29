@@ -44,15 +44,28 @@ def _listeners(proc):
     return found
 
 
-def evidence(owner_uid, pid, *, proc_root=Path("/proc")):
-    if type(owner_uid) is not int or owner_uid <= 0 or type(pid) is not int or not 1 < pid < 1 << 22:
-        raise ValueError("invalid")
+def _identity(proc, owner_uid, cgroup):
+    """Everything that names THIS process, read fresh: start time (field 22 of stat, after the comm field),
+    executable, all four uids, cgroup, comm. Equal before and after means the PID was not replaced meanwhile."""
+    stat_line = _read(proc / "stat", 4096).decode("ascii")
+    fields = stat_line[stat_line.rindex(")") + 2:].split()
+    exe = os.readlink(proc / "exe")
+    uids = [line.split()[1:] for line in _read(proc / "status").splitlines() if line.startswith(b"Uid:")]
+    return {"start": fields[19], "exe": exe, "uids": uids, "cgroup": _read(proc / "cgroup", 4096).strip(),
+            "comm": _read(proc / "comm", 128).strip()}
+
+
+def evidence(owner_uid, pid, *, main_pid, executable, proc_root=Path("/proc")):
+    """``main_pid``/``executable`` come from the owner's systemd user manager (the unit's MainPID and ExecStart path),
+    obtained by the installer itself; the PID the owner service named must be that MainPID."""
+    if (type(owner_uid) is not int or owner_uid <= 0 or type(pid) is not int or not 1 < pid < 1 << 22
+            or pid != main_pid or type(executable) is not str or not os.path.isabs(executable)):
+        return {"process_identified": False}
     proc = proc_root / str(pid)
     cgroup = str(inference_settlement.service_cgroup(owner_uid)).removeprefix("/sys/fs/cgroup")
-    if _read(proc / "comm", 128).strip() != b"ollama":
-        return {"process_identified": False}
-    uids = [line.split()[1:] for line in _read(proc / "status").splitlines() if line.startswith(b"Uid:")]
-    if uids != [[str(owner_uid).encode()] * 4] or _read(proc / "cgroup", 4096).strip() != ("0::" + cgroup).encode():
+    first = _identity(proc, owner_uid, cgroup)
+    if (first["comm"] != b"ollama" or first["exe"] != os.path.realpath(executable) or first["uids"] != [[str(owner_uid).encode()] * 4]
+            or first["cgroup"] != ("0::" + cgroup).encode()):
         return {"process_identified": False}
     items = _read(proc / "environ").split(b"\0")
     env = {key.decode().lower(): [i[len(key) + 1:] for i in items if i.startswith(key + b"=")] == [value]
@@ -71,7 +84,8 @@ def evidence(owner_uid, pid, *, proc_root=Path("/proc")):
             own.add(target[8:-1])
     listener = (len(listeners) == 1 and listeners[0][0] == "tcp" and listeners[0][1] == LOOPBACK_HEX
                 and listeners[0][2] in own)
-    # Re-check identity last: a restart during sampling must not pass.
-    still = (_read(proc / "comm", 128).strip() == b"ollama"
-             and _read(proc / "cgroup", 4096).strip() == ("0::" + cgroup).encode())
-    return {"process_identified": still, "environment": env, "loopback_listener_owned": listener}
+    # The same process from first read to last (PID replacement, exec of another binary, uid change all fail), and the
+    # listener still owned by it.
+    still = _identity(proc, owner_uid, cgroup) == first and listener and \
+        [l for l in _listeners(proc)] == listeners
+    return {"process_identified": still, "environment": env, "loopback_listener_owned": listener and still}

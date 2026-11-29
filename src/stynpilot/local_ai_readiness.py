@@ -148,7 +148,10 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
         stage = "listener"
         if report.get("environment_source") == "unit" and evidence is not None:
             # Dev42: root reads the RUNNING process's environment and socket ownership (booleans only).
-            proof = evidence(pid)
+            try:
+                proof = evidence(pid)
+            except Exception:                          # noqa: BLE001 - no proof means not proven, never a crash
+                proof = None
             if (type(proof) is dict and proof.get("process_identified") is True
                     and type(proof.get("environment")) is dict
                     and set(proof["environment"]) == {k.decode().lower() for k in ENV_REQUIRED}):

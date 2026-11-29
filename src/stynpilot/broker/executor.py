@@ -1467,8 +1467,14 @@ class Executor:
             if set(args) != {"pid"} or type(self.owner_uid) is not int:
                 raise ExecutionDenied("local_ai_evidence_invalid")
             try:
-                return ollama_evidence.evidence(self.owner_uid, args["pid"])
-            except (OSError, ValueError, UnicodeError):
+                from .. import local_ai_containment
+                shown = dict(line.split("=", 1) for line in local_ai_containment.owner_systemctl(
+                    self.owner_uid, ["show", "--no-pager", "--property=MainPID,ExecStart",
+                                     local_ai_containment.UNIT]).splitlines() if "=" in line)
+                found = re.search(r"\bpath=(/[^ ;]+) ;", shown.get("ExecStart", ""))
+                return ollama_evidence.evidence(self.owner_uid, args["pid"], main_pid=int(shown.get("MainPID", "0")),
+                                                executable=found.group(1) if found else "")
+            except (OSError, ValueError, UnicodeError, managed_activity.ActivityError):
                 raise ExecutionDenied("local_ai_evidence_unavailable") from None
         if call in {"repository_target", "repository_grants", "repository_connect", "repository_probe",
                     "repository_archive_read", "gitlab_service_status", "repository_archive_shares",
@@ -1657,20 +1663,6 @@ class Executor:
         def visible(path):
             return (name_of(path) != "deckplay-hq"
                     or (jobs.workspace_allowed(path, client) and self._private_floor_ready()))
-        if call == "deps_fetch_npm":
-            # Dev42 dependency setup, steps 1-2 (GREEN): root validates the lockfile, a fetch-only sandbox with no
-            # project files fills the cache. Nothing from the project runs; the install is the offline recipe.
-            from . import npm_fetch
-            if set(args) != {"workspace", "client"} or self.jobs is None:
-                raise ExecutionDenied("npm_fetch_invalid")
-            path = self._workspace_path(args["workspace"])
-            if not any(row["path"] == path for row in jobs.workspaces()) or not visible(path):
-                raise ExecutionDenied("workspace_not_authorized")
-            try:
-                urls = npm_fetch.plan(path)
-                return {"packages": len(urls), **npm_fetch.fetch(urls)}
-            except npm_fetch.FetchRefused as error:
-                raise ExecutionDenied(error.code) from None
         if call == "workspace_access_revision":
             if set(args) != {"workspace"} or args["workspace"] != "deckplay-hq" or self.passkeys is None:
                 raise ExecutionDenied("workspace_access_invalid")

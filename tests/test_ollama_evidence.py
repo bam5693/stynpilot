@@ -22,12 +22,20 @@ class EvidenceTests(unittest.TestCase):
         (self.proc / "net").mkdir(parents=True)
         (self.proc / "fd").mkdir()
         (self.proc / "comm").write_bytes(b"ollama\n")
+        self.exe = self.root / "usr-local-bin-ollama"
+        self.exe.write_bytes(b"\x7fELF")
+        os.symlink(self.exe, self.proc / "exe")
+        self.start("12345")
         (self.proc / "status").write_bytes(("Name:\tollama\nUid:\t%d\t%d\t%d\t%d\n" % ((UID,) * 4)).encode())
         (self.proc / "cgroup").write_bytes(("0::" + CGROUP + "\n").encode())
         self.environ(dict((k.decode(), v.decode()) for k, v in ready.ENV_REQUIRED.items()))
         self.tables(("tcp", "0100007F", "777"))
         os.symlink("socket:[777]", self.proc / "fd" / "3")
         os.symlink("/dev/null", self.proc / "fd" / "0")
+
+    def start(self, value):
+        (self.proc / "stat").write_text("%d (ollama) S 1 %d %d 0 -1 0 0 0 0 0 0 0 0 0 20 0 9 0 %s 0 0\n"
+                                        % (PID, PID, PID, value))
 
     def environ(self, env, extra=()):
         (self.proc / "environ").write_bytes(b"\0".join([("%s=%s" % kv).encode() for kv in env.items()] + list(extra)))
@@ -41,7 +49,8 @@ class EvidenceTests(unittest.TestCase):
     def ask(self):
         with patch.object(ollama_evidence.inference_settlement, "service_cgroup",
                           return_value=Path("/sys/fs/cgroup" + CGROUP)):
-            return ollama_evidence.evidence(UID, PID, proc_root=self.root)
+            return ollama_evidence.evidence(UID, PID, main_pid=self.main_pid, executable=str(self.exe),
+                                            proc_root=self.root)
 
     def test_exact_running_process_passes(self):
         out = self.ask()
@@ -74,8 +83,51 @@ class EvidenceTests(unittest.TestCase):
                 (self.proc / name).write_bytes(data)
                 self.assertEqual(self.ask(), {"process_identified": False})
                 (self.proc / name).write_bytes(original)
-        with self.assertRaises(ValueError):
-            ollama_evidence.evidence(UID, 1, proc_root=self.root)
+        self.assertEqual(ollama_evidence.evidence(UID, 1, main_pid=1, executable=str(self.exe), proc_root=self.root),
+                         {"process_identified": False})
+
+    main_pid = PID
+
+    def test_not_the_units_main_process_or_another_executable(self):
+        self.main_pid = PID + 1                                    # owner service named a different PID
+        self.assertEqual(self.ask(), {"process_identified": False})
+        self.main_pid = PID
+        other = self.root / "fake-ollama"
+        other.write_bytes(b"\x7fELF")
+        os.unlink(self.proc / "exe")
+        os.symlink(other, self.proc / "exe")                       # same comm "ollama", different binary
+        self.assertEqual(self.ask(), {"process_identified": False})
+
+    def test_replacement_during_the_read_fails(self):
+        original = ollama_evidence._listeners
+        calls = {"n": 0}
+
+        def replaced_midway(proc):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                self.start("99999")                                # a new process now holds this PID
+            return original(proc)
+        with patch.object(ollama_evidence, "_listeners", replaced_midway):
+            out = self.ask()
+        self.assertFalse(out["process_identified"])
+        self.assertFalse(out["loopback_listener_owned"])
+
+    def test_listener_reassigned_during_the_read_fails(self):
+        original = ollama_evidence._listeners
+        calls = {"n": 0}
+
+        def moved(proc):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                self.tables(("tcp", "0100007F", "999"))
+            return original(proc)
+        with patch.object(ollama_evidence, "_listeners", moved):
+            self.assertFalse(self.ask()["process_identified"])
+
+    def test_unreadable_proc_fails_closed(self):
+        (self.proc / "environ").unlink()
+        with self.assertRaises(OSError):
+            self.ask()
 
 
 class ReadinessWithInstallerEvidenceTests(unittest.TestCase):

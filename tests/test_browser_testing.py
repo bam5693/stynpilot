@@ -217,7 +217,7 @@ class JobAdmissionTests(unittest.TestCase):
         fake = jobs_mod.JobRunner.__new__(jobs_mod.JobRunner)
         fake.require_ready = lambda: None
         fake._workspace_ok = lambda w: w
-        fake._start = lambda real, recipe, argv, limits, seconds: {"job_id": "j", "argv": argv, "limits": limits}
+        fake._start = lambda real, recipe, argv, limits, seconds, **kw: {"job_id": "j", "argv": argv, "limits": limits}
         fake.backend = type("B", (), {"enforces_limits": False})()
         with self.assertRaisesRegex(jobs_mod.JobError, "browser_needs_the_systemd_sandbox"):
             fake.run(ws, "browser-test", ["spec.json"])

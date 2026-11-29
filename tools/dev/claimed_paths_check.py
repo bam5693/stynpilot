@@ -188,6 +188,33 @@ def main(src):
                                      "stynpilot-job-%s.service" % jid) for jid in (job["job_id"], held["job_id"])}
         evidence["stopped"] = {jid: jr.stopped(jid) for jid in (job["job_id"], plain["job_id"], held["job_id"])}
 
+    # 3. Installer restart: a NEW JobRunner (no in-memory state) still refuses writers beside an unproven coding job,
+    # and settles it by its exact id (no client), with a proven stop before anything is admitted.
+    chosen = "c" * 32
+    orphan = jr._start(str(ws), "opencode-run", slow, coding, 120, job_id=chosen)
+    checks["caller_chosen_id_used"] = orphan["job_id"] == chosen
+    fresh = jobs.JobRunner(state, owner_uid=owner.pw_uid, home=str(home), backend=jobs.SystemdBackend(), gate=False,
+                           projects_dir=str(projects), version="check")
+    try:
+        fresh._start(str(ws), "npm-test", ("/bin/true",), {"seconds": 60, "memory_mb": 256, "tasks": 32, "writes": True}, 60)
+        checks["restart_still_excludes"] = False
+    except jobs.JobError as error:
+        checks["restart_still_excludes"] = error.code == "workspace_busy_with_delegated_coding"
+    settled = fresh.settle(chosen)
+    for _ in range(50):
+        if settled["stopped"]:
+            break
+        time.sleep(0.2)
+        settled = fresh.settle(chosen)
+    checks["restart_settle_proven_stopped"] = settled["stopped"] is True
+    ghost = fresh.settle("d" * 32)
+    try:
+        fresh._start(str(ws), "opencode-run", slow, coding, 120, job_id="d" * 32)
+        checks["settled_id_can_never_start"] = False
+    except jobs.JobError as error:
+        checks["settled_id_can_never_start"] = ghost["stopped"] is True and error.code == "job_id_in_use"
+    jr.wait(chosen, 30)
+
     evidence["checks"] = checks
     print(json.dumps(evidence, sort_keys=True, default=str))
     listener.close()

@@ -367,7 +367,19 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return (current_owner, device_id, proposer.client) == caller
         return coding_job(caller[2], workspace, task_file, authorized)
 
-    def coding_job(client, workspace, task_file, authorized, *, writable=None, on_end=None):
+    def settle_coding(job_id, tries=30):
+        """Dev43 review: durable, restricted stop of one exact coding job id at the installer (works after installer
+        restarts and client revocation; an id that never started is recorded as settled). True once PROVEN stopped."""
+        for _ in range(tries):
+            try:
+                if broker.runner("coding_job_settle", {"job_id": job_id}).get("stopped") is True:
+                    return True
+            except Exception:                          # noqa: BLE001 - retried; doubt keeps everything held
+                pass
+            time.sleep(coding_poll)
+        return False
+
+    def coding_job(client, workspace, task_file, authorized, *, writable=None, on_end=None, job_id=None):
         """One coding job at a time, under the installer's inference claim, through a relay that serves only this job
         and only the pinned local model; the claim is released when the job ends. ``authorized()`` is asked on
         every relay request (the MCP caller's token, or for a board task its creator and lease). ``writable``: a
@@ -381,7 +393,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         if not coding_lock.acquire(blocking=False):
             raise local_ai.LocalAIError("local_ai_busy")
         relay_id = secrets.token_hex(16)
+        # The job id is chosen HERE, before the installer is asked, so even a lost reply can be settled exactly.
+        job_id = job_id or secrets.token_hex(16)
         relay = None
+        asked = False
         try:
             activity_call("inference_claim", relay_id)
             relay_root.mkdir(mode=0o711, parents=True, exist_ok=True)
@@ -409,13 +424,22 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                     return False
             relay = inference_relay.Relay(relay_root / (relay_id + ".sock"), allowed=allowed).start()
             args = {"workspace": workspace, "recipe": "opencode-run", "args": [task_file], "client": client,
-                    "relay_id": relay_id}
+                    "relay_id": relay_id, "job_id": job_id}
             if writable is not None:
                 args["writable"] = list(writable)
+            asked = True
             started = broker.runner("coding_run", args)
-        except BaseException:
+            if started.get("job_id") != job_id:
+                raise local_ai.LocalAIError("coding_job_id_mismatch")
+        except BaseException as error:
             if relay is not None:
                 relay.stop()
+            definite = type(getattr(error, "code", None)) is str and error.code != "installer_unavailable"
+            if asked and not definite and not settle_coding(job_id):
+                # The reply was lost and the job could not be PROVEN stopped: keep the inference claim (fail closed).
+                logging.getLogger("stynpilot.local_ai").warning("coding start unconfirmed; claim kept")
+                coding_lock.release()
+                raise
             try:
                 activity_call("inference_finish", relay_id)
             except Exception:                          # noqa: BLE001 - the installer keeps the claim; fail closed
@@ -431,7 +455,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 # board's claim hold all stay.
                 while True:
                     try:
-                        status = broker.runner("job_status", {"job_id": started["job_id"], "client": client})
+                        status = broker.runner("coding_job_state", {"job_id": job_id})    # needs no client privilege
                         state = status["state"]
                         stopped = status.get("stopped") is True
                     except Exception:                  # noqa: BLE001
@@ -1341,8 +1365,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
         dispatcher = Dispatcher(
             task_board, can_start=can_start, coding_job=coding_job,
-            job_cancel=lambda jid, client: broker.runner("job_cancel", {"job_id": jid, "client": client}),
-            job_stopped=lambda jid, client: broker.runner("job_status", {"job_id": jid, "client": client}).get("stopped") is True,
+            job_cancel=lambda jid, client: broker.runner("coding_job_settle", {"job_id": jid}),
+            job_stopped=lambda jid, client: broker.runner("coding_job_state", {"job_id": jid}).get("stopped") is True,
+            job_settle=lambda jid: broker.runner("coding_job_settle", {"job_id": jid}).get("stopped") is True,
             job_output=output_tail,
             workspace_visible=visible, client_active=clients.active, write_task=write_task,
             remove_task=lambda project, rel: Workspace(os.path.join(projects, project)).trash(rel))

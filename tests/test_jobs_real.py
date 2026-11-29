@@ -271,6 +271,52 @@ class Real(unittest.TestCase):
         self.assertTrue(self.jr.status(coding["job_id"])["stopped"])
         self.assertEqual(self.jr.wait(self.jr.run(self.ws, "writer", [])["job_id"])["state"], "done")
 
+    def test_settle_is_durable_exact_and_needs_no_client(self):
+        """Dev43 review: restricted cancellation of ONE exact coding id; a never-started id can never start later."""
+        self.jr.enroll(self.ws)
+        ghost = "e" * 32
+        self.assertEqual(self.jr.settle(ghost), {"job_id": ghost, "state": "abandoned", "stopped": True})
+        os.makedirs(os.path.join(self.ws, "src"), exist_ok=True)
+        with self.assertRaisesRegex(JobError, "job_id_in_use"):
+            self.jr._start(self.ws, "opencode-run", self.SLEEP, dict(self.CODING), 30, job_id=ghost)
+        self.assertEqual(self.jr.recent(), [])                          # a settled id is not a job in listings
+        chosen = "f" * 32
+        job = self.jr._start(self.ws, "opencode-run", self.SLEEP, dict(self.CODING), 30, job_id=chosen)
+        self.assertEqual(job["job_id"], chosen)
+        self.assertEqual(self.jr.coding_state(chosen), {"job_id": chosen, "state": "running", "stopped": False})
+        settled = self.jr.settle(chosen)
+        for _ in range(50):
+            if settled["stopped"]:
+                break
+            time.sleep(0.1)
+            settled = self.jr.settle(chosen)
+        self.assertTrue(settled["stopped"], settled)
+        self.assertEqual(self.jr.coding_state(chosen)["state"], "cancelled")
+        plain = self.jr.run(self.ws, "writer", [])
+        self.jr.wait(plain["job_id"])
+        with self.assertRaisesRegex(JobError, "job_not_settleable"):
+            self.jr.settle(plain["job_id"])                             # only coding jobs
+        with self.assertRaisesRegex(JobError, "unknown_job"):
+            self.jr.coding_state(plain["job_id"])                       # reveals nothing about other jobs
+        for bad in ("x", "E" * 32, 7):
+            with self.assertRaises(JobError):
+                self.jr.settle(bad)
+
+    def test_unproven_jobs_block_after_an_installer_restart_and_are_never_pruned(self):
+        self.jr.enroll(self.ws)
+        coding = self.coding()
+        again = JobRunner(self.state, owner_uid=self.owner.pw_uid, home=self.home, backend=LocalBackend(), gate=False,
+                          projects_dir=os.path.join(self.home, "StyNpilot-Projects"))
+        again.setup()
+        with self.assertRaisesRegex(JobError, "workspace_busy_with_delegated_coding"):
+            again.run(self.ws, "writer", [])                            # no time window, no in-memory state needed
+        self.assertNotIn(coding["job_id"], [r["id"] for r in again._db.execute(
+            "select id from jobs where quiesced is 1")])
+        self.stop(coding["job_id"])                                     # the first instance really stops it
+        self.assertTrue(self.jr.stopped(coding["job_id"]))
+        self.assertTrue(again.stopped(coding["job_id"]))                # the proof is durable (database)
+        self.assertEqual(again.wait(again.run(self.ws, "writer", [])["job_id"])["state"], "done")
+
     def test_racing_admissions_admit_exactly_one(self):
         import threading
         self.jr.enroll(self.ws)

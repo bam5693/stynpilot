@@ -428,3 +428,26 @@ class InstallerDev43Tests(InstallerToolAndCodingTests):
         with patch.object(managed_activity, "current", return_value={"kind": "inference", "job_id": "a" * 32}):
             answer = self.service.handle({"op": "runner", "call": "coding_run", "args": args})
         self.assertEqual(answer.get("error"), "runner_call_invalid")
+
+
+class InstallerDev43RecoveryTests(InstallerDev43Tests):
+    test_local_worker_enrollment_is_fixed_and_can_never_assign = None
+    test_browser_install_needs_the_owners_passkey = None
+    test_coding_run_passes_claimed_paths_and_refuses_bad_shapes = None
+
+    def test_exact_id_recovery_needs_no_client_and_takes_nothing_else(self):
+        """Works for a job whose client lost access (also private DeckPlay jobs): no client is named or checked."""
+        jobs = self.service.executor.jobs
+        with patch.object(jobs, "settle", return_value={"job_id": "a" * 32, "state": "cancelled", "stopped": True}) as settle, \
+                patch.object(jobs, "coding_state", return_value={"job_id": "a" * 32, "state": "running", "stopped": False}) as state:
+            answer = self.service.handle({"op": "runner", "call": "coding_job_settle", "args": {"job_id": "a" * 32}})
+            self.assertTrue(answer["result"]["stopped"], answer)
+            settle.assert_called_once_with("a" * 32)
+            answer = self.service.handle({"op": "runner", "call": "coding_job_state", "args": {"job_id": "a" * 32}})
+            self.assertFalse(answer["result"]["stopped"])
+            for bad in ({"job_id": "a" * 32, "client": "x"}, {}, {"job_id": 5}, {"job_id": "a" * 32, "workspace": "w"}):
+                for call in ("coding_job_settle", "coding_job_state"):
+                    self.assertEqual(self.service.handle({"op": "runner", "call": call, "args": bad}).get("error"),
+                                     "runner_call_invalid", (call, bad))
+            self.assertEqual(settle.call_count, 1)
+            self.assertEqual(state.call_count, 1)

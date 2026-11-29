@@ -71,6 +71,16 @@ class SystemdBackend:
                 pass
         _kill_group(proc)
 
+    def stop_unit(self, job_id, pid=None):
+        """Kill and stop exactly one job unit by name (a job left by an earlier installer process)."""
+        unit = "stynpilot-job-" + job_id + ".service"
+        for argv, wait in ((["systemctl", "kill", "--signal=SIGKILL", "--kill-whom=all", unit], 3),
+                           (["systemctl", "stop", unit], 10)):
+            try:
+                subprocess.run(argv, capture_output=True, timeout=wait, check=False, env=_ENV)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
     def stopped(self, job_id, pid=None):
         """Confirmed only when systemd reports the unit inactive with no pending job AND its cgroup has no process left
         (a missing unit and cgroup also count: --collect removes finished units). Any doubt is "not stopped"."""
@@ -106,6 +116,13 @@ class LocalBackend:
 
     def cancel(self, job_id, proc):
         _kill_group(proc)
+
+    def stop_unit(self, job_id, pid=None):
+        if pid is not None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
     def stopped(self, job_id, pid=None):
         """The job's whole process group is gone."""
@@ -169,6 +186,9 @@ class JobRunner:
                 primary key(workspace,client));
             create table if not exists jobs(id text primary key, workspace text, recipe text, argv text, state text,
                 created integer, started integer, ended integer, exit_code integer, truncated integer default 0);""")
+        if "quiesced" not in {r[1] for r in self._db.execute("pragma table_info(jobs)")}:
+            # Dev43 review: 1 = proven stopped (unit inactive, cgroup empty). Recorded durably; never assumed from time.
+            self._db.execute("alter table jobs add column quiesced integer")
         self._workspace_policy = self.dir / "deckplay-workspace-authority.json"
         # Older releases read this table. Keep it empty even if a legacy
         # runner database was carried forward. A new grant needs a passkey.
@@ -509,7 +529,7 @@ class JobRunner:
         except tools.ToolError as error:
             raise JobError(error.code) from None
 
-    def run(self, workspace, recipe_id, args, *, relay_id=None, writable=None):
+    def run(self, workspace, recipe_id, args, *, relay_id=None, writable=None, job_id=None):
         self.require_ready()
         real = self._workspace_ok(workspace)                                                      # still the same real folder
         if real != workspace:
@@ -552,6 +572,10 @@ class JobRunner:
             if plan is None:
                 raise JobError("npm_plan_missing_run_deps_fetch_for_these_exact_files")
             limits["npm_cache"] = str(plan)
+        if job_id is not None and not recipe.coding_worker:
+            raise JobError("job_id_only_for_coding")
+        if job_id is not None:
+            return self._start(real, recipe_id, argv, limits, recipe.seconds, job_id=job_id)
         return self._start(real, recipe_id, argv, limits, recipe.seconds)
 
     @staticmethod
@@ -590,10 +614,13 @@ class JobRunner:
     # directions are decided here, under the workspace admission lock. "Proven stopped" is the backend's own check
     # (unit inactive and cgroup empty), never the database state ('cancelled' is written before the kill).
     EXCLUSIVE = ("opencode-run",)
-    EXCLUSION_WINDOW = 2 * 3600          # longer than any recipe's RuntimeMaxSec plus its stop: after it systemd has ended it
 
     def stopped(self, job_id):
         if job_id in self._confirmed:
+            return True
+        row = self._db.execute("select quiesced from jobs where id=?", (job_id,)).fetchone()
+        if row is not None and row["quiesced"] == 1:
+            self._confirmed.add(job_id)
             return True
         with self._lock:
             if job_id in self._live:
@@ -604,15 +631,16 @@ class JobRunner:
         except Exception:                                 # noqa: BLE001 - doubt is "not stopped"
             done = False
         if done is True:
+            self._db.execute("update jobs set quiesced=1 where id=?", (job_id,))
             self._confirmed.add(job_id)
             self._pids.pop(job_id, None)
         return done is True
 
     def _exclusion(self, real, label, limits):
         exclusive = label in self.EXCLUSIVE or bool(limits.get("writable"))
-        since = int(self.clock()) - self.EXCLUSION_WINDOW
-        rows = self._db.execute("select id, recipe from jobs where workspace=? and (state='running' or ended is null "
-                                "or ended>=? or started>=?)", (real, since, since)).fetchall()
+        # Every job of this workspace not yet PROVEN stopped, however old (no time-based release, Dev43 review).
+        rows = self._db.execute("select id, recipe from jobs where workspace=? and quiesced is not 1",
+                                (real,)).fetchall()
         for row in rows:
             if row["id"] in self._confirmed:
                 continue
@@ -621,7 +649,8 @@ class JobRunner:
                     raise JobError("workspace_busy_for_delegated_coding" if exclusive
                                    else "workspace_busy_with_delegated_coding")
 
-    def _start(self, real, label, argv, limits, seconds, need_enrolled=True, masked=None, run_user=None, input_data=None):
+    def _start(self, real, label, argv, limits, seconds, need_enrolled=True, masked=None, run_user=None, input_data=None,
+               job_id=None):
         self.ensure_user()
         with self._ws_lock:
             if need_enrolled and os.path.basename(real) == repo_git.DECKPLAY_WORKSPACE:
@@ -651,8 +680,15 @@ class JobRunner:
                 raise JobError("not_enough_free_disk_space_to_start_a_job")
             if getattr(self.backend, "enforces_limits", False) and not base["devices"]:
                 raise JobError("storage_write_rate_limit_unavailable_for_this_disk")        # fail closed: no unbounded writer
-            job_id = secrets.token_hex(16)
+            # A coding job's id is chosen and recorded by the owner side BEFORE it asks (so a lost reply can still be
+            # settled for exactly this id); an id that exists, or was settled as never started, is refused.
+            if job_id is None:
+                job_id = secrets.token_hex(16)
+            elif type(job_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                raise JobError("job_id_invalid")
             with self._lock:
+                if self._db.execute("select 1 from jobs where id=?", (job_id,)).fetchone():
+                    raise JobError("job_id_in_use")
                 if len(self._live) >= self.max_running:
                     raise JobError("too_many_jobs_running")
                 busy = set(self._user_of.values())
@@ -869,11 +905,53 @@ class JobRunner:
         limit = max(1, min(int(limit), 50))
         if workspace is None:
             rows = self._db.execute("select id,workspace,recipe,state,created,started,ended,exit_code,truncated from jobs "
-                                    "where recipe!='selftest' order by created desc limit ?", (limit,)).fetchall()
+                                    "where recipe!='selftest' and state!='abandoned' order by created desc limit ?", (limit,)).fetchall()
         else:
             rows = self._db.execute("select id,workspace,recipe,state,created,started,ended,exit_code,truncated from jobs "
                                     "where recipe!='selftest' and workspace=? order by created desc limit ?", (workspace, limit)).fetchall()
         return [dict(r) for r in rows]
+
+    def coding_state(self, job_id):
+        """Dev43 review: the stop state of ONE coding job (or settled id), for the owner-side coordinator, needing no
+        client privilege and revealing nothing else (no workspace, argv or output)."""
+        row = self._db.execute("select recipe,state from jobs where id=?", (job_id,)).fetchone() \
+            if type(job_id) is str and re.fullmatch(r"[0-9a-f]{32}", job_id) else None
+        if row is None or row["recipe"] not in self.EXCLUSIVE:
+            raise JobError("unknown_job")
+        return {"job_id": job_id, "state": row["state"], "stopped": row["state"] != "running" and self.stopped(job_id)}
+
+    def settle(self, job_id):
+        """Dev43 review: durable, restricted cancellation of ONE exact coding job id, valid after installer restarts and
+        whatever happened to the client that started it (no client privilege is used or restored). If the id was
+        never started it is recorded as settled ('abandoned'), so a delayed start with it can never run. Otherwise
+        the job is cancelled; a job left by an earlier installer has its exact unit killed and stopped. Returns
+        whether it is PROVEN stopped now; call again until it is."""
+        if type(job_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            raise JobError("job_id_invalid")
+        with self._ws_lock:
+            with self._lock:
+                row = self._db.execute("select recipe,state from jobs where id=?", (job_id,)).fetchone()
+                if row is None:
+                    self._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,ended,quiesced) "
+                                     "values(?,'',?,'[]','abandoned',?,?,1)",
+                                     (job_id, self.EXCLUSIVE[0], int(self.clock()), int(self.clock())))
+                    return {"job_id": job_id, "state": "abandoned", "stopped": True}
+                if row["recipe"] not in self.EXCLUSIVE:
+                    raise JobError("job_not_settleable")
+                live = self._live.get(job_id)
+                if live is not None:
+                    self._db.execute("update jobs set state='cancelled' where id=? and state='running'", (job_id,))
+            if live is not None:
+                self.backend.cancel(job_id, live[1])
+            elif not self.stopped(job_id):
+                stop = getattr(self.backend, "stop_unit", None)
+                if stop is not None:
+                    stop(job_id, self._pids.get(job_id))
+                if row["state"] == "running":
+                    self._db.execute("update jobs set state='lost', ended=? where id=? and state='running'",
+                                     (int(self.clock()), job_id))
+        state = self._db.execute("select state from jobs where id=?", (job_id,)).fetchone()["state"]
+        return {"job_id": job_id, "state": state, "stopped": self.stopped(job_id)}
 
     def reconcile(self):
         """After an installer restart: a 'running' job with no live worker is lost (its unit is stopped for safety)."""
@@ -887,7 +965,9 @@ class JobRunner:
         return lost
 
     def _prune(self):
-        old = self._db.execute("select id from jobs where state!='running' order by created desc limit -1 offset ?", (MAX_JOBS_KEPT,)).fetchall()
+        # Rows not PROVEN stopped, and settled ids (tombstones), are never pruned: they carry protection.
+        old = self._db.execute("select id from jobs where state!='running' and state!='abandoned' and quiesced is 1 "
+                               "order by created desc limit -1 offset ?", (MAX_JOBS_KEPT,)).fetchall()
         for row in old:
             folder = self.dir / "jobs" / row["id"]
             try:

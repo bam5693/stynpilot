@@ -549,8 +549,10 @@ class RunnerToolTests(unittest.TestCase):
                 self.broker.calls.append((call, dict(args)))
                 sock = relay_dir / (args["relay_id"] + ".sock")
                 state["socket_seen"] = sock.exists()
-                return {"job_id": "c" * 32, "argv": [], "limits": {}}
-            if call == "job_status":
+                state["job_id"] = args["job_id"]                  # chosen by the owner side before asking
+                return {"job_id": args["job_id"], "argv": [], "limits": {}}
+            if call == "coding_job_state":                        # the watcher needs no client privilege
+                self.assertEqual(set(args), {"job_id"})
                 return {"state": state["job"], "stopped": state.get("stopped", False)}
             return original(call, args)
         self.broker.runner = runner
@@ -562,7 +564,8 @@ class RunnerToolTests(unittest.TestCase):
             return self.call("stynpilot_invoke", self.d(operation="local-ai.code", arguments=arguments, version=1), token)
         started = invoke({"workspace": "app", "task_file": "tasks/TASK.md"})
         self.assertTrue(started["ok"], started)
-        self.assertEqual(started["result"]["job_id"], "c" * 32)
+        self.assertEqual(started["result"]["job_id"], state["job_id"])
+        self.assertRegex(state["job_id"], "^[0-9a-f]{32}$")
         calls = [c for c, _ in self.broker.calls]
         self.assertLess(calls.index("inference_claim"), calls.index("coding_run"))
         run_args = dict(self.broker.calls)["coding_run"]

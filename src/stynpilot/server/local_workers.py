@@ -19,12 +19,15 @@ identity ``LOCAL_CODER`` with at least one ``path:`` claim. This owner-side disp
 Claim holds (Dev43 review 2) keep the claimed paths reserved, against new tasks and direct file tools alike, from
 the moment of the claim until the worker is proven stopped, whatever happens to the task meanwhile (withdrawal,
 revocation, lease expiry, a restart). They live in the board database, so after a restart the dispatcher finds
-them, cancels their jobs and releases each one only after its job is proven stopped. A hold whose job id was never
-recorded (a crash or lost reply between start and record) is released only after the longest possible job lifetime.
+them and settles each through the installer's restricted, durable cancellation for that exact job id (which needs no
+client privilege, so it also works after the creator was revoked and for private DeckPlay jobs) and releases it
+only once that job is PROVEN stopped. The job id is chosen and recorded in the hold BEFORE the installer is asked,
+so there is no window without it; nothing is ever released because time has passed.
 """
 from __future__ import annotations
 
 import logging
+import secrets
 import threading
 import time
 
@@ -35,20 +38,22 @@ LOCAL_NAME = "local-coder"
 TASK_DIR = "stynpilot-tasks"
 PROGRESS_EVERY = 60
 EXPECTED_SECONDS = 1800
-UNRECORDED_JOB_SECONDS = 2 * 3600       # longer than the coding unit's RuntimeMaxSec plus its stop
 _LOG = logging.getLogger("stynpilot.local_workers")
 
 
 def _definite_refusal(error):
-    """A start that the installer (or the coordinator) refused with a reason: no job exists."""
-    return type(getattr(error, "code", None)) is str
+    """A start that the installer (or the coordinator) refused with a reason: no job exists. A lost socket reply
+    ('installer_unavailable') is NOT definite."""
+    return type(getattr(error, "code", None)) is str and error.code != "installer_unavailable"
 
 
 class Dispatcher:
-    def __init__(self, board, *, can_start, coding_job, job_cancel, job_stopped, job_output, workspace_visible,
-                 client_active, write_task, remove_task, clock=time.time, monotonic=time.monotonic, poll=15.0):
+    def __init__(self, board, *, can_start, coding_job, job_cancel, job_stopped, job_settle, job_output,
+                 workspace_visible, client_active, write_task, remove_task, clock=time.time, monotonic=time.monotonic,
+                 poll=15.0):
         self.board, self.can_start, self.coding_job = board, can_start, coding_job
-        self.job_cancel, self.job_stopped, self.job_output = job_cancel, job_stopped, job_output
+        self.job_cancel, self.job_stopped, self.job_settle = job_cancel, job_stopped, job_settle
+        self.job_output = job_output
         self.workspace_visible, self.client_active = workspace_visible, client_active
         self.write_task, self.remove_task = write_task, remove_task
         self.clock, self.monotonic, self.poll = clock, monotonic, poll
@@ -72,12 +77,15 @@ class Dispatcher:
     def _settle_orphans(self):
         settled = []
         for task_id, hold in list(self.orphans.items()):
+            # No job id in the hold means the installer was never asked (the id is recorded first). Otherwise the
+            # installer settles exactly that id: cancels it, or records an id that never started so it never can.
             if hold["job_id"]:
-                if not self._stopped(hold["job_id"]):
-                    self._try_cancel(hold["job_id"], None)       # a failed cancel is retried on every pass
+                try:
+                    stopped = self.job_settle(hold["job_id"]) is True
+                except Exception:                                # noqa: BLE001 - retried on every pass
+                    stopped = False
+                if not stopped:
                     continue
-            elif self.clock() - hold["created"] < UNRECORDED_JOB_SECONDS:
-                continue                                         # no job id: wait out the longest job lifetime
             try:
                 self.board.release(LOCAL_CODER, task_id, hold["lease_id"], "worker restarted or start unconfirmed")
             except board_mod.Denied:
@@ -159,7 +167,15 @@ class Dispatcher:
             self._drop_unstarted(task)
             return {"task_id": task["task_id"], "released": note}
         lease = task["lease_id"]
-        cur = {"task_id": task["task_id"], "lease_id": lease, "job_id": None, "workspace": project,
+        job_id = secrets.token_hex(16)
+        try:
+            self.board.set_hold_job(task["task_id"], lease, job_id)  # durable BEFORE the installer is asked
+        except board_mod.Denied:
+            self._give_back(task, "hold_unavailable")
+            self._drop_unstarted(task)
+            self._cleanup({"workspace": project, "task_file": task_file})
+            return {"task_id": task["task_id"], "released": "hold_unavailable"}
+        cur = {"task_id": task["task_id"], "lease_id": lease, "job_id": job_id, "workspace": project,
                "task_file": task_file, "creator": creator, "started": self.monotonic(),
                "last_progress": self.monotonic(), "ended": None, "cancelled": None}
 
@@ -171,7 +187,8 @@ class Dispatcher:
         def on_end(state):                                       # called only once the job is PROVEN stopped
             cur["ended"] = state
         try:
-            started = self.coding_job(creator, project, task_file, authorized, writable=sorted(paths), on_end=on_end)
+            started = self.coding_job(creator, project, task_file, authorized, writable=sorted(paths), on_end=on_end,
+                                      job_id=job_id)
         except Exception as error:                               # noqa: BLE001
             note = "start:" + str(getattr(error, "code", type(error).__name__))[:80]
             self._give_back(task, note)
@@ -179,16 +196,13 @@ class Dispatcher:
             if _definite_refusal(error):
                 self._drop_unstarted(task)
             else:
-                # The reply was lost: a job may exist. Keep the hold until the longest job lifetime has passed.
-                self.orphans[task["task_id"]] = dict(task_id=task["task_id"], lease_id=lease, job_id=None,
-                                                     project=project, created=self.clock())
+                # The reply was lost: the job may exist. Settle exactly this id before releasing anything.
+                self.orphans[task["task_id"]] = dict(task_id=task["task_id"], lease_id=lease, job_id=job_id,
+                                                     project=project)
             return {"task_id": task["task_id"], "released": note}
-        cur["job_id"] = started["job_id"]
+        if started.get("job_id") != job_id:
+            self._cancel(cur, "job_id_mismatch")
         self.current = cur
-        try:
-            self.board.set_hold_job(task["task_id"], lease, started["job_id"])
-        except board_mod.Denied:
-            pass
         try:
             self.board.progress(LOCAL_CODER, task["task_id"], lease, 1, "coding job %s started" % started["job_id"])
         except board_mod.Denied:

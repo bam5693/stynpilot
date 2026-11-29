@@ -1779,6 +1779,12 @@ class Executor:
             except managed_activity.ActivityError as error:
                 raise ExecutionDenied(error.code) from None
             return {"ok": True}
+        if call in ("coding_job_state", "coding_job_settle"):
+            # Dev43 review: owner-side recovery for ONE exact coding job id. No client is named or needed (so it still
+            # works after that client was revoked, also for private DeckPlay jobs) and nothing private is returned.
+            if set(args) != {"job_id"} or type(args["job_id"]) is not str:
+                raise ExecutionDenied("runner_call_invalid")
+            return (jobs.coding_state if call == "coding_job_state" else jobs.settle)(args["job_id"])
         if call == "selftest":
             return self._safe_selftest(jobs.selftest())
         if call == "workspaces":
@@ -1799,11 +1805,13 @@ class Executor:
                         raise ExecutionDenied("coding_worker_needs_the_inference_claim")
                 except managed_activity.ActivityError as error:
                     raise ExecutionDenied(error.code) from None
-                writable = args.get("writable")
+                writable, job_id = args.get("writable"), args.get("job_id")
                 if writable is not None and (type(writable) is not list or not all(type(w) is str for w in writable)):
                     raise ExecutionDenied("runner_call_invalid")
-                started = (jobs.run(path, recipe, extra, relay_id=relay_id) if writable is None
-                           else jobs.run(path, recipe, extra, relay_id=relay_id, writable=writable))
+                if job_id is not None and type(job_id) is not str:
+                    raise ExecutionDenied("runner_call_invalid")
+                extras = {k: v for k, v in (("writable", writable), ("job_id", job_id)) if v is not None}
+                started = jobs.run(path, recipe, extra, relay_id=relay_id, **extras)
             else:
                 started = jobs.run(path, recipe, extra)
             return {"job_id": started["job_id"], "argv": started["argv"], "limits": started["limits"]}

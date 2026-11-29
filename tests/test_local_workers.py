@@ -38,13 +38,17 @@ class Harness:
         self.fail_start = None
         self.running = set()                     # job ids NOT proven stopped
         self.cancel_fails = False
+        self.asked, self.settled, self.start_anyway = [], [], False
         self.output = "patched src/app.py"
 
-    def coding_job(self, client, workspace, task_file, authorized, *, writable=None, on_end=None):
+    def coding_job(self, client, workspace, task_file, authorized, *, writable=None, on_end=None, job_id=None):
+        self.asked.append(job_id)
         if self.fail_start:
+            if self.start_anyway:                    # the installer started it, but the reply was lost
+                self.running.add(job_id)
             raise self.fail_start
         job = {"client": client, "workspace": workspace, "task_file": task_file, "authorized": authorized,
-               "writable": writable, "on_end": on_end, "job_id": "j%d" % len(self.started)}
+               "writable": writable, "on_end": on_end, "job_id": job_id}
         self.started.append(job)
         self.running.add(job["job_id"])
         return {"job_id": job["job_id"]}
@@ -53,6 +57,13 @@ class Harness:
         self.cancelled.append((jid, client))
         if self.cancel_fails:
             raise OSError("installer did not answer")
+
+    def settle(self, jid):
+        """The installer's durable cancel of one exact id: a never-started id is recorded, so it is stopped."""
+        self.settled.append(jid)
+        if self.cancel_fails:
+            raise OSError("installer did not answer")
+        return jid not in self.running
 
     def end(self, index, state):
         """The job is proven stopped: the coordinator's watcher calls on_end only then."""
@@ -63,6 +74,7 @@ class Harness:
     def kwargs(self, clock, monotonic):
         return dict(can_start=lambda: self.ready, coding_job=self.coding_job, job_cancel=self.cancel,
                     job_stopped=lambda jid, client: jid not in self.running,
+                    job_settle=self.settle,
                     job_output=lambda jid, client: self.output,
                     workspace_visible=lambda client, ws: (client, ws) in self.visible,
                     client_active=lambda client: client in self.active_clients,
@@ -87,6 +99,12 @@ class DispatcherCase(unittest.TestCase):
         self.board.enroll_assistant(LOCAL_CODER, "local-coder", "local", ["app"])
         self.fx = Harness(self)
         self.mono = Clock()
+        import secrets as _secrets
+        from stynpilot.server import local_workers as _lw
+        real, counter = _secrets.token_hex, iter(range(1000))
+        ids = patch.object(_lw.secrets, "token_hex", side_effect=lambda n=32: "j%d" % next(counter) if n == 16 else real(n))
+        ids.start()
+        self.addCleanup(ids.stop)
         self.dispatcher = Dispatcher(self.board, **self.fx.kwargs(self.clock, self.mono))
 
     def delegate(self, claims=("path:src/app.py",), title="Fix the parser", **extra):
@@ -176,19 +194,41 @@ class DelegationTests(DispatcherCase):
         self.assertIsNone(self.dispatcher.current)
         self.assertEqual(self.held(), {})
 
-    def test_a_lost_start_reply_keeps_the_hold_for_the_longest_job_lifetime(self):
+    def test_a_lost_start_reply_is_settled_for_the_exact_id_never_by_time(self):
         task = self.delegate()
-        self.fx.fail_start = TimeoutError()                           # the installer may have started it
+        self.fx.fail_start, self.fx.start_anyway = TimeoutError(), True   # it started; the reply was lost
         self.dispatcher.tick()
-        self.assertIn(task["task_id"], self.held())
+        self.assertEqual(self.fx.asked, ["j0"])
+        self.assertEqual(self.held(), {task["task_id"]: "j0"})          # the id was recorded BEFORE asking
         self.assertEqual(self.board.path_claimed_by_other("app", "src/app.py", "claude-client"), task["task_id"])
         self.fx.fail_start = None
+        self.clock.now += 30 * 24 * 3600                                # no amount of time releases it
+        self.mono.now += 30 * 24 * 3600
         self.assertEqual(self.dispatcher.tick(), {"settling": [task["task_id"]]})
-        self.assertEqual(self.fx.started, [])                         # nothing new while it is unsettled
-        self.clock.now += 2 * 3600
-        self.dispatcher.tick()                                        # settled, then the task runs again
-        self.assertEqual(self.held(), {task["task_id"]: "j0"})
-        self.assertEqual(len(self.fx.started), 1)
+        self.assertIn(task["task_id"], self.held())
+        self.assertEqual(len(self.fx.started), 0)                       # nothing new while it is unsettled
+        self.fx.running.discard("j0")                                   # the installer proves it stopped
+        self.fx.ready = False
+        self.dispatcher.tick()
+        self.assertEqual(self.held(), {})
+        self.assertIn("j0", self.fx.settled)
+
+    def test_a_lost_reply_for_a_start_that_never_happened_is_settled_at_once(self):
+        task = self.delegate()
+        self.fx.fail_start = OSError("installer socket closed")         # never reached the installer
+        self.dispatcher.tick()
+        self.fx.fail_start, self.fx.ready = None, False
+        self.dispatcher.tick()                                          # installer records j0 as never started
+        self.assertEqual(self.held(), {})
+        self.assertEqual(self.fx.settled, ["j0"])
+        self.assertEqual(self.task(task["task_id"])["state"], "queued")
+
+    def test_an_installer_unavailable_reply_is_not_taken_as_a_refusal(self):
+        from stynpilot.broker.service import BrokerRefused
+        task = self.delegate()
+        self.fx.fail_start, self.fx.start_anyway = BrokerRefused("installer_unavailable"), True
+        self.dispatcher.tick()
+        self.assertEqual(self.held(), {task["task_id"]: "j0"})          # kept: the job may be running
 
 
 class StoppingAndRecoveryTests(DispatcherCase):
@@ -306,7 +346,7 @@ class StoppingAndRecoveryTests(DispatcherCase):
         self.dispatcher.tick()                                        # job j0 runs; then the owner service restarts
         restarted = Dispatcher(self.board, **self.fx.kwargs(self.clock, self.mono))
         self.assertEqual(restarted.recover(), [])
-        self.assertEqual(set(self.fx.cancelled), {("j0", None)})
+        self.assertIn("j0", self.fx.settled)                          # restricted settle: no client needed
         self.assert_reserved(task["task_id"])
         self.assertEqual(restarted.tick(), {"settling": [task["task_id"]]})
         self.fx.running.discard("j0")                                 # proven stopped now

@@ -42,6 +42,10 @@ class LocalAISubmitInput(EmptyInput):
     prompt: str = Field(min_length=1, max_length=8192)
 
 
+class WorkspaceNameInput(EmptyInput):
+    workspace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
 class LocalAIContainmentInput(EmptyInput):
     rollback_request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 

@@ -131,6 +131,8 @@ class ApprovalFlow:
             required = "mirror_requires_passkey"
         if payload.get("action") == "board_enroll":
             required = "board_enrollment_requires_passkey"
+        if payload.get("action") == "tool_install":
+            required = "tool_install_requires_passkey"
         if payload.get("action") == "mirror_destination":
             required = "repository_credential_requires_passkey"
         if payload.get("action") in ("local_ai_contain", "local_ai_contain_rollback"):

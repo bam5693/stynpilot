@@ -352,3 +352,35 @@ class InstallerBoardEnrollmentTests(InstallerMirrorTests):
                                             "state": "approved"})
         self.assertIn("grants no permission", " ".join(answer["summary"]))
         self.assertFalse(self.approve(payload).get("ok"))
+
+
+class InstallerToolAndCodingTests(InstallerMirrorTests):
+    test_plan_is_read_only_and_sync_needs_the_exact_passkey_approval = None
+    test_pi_destination_registration_is_a_phone_typed_token = None
+    test_pi_url_and_token_are_one_atomic_registration = None
+    test_an_unverified_mirror_step_stops_the_batch_for_good = None
+
+    def test_opencode_install_needs_the_owners_passkey_and_installs_once(self):
+        from datetime import datetime, timedelta, timezone
+        from stynpilot.broker import tools
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = {"kind": "runner", "action": "tool_install", "name": "opencode", "owner": "owner",
+                   "device": "dtdev_SYNTHETIC900", "client": "assistant", "expires_at": expires}
+        for bad in ({**payload, "name": "anything"}, {**payload, "url": "https://evil.example/x.tgz"}):
+            self.assertFalse(self.approve(bad)["ok"], bad)
+        self.assertEqual(self.approve(payload, passkey=False)["error"], "tool_install_requires_passkey")
+        with patch.object(tools, "install_opencode", return_value={"version": "1.19.6", "sha256": "f" * 64}) as install:
+            answer = self.approve(payload)
+        self.assertTrue(answer["result"]["ok"], answer)
+        install.assert_called_once_with()
+        self.assertIn("pinned fingerprint", " ".join(answer["summary"]))
+        self.assertFalse(self.approve(payload).get("ok"))
+
+    def test_coding_run_requires_exactly_the_held_inference_claim(self):
+        from stynpilot import managed_activity
+        args = {"workspace": "app", "recipe": "opencode-run", "args": ["TASK.md"], "client": "assistant",
+                "relay_id": "a" * 32}
+        for claim in (None, {"kind": "inference", "job_id": "b" * 32}, {"kind": "lab", "job_id": "a" * 32}):
+            with patch.object(managed_activity, "current", return_value=claim):
+                answer = self.service.handle({"op": "runner", "call": "coding_run", "args": args})
+            self.assertEqual(answer.get("error"), "coding_worker_needs_the_inference_claim", claim)

@@ -532,6 +532,8 @@ class Executor:
                 raise ExecutionDenied("mirror_requires_passkey")
             if payload.get("action") == "board_enroll":
                 raise ExecutionDenied("board_enrollment_requires_passkey")
+            if payload.get("action") == "tool_install":
+                raise ExecutionDenied("tool_install_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
         return rid
@@ -821,6 +823,22 @@ class Executor:
             return self._check_mirror_payload(payload)
         if action == "board_enroll":
             return self._check_board_payload(payload)
+        if action == "tool_install":
+            if (set(payload) != self._RUNNER_KEYS | {"client"} or payload["name"] != "opencode"
+                    or payload["owner"] != self.owner or payload["device"] != self.device
+                    or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])):
+                raise ExecutionDenied("tool_install_invalid")
+            if self.passkeys is None:
+                raise ExecutionDenied("tool_install_unavailable")
+            try:
+                expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                raise ExecutionDenied("tool_install_invalid") from None
+            if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+                raise ExecutionDenied("plan_invalid_or_expired")
+            if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+                raise ExecutionDenied("tool_install_decision_unavailable")
+            return payload
         lab_request = action == "lab_enroll"
         if self.jobs is None and not lab_request:
             raise ExecutionDenied("runner_not_available")
@@ -1397,6 +1415,15 @@ class Executor:
             return self._local_ai_contain(payload)
         if action == "board_enroll":
             return {"ok": True, "action": action, "client": payload["client"], "state": "approved"}
+        if action == "tool_install":
+            from . import tools
+            try:
+                done = tools.install_opencode()
+            except (tools.ToolError, OSError) as error:
+                # Publication is one rename at the very end; any failure before it leaves the previous state.
+                return {"ok": False, "action": action, "stopped": getattr(error, "code", "tool_install_failed"),
+                        "changed_anything": False}
+            return {"ok": True, "action": action, "tool": "opencode", **done}
         if action == "repository_mirror_sync":
             from . import mirror
             from .repo_push import Transport
@@ -1750,14 +1777,24 @@ class Executor:
         if call == "workspaces":
             return {"workspaces": [{"name": name_of(w["path"]), "enrolled_at": w["enrolled_at"]}
                                    for w in jobs.workspaces() if visible(w["path"])]}
-        if call == "run":
+        if call in ("run", "coding_run"):
             recipe, extra = args.get("recipe"), args.get("args", [])
             if type(recipe) is not str or type(extra) is not list or not all(type(a) is str for a in extra):
                 raise ExecutionDenied("runner_call_invalid")
             path = self._workspace_path(args.get("workspace"))
             if not visible(path):
                 raise ExecutionDenied("workspace_not_authorized")
-            started = jobs.run(path, recipe, extra)
+            if call == "coding_run":
+                # Owner-side coordinator only: the job id of the inference claim it holds IS the relay id.
+                relay_id = args.get("relay_id")
+                try:
+                    if managed_activity.current(self.dir) != {"kind": "inference", "job_id": relay_id}:
+                        raise ExecutionDenied("coding_worker_needs_the_inference_claim")
+                except managed_activity.ActivityError as error:
+                    raise ExecutionDenied(error.code) from None
+                started = jobs.run(path, recipe, extra, relay_id=relay_id)
+            else:
+                started = jobs.run(path, recipe, extra)
             return {"job_id": started["job_id"], "argv": started["argv"], "limits": started["limits"]}
         if call == "jobs":
             ws = args.get("workspace")

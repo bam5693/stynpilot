@@ -109,6 +109,7 @@ class Recipe:
     writes: bool = True               # may the command write inside the workspace (ProtectSystem + ReadWritePaths)
     tmp_mb: int = 256                 # size of the private memory-backed /tmp (counts against memory_mb)
     npm_cache: bool = False           # Dev43: this workspace's verified plan cache, bound READ-ONLY; still no network
+    coding_worker: bool = False       # Dev43: ONLY via the owner-side coordinator, under the inference claim
 
 
 _GIT = ("/usr/bin/git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -137,6 +138,14 @@ RECIPES = {r.id: r for r in (
             "--globalconfig=/nonexistent/stynpilot-npmrc", "--cache=/run/stynpilot-npm-cache",
             "--logs-dir=/tmp/npm-logs", "--update-notifier=false"),
            max_extra=0, seconds=900, memory_mb=2048, tasks=256, npm_cache=True),
+    # Dev43 local AI coding worker: OpenCode (root-held, digest-verified) on the pinned local model, reaching it ONLY
+    # through the owner's per-job relay socket. The job keeps PrivateNetwork=yes; AF_INET exists only for its own
+    # empty network namespace's loopback (forwarder to the relay).
+    Recipe("opencode-run", "OpenCode coding task (local model)", (
+        "/usr/bin/python3", "-IB", "-c",
+        "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';sys.path.insert(0,'/usr/lib/stynpilot/lib');"
+        "from stynpilot.opencode_worker import main;raise SystemExit(main())"), max_extra=1, positional="relpath",
+        seconds=1800, memory_mb=2048, tasks=256, coding_worker=True),
     # Dev41 local database tests (GREEN, no network): a throwaway PostgreSQL cluster in the job's private /tmp, unix
     # socket only (no TCP at all), then ``npm test`` / ``pytest`` with PGHOST/DATABASE_URL pointing at it; gone after.
     Recipe("postgres-npm-test", "npm test with a throwaway PostgreSQL", _PGTEST + ("npm-test",), max_extra=0,
@@ -232,7 +241,7 @@ IO_WRITE_BPS = 64 * 1024 * 1024    # EXACT bytes per second ceiling per disk (sy
 RESOLVER_FILE = "/run/systemd/resolve/stub-resolv.conf"
 
 
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None):
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -277,6 +286,17 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=200%",
         "KillMode=control-group", "TimeoutStopSec=5",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
+    if coding is not None:
+        relay, binary = coding
+        if (network or type(relay) is not str or type(binary) is not str
+                or not re.fullmatch(r"/home/[A-Za-z0-9._-]{1,64}/\.local/state/stynpilot/relay/[0-9a-f]{32}\.sock", relay)
+                or not re.fullmatch(r"/var/lib/stynpilot-tools/opencode-[0-9.]{1,20}/opencode", binary)):
+            raise RunnerError("coding_binds_invalid")
+        props = [p for p in props if not p.startswith("RestrictAddressFamilies=")]
+        props += ["RestrictAddressFamilies=AF_UNIX AF_INET",          # loopback of the job's OWN empty namespace
+                  "IPAddressDeny=any", "IPAddressAllow=127.0.0.0/8",
+                  "BindPaths=%s:/run/stynpilot-inference.sock" % relay,
+                  "BindReadOnlyPaths=%s:/run/stynpilot-opencode" % binary]
     if npm_cache is not None:
         if type(npm_cache) is not str or not re.fullmatch(r"/var/lib/stynpilot-npm-plans/[0-9a-f]{64}", npm_cache):
             raise RunnerError("npm_cache_invalid")

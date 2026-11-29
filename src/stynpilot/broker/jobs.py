@@ -440,7 +440,24 @@ class JobRunner:
         return [dict(r) for r in self._db.execute("select * from workspaces order by path")]
 
     # -- jobs ---------------------------------------------------------------------------------------------
-    def run(self, workspace, recipe_id, args):
+    def coding_binds(self, relay_id):
+        """Dev43: the owner's relay socket for this one job and the root-held, re-hashed OpenCode binary."""
+        from . import tools
+        if type(relay_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", relay_id):
+            raise JobError("coding_relay_invalid")
+        relay = os.path.join(self.home, ".local", "state", "stynpilot", "relay", relay_id + ".sock")
+        try:
+            info = os.lstat(relay)
+        except OSError:
+            raise JobError("coding_relay_not_running") from None
+        if (os.path.realpath(relay) != relay or not stat.S_ISSOCK(info.st_mode) or info.st_uid != self.owner_uid):
+            raise JobError("coding_relay_invalid")
+        try:
+            return relay, tools.verified_opencode()
+        except tools.ToolError as error:
+            raise JobError(error.code) from None
+
+    def run(self, workspace, recipe_id, args, *, relay_id=None):
         self.require_ready()
         real = self._workspace_ok(workspace)                                                      # still the same real folder
         if real != workspace:
@@ -450,6 +467,12 @@ class JobRunner:
         limits = {"seconds": recipe.seconds, "memory_mb": recipe.memory_mb, "tasks": recipe.tasks, "writes": recipe.writes}
         if recipe.tmp_mb != runner.TMP_MB:
             limits["tmp_mb"] = recipe.tmp_mb
+        if recipe.coding_worker != (relay_id is not None):
+            raise JobError("coding_worker_needs_the_owner_coordinator")     # never via the ordinary job tool
+        if recipe.coding_worker:
+            if not getattr(self.backend, "enforces_limits", False):
+                raise JobError("coding_worker_needs_the_systemd_sandbox")
+            limits["coding"] = self.coding_binds(relay_id)
         if recipe.npm_cache:
             # Admission: re-snapshot the files NOW and bind only the plan published for exactly these bytes.
             from . import npm_plans

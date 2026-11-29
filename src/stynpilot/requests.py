@@ -53,7 +53,7 @@ _CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "gitlab_ser
                             "repository_archive_share", "batch", "repo_push", "lab_enroll", "repository_authorize",
                             "repository_revoke", "repository_suspend", "repository_resume", "deckplay_publish",
                             "local_ai_contain", "local_ai_contain_rollback", "repository_mirror_sync",
-                            "mirror_destination", "board_enroll"})
+                            "mirror_destination", "board_enroll", "tool_install"})
 
 
 class RequestError(Exception):

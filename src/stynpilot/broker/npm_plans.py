@@ -266,3 +266,24 @@ class Plans:
                        key=lambda p: (p / "plan.json").stat().st_mtime)
         for old in plans[:-KEEP_PLANS]:
             shutil.rmtree(old, ignore_errors=True)
+
+
+def fetch_verified(integrities, scratch, *, popen=subprocess.Popen, run=subprocess.run, resolve=socket.getaddrinfo):
+    """Synchronous form for the installer's own pinned tools: the same confined fetch unit, extraction caps and
+    root-side sha512 verification, into ``scratch``. Raises PlanRefused; the unit is proven stopped either way."""
+    unit = "stynpilot-npm-fetch-" + secrets.token_hex(8)
+    proc = popen(command(unit, registry_addresses(resolve)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                 stderr=subprocess.DEVNULL)
+    try:
+        proc.stdin.write(json.dumps({"urls": sorted(integrities)}).encode())
+        proc.stdin.close()
+        extract(proc.stdout, scratch)
+        code = proc.wait(timeout=TIMEOUT + 60)
+        if code:
+            raise PlanRefused(EXIT.get(code, "npm_fetch_failed"))
+        verify(scratch, integrities)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if not _stopped(unit, run):
+            raise PlanRefused("npm_fetch_unit_not_proven_stopped")

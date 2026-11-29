@@ -189,6 +189,14 @@ def render_summary(payload):
                       "deletion, never a forced update; refs that differ from GitHub are left alone for you to decide.",
                       "Refused if GitHub or a mirror changed since this was prepared. CI is skipped on GitLab.", expires]
             return lines
+        if payload.get("action") == "tool_install":
+            from .tools import OPENCODE_SHA512, OPENCODE_VERSION
+            return ["Install OpenCode %s for local AI coding on this computer, as asked by %s." % (
+                        OPENCODE_VERSION, payload.get("client")),
+                    "From the official npm package only, checked against its pinned fingerprint (sha512 %s...). "
+                    "Stored by StyNpilot where no AI can change it; it runs only inside the network-less coding "
+                    "sandbox and reaches only your local model." % OPENCODE_SHA512[:16],
+                    "Nothing else is installed or changed.", expires]
         if payload.get("action") == "board_enroll":
             return ["Give AI client %s (%s, \"%s\") its own identity on the shared task board." % (
                         payload.get("client"), payload.get("client_kind"), payload.get("client_name")),

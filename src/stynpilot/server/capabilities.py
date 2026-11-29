@@ -42,6 +42,11 @@ class LocalAISubmitInput(EmptyInput):
     prompt: str = Field(min_length=1, max_length=8192)
 
 
+class LocalAICodeInput(EmptyInput):
+    workspace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    task_file: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9._+/-]{0,199}$")
+
+
 class WorkspaceNameInput(EmptyInput):
     workspace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 

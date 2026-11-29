@@ -672,3 +672,59 @@ class RestoreCapacityAndVersionTests(unittest.TestCase):
         launcher = launcher.replace("/usr/lib/stynpilot/lib", str(tmp_path))
         output = subprocess.check_output([sys.executable, "-IB", "-c", launcher], text=True)
         assert output.strip() == "0.1.0.dev25"
+
+
+class BatchEvidenceSurvivesRestore(unittest.TestCase):
+    """Dev39 review S1: restoring root state never lets a finished or unverified batch step run again."""
+
+    def ledger(self, path, rows):
+        import sqlite3
+        from stynpilot.broker.executor import Runs
+        Runs(path)                                            # creates the current schema
+        db = sqlite3.connect(path)
+        db.executemany("INSERT INTO batch_steps VALUES (?,?,?,?,?,?,?)",
+                       [(m, s, "b" * 64, state, None, 1.0, None) for m, s, state in rows])
+        db.commit()
+        return db
+
+    def test_union_only_tightens_and_marks_archived_running_steps_unverified(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from stynpilot import root_restore
+        from stynpilot.broker.executor import Runs
+        with tempfile.TemporaryDirectory() as tmp:
+            m1, m2, m3 = "1" * 64, "2" * 64, "3" * 64
+            old = self.ledger(Path(tmp) / "old.sqlite3", [(m1, 0, "done"), (m1, 1, "running"), (m2, 0, "unverified"),
+                                                           (m2, 1, "failed"), (m3, 0, "failed")])
+            live = self.ledger(Path(tmp) / "live.sqlite3", [(m1, 0, "done"), (m2, 0, "failed"), (m2, 1, "done"),
+                                                            (m3, 0, "done")])
+            root_restore._batch_union(old, live)
+            live.commit()
+            runs = Runs(Path(tmp) / "live.sqlite3")
+            state = lambda m, s: runs.batch_step(m, s)["state"]
+            self.assertEqual(state(m1, 0), "done")
+            self.assertEqual(state(m1, 1), "unverified")       # archived only, was mid-run: never retried
+            self.assertEqual(state(m2, 0), "unverified")       # live 'failed' gives way to stronger archived evidence
+            self.assertEqual(state(m2, 1), "done")             # live 'done' is never weakened by an older 'failed'
+            self.assertEqual(state(m3, 0), "done")
+            root_restore._batch_union(old, live)               # idempotent, no duplicates
+            self.assertEqual(live.execute("SELECT COUNT(*) FROM batch_steps").fetchone()[0], 5)
+            legacy = sqlite3.connect(Path(tmp) / "legacy.sqlite3")
+            legacy.execute("CREATE TABLE runs (request_id TEXT)")
+            root_restore._batch_union(legacy, live)            # archives from before batches change nothing
+            bad = self.ledger(Path(tmp) / "bad.sqlite3", [(m3, 1, "mystery")])
+            with self.assertRaises(root_restore.ERROR):
+                root_restore._batch_union(bad, live)
+
+    def test_a_batch_with_incomplete_evidence_never_resumes(self):
+        import tempfile
+        from pathlib import Path
+        from stynpilot.broker.executor import Runs
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Runs(Path(tmp) / "runs.sqlite3")
+            manifest, batch = "4" * 64, "5" * 64
+            runs.batch_step_start(manifest, 0, batch)
+            runs.batch_step_finish(manifest, 0, "done", {"ok": True})
+            self.assertTrue(runs.batch_unfinished(manifest))   # its batch run left no record (e.g. lost in recovery)
+            self.assertFalse(runs.batch_unfinished("6" * 64))

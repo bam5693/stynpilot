@@ -79,6 +79,22 @@ _STEP_RESULT = ("ok", "stopped", "changed_anything", "action", "repository", "br
                 "recipient", "expires", "state", "service_account", "entries", "runner_user", "enabled")
 
 
+# Steps whose installer store refuses with AuthorizationError only BEFORE its single final atomic write: such a refusal
+# proves nothing changed, so the step may be approved again. Every other failure after a step started is unverified.
+NO_EFFECT_REFUSAL_STEPS = repository_auth.ACTIONS | {repository_auth.SHARE}
+
+
+def classify(result):
+    """done | failed (proven: nothing changed) | unverified (anything else, including malformed results)."""
+    if type(result) is not dict or type(result.get("ok")) is not bool:
+        return "unverified"
+    if result["ok"] is True:
+        return "done"
+    if result["ok"] is False and result.get("changed_anything") is False:
+        return "failed"
+    return "unverified"
+
+
 def public_result(result):
     """What a step may report back through the owner's request store (no free-form installer output)."""
     if type(result) is not dict:

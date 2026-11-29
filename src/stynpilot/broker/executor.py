@@ -181,11 +181,20 @@ class Runs:
         return {"state": "not_started"} if row is None else {"state": row["state"],
                                                              "result": json.loads(row["result"]) if row["result"] else None}
 
+    def batch_unfinished(self, manifest):
+        """True if an earlier approval of this manifest started a step but never recorded its own result."""
+        with self._tx() as db:
+            for (batch,) in db.execute("SELECT DISTINCT batch FROM batch_steps WHERE manifest=?", (manifest,)):
+                row = db.execute("SELECT state FROM runs WHERE request_id=?", (batch,)).fetchone()
+                if row is None or row["state"] == "running":
+                    return True
+        return False
+
     def batch_step_start(self, manifest, step, batch):
         """Record that a step is about to run (so a crash leaves it 'running', i.e. outcome unknown)."""
         with self._tx() as db:
             row = db.execute("SELECT state FROM batch_steps WHERE manifest=? AND step=?", (manifest, step)).fetchone()
-            if row is not None and row["state"] != "failed":
+            if row is not None and row["state"] != "failed":       # only a PROVEN no-effect failure may run again
                 raise ExecutionDenied("batch_step_not_rerunnable")
             db.execute("INSERT OR REPLACE INTO batch_steps (manifest,step,batch,state,started) VALUES (?,?,?,?,?)",
                        (manifest, step, batch, "running", self.clock()))
@@ -408,6 +417,14 @@ class Executor:
                     "nonce": decision_nonce(decision, rid, rid, challenge),
                     "summary": summary, "summary_sha256": summary_hash(summary), "expires_in": CHALLENGE_LIFETIME}
         summary = render_summary(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == batch.ACTION:
+            manifest = batch.manifest_digest(payload["operations"])
+            finished = [str(i + 1) for i in range(len(payload["operations"]))
+                        if self.runs.batch_step(manifest, i)["state"] == "done"]
+            if finished:   # a resume: say plainly what already happened and what this approval still does
+                remaining = len(payload["operations"]) - len(finished)
+                summary = summary + ["Resuming: step(s) %s already finished and will NOT run again; this approval runs "
+                                     "the remaining %d step(s)." % (", ".join(finished), remaining)]
         if payload.get("kind") in ("runner", "passkey", "release", "backup"):
             return {"request_id": rid, "decision": decision, "challenge": challenge,
                     "nonce": decision_nonce(decision, rid, rid, challenge),
@@ -933,12 +950,14 @@ class Executor:
         if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
             raise ExecutionDenied("batch_decision_unavailable")      # one approval decides one batch request, once
         manifest = batch.manifest_digest(steps)
+        if self.runs.batch_unfinished(manifest):
+            raise ExecutionDenied("batch_step_outcome_unverified")      # incomplete evidence: never guess
         pending = 0
         for index, step in enumerate(steps):
             state = self.runs.batch_step(manifest, index)["state"]
             if state == "done":
                 continue
-            if state == "running":
+            if state in ("running", "unverified"):
                 raise ExecutionDenied("batch_step_outcome_unverified")
             self._check_payload(batch.step_payload(step, payload["expires_at"]))
             pending += 1
@@ -1021,7 +1040,7 @@ class Executor:
             steps = payload["operations"]
             self._no_other_change(repository_action=batch.touches_repositories(steps))
             rid = self._decide(payload, proof_token, challenge, "approve", "runner")
-            manifest, results, stopped = batch.manifest_digest(steps), [], None
+            manifest, results, stopped, unverified = batch.manifest_digest(steps), [], None, False
             for index, step in enumerate(steps):
                 single = batch.step_payload(step, payload["expires_at"])
                 if stopped is not None:
@@ -1036,25 +1055,39 @@ class Executor:
                     stopped = refused.code
                     results.append({"step": index + 1, "action": step["action"], "state": "refused", "stopped": refused.code})
                     continue
+                if step["action"] == "repo_push" and managed_activity.held(self.dir):
+                    # known before anything is sent: stop without marking the step started (safe to resume)
+                    stopped = "managed_activity_busy"
+                    results.append({"step": index + 1, "action": step["action"], "state": "refused", "stopped": stopped})
+                    continue
                 self.runs.batch_step_start(manifest, index, rid)
                 try:
                     result = self._runner_do(single)
-                except self._STEP_FAILURES as error:
-                    result = {"ok": False, "stopped": error.code, "changed_anything": None, "action": step["action"]}
-                except Exception as error:
-                    result = {"ok": False, "stopped": "unexpected_%s" % type(error).__name__, "changed_anything": None,
-                              "action": step["action"]}
+                except repository_auth.AuthorizationError as error:
+                    # refused before the store's single atomic write: proven no change for these steps only
+                    result = {"ok": False, "stopped": error.code, "action": step["action"],
+                              "changed_anything": False if step["action"] in batch.NO_EFFECT_REFUSAL_STEPS else None}
+                except Exception as error:      # after dispatch: never assumed harmless (e.g. a push whose reply was lost)
+                    code = getattr(error, "code", None)
+                    result = {"ok": False, "changed_anything": None, "action": step["action"],
+                              "stopped": code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,80}", code)
+                              else "unexpected_%s" % type(error).__name__}
                 public = batch.public_result(result)
-                state = "done" if result.get("ok") else "failed"
+                state = batch.classify(result)
                 self.runs.batch_step_finish(manifest, index, state, public)
                 results.append({"step": index + 1, "action": step["action"], "state": state, "result": public})
                 if state != "done":
-                    stopped = public.get("stopped") or "batch_step_failed"
+                    stopped = public.get("stopped") or "batch_step_outcome_unverified"
+                    unverified = unverified or state == "unverified"
             done = sum(1 for row in results if row["state"] in ("done", "already_done"))
             outcome = {"ok": stopped is None, "action": batch.ACTION, "steps": results, "completed": done,
                        "total": len(steps), "manifest_sha256": manifest}
             if stopped is not None:
-                outcome.update(stopped=stopped, resumable=True, changed_anything=done > 0 or None)
+                outcome.update(stopped=stopped, changed_anything=done > 0 or None, resumable=not unverified)
+                if unverified:
+                    # Its effect is unknown: this manifest will not run that step again. The owner (or an assistant,
+                    # read-only) checks what happened; remaining work is filed as a new, different request.
+                    outcome["needs_owner_intervention"] = True
             self._record_result(rid, "done" if stopped is None else "failed", outcome)
             return outcome
         except managed_activity.ActivityError as error:

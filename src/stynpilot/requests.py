@@ -47,8 +47,11 @@ _SAFE_RESULT = ("ok", "stopped", "installed", "rollback_id", "restored", "restor
 KINDS = ("install", "rollback", "upgrade", "runner", "passkey", "release", "backup")
 MAX_PENDING_PER_CLIENT = 5
 _REQUEST_ID = re.compile(r"[a-f0-9]{64}\Z")
+# Requests that carry the filing client: deduplicated per exact operation (two different pushes are two requests; the
+# same push filed twice is one) and visible only to their filer and the owner. Dev39 review B1.
 _CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "gitlab_service_credential", "gitlab_service_revoke",
-                            "repository_archive_share", "batch"})
+                            "repository_archive_share", "batch", "repo_push", "lab_enroll", "repository_authorize",
+                            "repository_revoke", "repository_suspend", "repository_resume"})
 
 
 class RequestError(Exception):

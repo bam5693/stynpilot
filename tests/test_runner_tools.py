@@ -381,6 +381,35 @@ class RunnerToolTests(unittest.TestCase):
         self.assertFalse(invoke("approvals.request-batch", {"request_ids": [mine, fourth["result"]["request_id"]]},
                                 "readonly")["ok"])
 
+    def test_four_distinct_push_requests_become_one_owner_approval(self):
+        """Dev39 review B1, through the public push tool exactly as an assistant uses it."""
+        def push(n, token="claude"):
+            return self.call("commander_request_stynpilot_push", self.d(repository="stynpilot",
+                             branch="work/claude-batch-%d" % n, commit=("%x" % n) * 40, expected_remote="0" * 40), token)
+        receipts = [push(n) for n in range(1, 5)]
+        self.assertTrue(all(r["ok"] for r in receipts), receipts)
+        rids = [r["result"]["request_id"] for r in receipts]
+        self.assertEqual(len(set(rids)), 4)                                     # four different pushes, four requests
+        self.assertEqual(push(1)["result"]["request_id"], rids[0])               # the same push again is the same request
+        self.assertNotIn(rids[0], [push(1, "chatgpt")["result"]["request_id"]])   # never another client's receipt
+        filed = self.call("stynpilot_invoke", self.d(operation="approvals.request-batch",
+                                                     arguments={"request_ids": rids}, version=1), "claude")
+        self.assertTrue(filed["ok"], filed)
+        batch = self.store.payload(filed["result"]["request_id"])
+        self.assertEqual([step["branch"] for step in batch["operations"]], ["work/claude-batch-%d" % n for n in range(1, 5)])
+        self.assertEqual([step["commit"] for step in batch["operations"]], [("%x" % n) * 40 for n in range(1, 5)])
+        self.assertTrue(all("expires_at" not in step and step["client"] == "claude-connector" for step in batch["operations"]))
+        self.assertEqual(batch["supersedes"], rids)
+        for rid in rids:
+            self.assertEqual(self.store.status(rid, owner=OWNER, device=DEVICE)["state"], "superseded")
+        summary = filed["result"]["summary"]
+        self.assertIn("exactly these 4 steps", summary[0])
+        for n in range(1, 5):
+            self.assertTrue(any("work/claude-batch-%d" % n in line for line in summary))
+        # the other client cannot see, group or resume these
+        self.assertFalse(self.call("stynpilot_invoke", self.d(operation="approvals.request-batch",
+                                   arguments={"resume_request_id": filed["result"]["request_id"]}, version=1), "chatgpt")["ok"])
+
     def test_a_stopped_batch_can_be_resumed_as_one_new_approval(self):
         self.server, manifest = self.share_server()
 

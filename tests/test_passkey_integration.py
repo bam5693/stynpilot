@@ -761,7 +761,10 @@ class PasskeyAdministration(unittest.TestCase, Enrolling):
             self.assertTrue(first["resumable"])
             self.assertEqual([row["state"] for row in first["steps"]], ["done", "failed", "not_run"])
             self.assertEqual(calls, ["claude-connector", "local-worker"])
-            again = self.approve_batch(phone, self.batch_of(steps, 15))        # owner taps once more
+            resume = self.batch_of(steps, 15)
+            self.assertIn("step(s) 1 already finished and will NOT run again; this approval runs the remaining 2",
+                          self.executor.challenge(resume, "approve")["summary"][-1])
+            again = self.approve_batch(phone, resume)                          # owner taps once more
         self.assertTrue(again["ok"], again)
         self.assertEqual([row["state"] for row in again["steps"]], ["already_done", "done", "done"])
         self.assertEqual(calls, ["claude-connector", "local-worker", "local-worker", "codex-connector"])
@@ -791,6 +794,103 @@ class PasskeyAdministration(unittest.TestCase, Enrolling):
         self.assertEqual([row["state"] for row in result["steps"]], ["failed", "not_run"])
         self.assertEqual(result["completed"], 0)
         self.assertEqual(repos.shares_of("chatgpt-connector"), {"shares": []})
+
+    def push_fixture(self):
+        from unittest.mock import Mock, patch
+        self.executor._git_credential_ready = Mock(return_value={"configured": True})
+        self.executor._workspace_path = Mock(return_value="/nonexistent/stynpilot")
+        self.jobs.export_push = Mock(side_effect=lambda path, branch, commit: ("bundle:" + branch).encode())
+        self.jobs.enabled = Mock(return_value=True)
+        published, self.push_hook = [], None
+
+        def publish_(transport, bundle, branch, commit, expected):
+            published.append((branch, commit))
+            if self.push_hook:
+                self.push_hook(branch)
+        publish = patch("stynpilot.broker.repo_push.Transport.publish", autospec=True, side_effect=publish_)
+        publish.start()
+        self.addCleanup(publish.stop)
+        steps = [{"kind": "runner", "action": "repo_push", "name": "stynpilot", "owner": OWNER, "device": DEVICE,
+                  "client": "claude-connector", "repository": "stynpilot", "branch": "work/claude-batch-%d" % n,
+                  "commit": ("%x" % n) * 40, "expected_remote": "0" * 40} for n in range(1, 5)]
+        return steps, published
+
+    def test_four_distinct_pushes_run_once_each_under_one_passkey_approval(self):
+        phone = self.enroll(self.pk)
+        steps, published = self.push_fixture()
+        batch = self.batch_of(steps)
+        summary = self.executor.challenge(batch, "approve")["summary"]
+        for step in steps:                                   # every exact destination and commit is on the page
+            self.assertTrue(any(step["branch"] in line for line in summary), step["branch"])
+            self.assertTrue(any(step["commit"][:12] in line for line in summary), step["commit"])
+        challenge = self.executor.challenge(batch, "approve")["challenge"]
+        self.denied("batch_requires_passkey", self.executor.runner_admin, batch, self.proof(batch, challenge), challenge)
+        self.assertEqual(published, [])
+        result = self.approve_batch(phone, batch)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(published, [(s["branch"], s["commit"]) for s in steps])          # exactly once, in order
+        self.assertEqual([row["result"]["branch"] for row in result["steps"]], [s["branch"] for s in steps])
+        self.denied("batch_decision_unavailable", self.executor.challenge, batch, "approve")
+        self.denied("batch_already_complete", self.executor.challenge, self.batch_of(steps, 15), "approve")
+        self.assertEqual(len(published), 4)
+
+    def test_a_push_with_an_unverified_outcome_is_never_replayed(self):
+        """Dev39 review B2: a lost push reply is not proof that nothing changed."""
+        from unittest.mock import patch
+        from stynpilot.repo_git import WorkspaceError
+        phone = self.enroll(self.pk)
+        steps, published = self.push_fixture()
+
+        def lost(branch):
+            if branch.endswith("-2"):
+                raise WorkspaceError("git_push_outcome_unverified")      # sent, reply lost
+        self.push_hook = lost
+        result = self.approve_batch(phone, self.batch_of(steps))
+        self.assertFalse(result["ok"])
+        self.assertEqual([row["state"] for row in result["steps"]], ["done", "unverified", "not_run", "not_run"])
+        self.assertEqual((result["stopped"], result["resumable"], result["needs_owner_intervention"]),
+                         ("git_push_outcome_unverified", False, True))
+        self.denied("batch_step_outcome_unverified", self.executor.challenge, self.batch_of(steps, 15), "approve")
+        self.assertEqual(len(published), 2)                                                # nothing replayed
+
+    def test_only_a_proven_no_effect_failure_is_retryable(self):
+        from unittest.mock import patch
+        phone = self.enroll(self.pk)
+        repos, payload = self.share_fixture()
+        steps = self.share_steps(payload, ["claude-connector", "local-worker"])
+        real = repos.share
+        cases = (("exception after the change", lambda *a: (real(*a), (_ for _ in ()).throw(RuntimeError("late")))[0]),
+                 ("ambiguous returned result", lambda *a: {"ok": False}),
+                 ("malformed returned result", lambda *a: "done"),
+                 ("success flag of the wrong type", lambda *a: {"ok": "yes"}))
+        for n, (label, behaviour) in enumerate(cases):
+            with self.subTest(label):
+                recipients = ["peer-%d-a" % n, "peer-%d-b" % n]
+                these = self.share_steps(payload, recipients)
+                with patch.object(repos, "share", side_effect=behaviour):
+                    result = self.approve_batch(phone, self.batch_of(these))
+                self.assertEqual(result["steps"][0]["state"], "unverified", result)
+                self.assertFalse(result["resumable"])
+                self.denied("batch_step_outcome_unverified", self.executor.challenge, self.batch_of(these, 15), "approve")
+        # a deterministic refusal before the store's one atomic write IS proven no-effect and resumes
+        from stynpilot.broker import repository_auth as auth
+        with patch.object(repos, "share", side_effect=auth.AuthorizationError("repository_authorization_busy")):
+            first = self.approve_batch(phone, self.batch_of(steps))
+        self.assertEqual((first["steps"][0]["state"], first["resumable"]), ("failed", True))
+        self.assertTrue(self.approve_batch(phone, self.batch_of(steps, 15))["ok"])
+
+    def test_a_busy_computer_stops_a_push_before_it_starts(self):
+        from unittest.mock import patch
+        phone = self.enroll(self.pk)
+        steps, published = self.push_fixture()
+        with patch("stynpilot.broker.executor.managed_activity.held", return_value=True):
+            result = self.approve_batch(phone, self.batch_of(steps))
+        self.assertEqual(result["steps"][0], {"step": 1, "action": "repo_push", "state": "refused",
+                                              "stopped": "managed_activity_busy"})
+        self.assertTrue(result["resumable"])
+        self.assertEqual(published, [])
+        self.assertTrue(self.approve_batch(phone, self.batch_of(steps, 15))["ok"])
+        self.assertEqual(len(published), 4)
 
     def test_every_approval_path_goes_through_the_one_gate(self):
         """Install, rollback, upgrade, runner, passkey and deny each call ``_decide`` and nothing else checks owner proof."""

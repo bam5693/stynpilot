@@ -379,7 +379,6 @@ class Store:
             elif action == "repository_revoke":
                 for key in [key for key, row in grants.items() if row["repository"] == repository and row["client"] == client]:
                     del grants[key]
-                self._drop_shares(lambda row: row["sharer"] == client and row["repository"] == repository)
             else:
                 self._enabled(state)
                 for key in [key for key, row in grants.items() if row["expires"] <= now
@@ -401,6 +400,9 @@ class Store:
                 if service:
                     self._clear_session(grants[rid], "active")
             self._save(state)
+            if action == "repository_revoke":
+                # After the grant is gone its shares are already unusable (bound to the grant ID); delete them too.
+                self._drop_shares(lambda row: row["sharer"] == client and row["repository"] == repository)
             return {"ok": True, "action": action, "repository": repository,
                     **({"service_account": True} if action == "repository_authorize" and service else {}),
                     "state": ("connect_required" if action == "repository_authorize"

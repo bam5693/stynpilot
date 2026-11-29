@@ -116,8 +116,8 @@ class _Refused(Exception):
         self.code = code
 
 
-@unittest.skipIf(BROWSER is None, "needs Playwright and a Chrome or Chromium binary")
-class RenderedCredentialApproval(unittest.TestCase):
+class BrowserPage(unittest.TestCase):
+    """Real build_app + ApprovalFlow + RequestStore behind a local server, driven by headless Chrome."""
     @classmethod
     def setUpClass(cls):
         cls.key = ec.generate_private_key(ec.SECP256R1())
@@ -215,7 +215,10 @@ class RenderedCredentialApproval(unittest.TestCase):
         self.assertEqual(self.state(), "pending")
         self.assertEqual(self.installer.installed, [])
 
-    # -- the tests ------------------------------------------------------------------------------------------
+
+
+@unittest.skipIf(BROWSER is None, "needs Playwright and a Chrome or Chromium binary")
+class RenderedCredentialApproval(BrowserPage):
     def test_routable_gitlab_token_reaches_the_passkey_and_is_installed_exactly_once(self):
         self.open()
         self.approve(ROUTABLE)
@@ -320,3 +323,135 @@ class RenderedCredentialApproval(unittest.TestCase):
         self.page.route("**/approve/" + self.rid, break_nonce)
         self.page.goto("%s/approve/%s" % (self.base, self.rid))
         self.assertIn("did not load", self.message())
+
+
+class BatchInstaller(Installer):
+    """Installer double for one batch request: real summary text, real nonce and signature checks."""
+
+    def __init__(self, public_xy):
+        super().__init__(public_xy)
+        self.executed = []
+
+    def challenge(self, payload, decision):
+        from stynpilot.broker.proof import render_summary
+        out = super().challenge(payload, decision)
+        summary = render_summary(payload)
+        return dict(out, summary=summary, summary_sha256=summary_hash(summary))
+
+    def _verify(self, payload, assertion, challenge, decision, credential_sha256):
+        # an ordinary (non-credential) approval: the passkey signs the decision nonce itself
+        rid, _ = request_id(payload)
+        proof = json.loads(assertion)
+        if webauthn.b64u_decode(proof["credential_id"]) != CRED_ID:
+            raise _Refused("passkey_unknown_or_revoked")
+        try:
+            webauthn.verify_assertion(proof, rp_id="localhost", origin=self.origin,
+                                      challenge=bytes.fromhex(decision_nonce(decision, rid, rid, challenge)),
+                                      public_key_xy=self.xy)
+        except webauthn.WebAuthnError as error:
+            raise _Refused("passkey_" + error.code) from None
+
+    def runner_admin(self, payload, proof, challenge):
+        self._verify(payload, proof, challenge, "approve", None)
+        self.executed.append([step["branch"] for step in payload["operations"]])
+        return {"ok": True, "action": "batch", "completed": len(payload["operations"]),
+                "total": len(payload["operations"])}
+
+
+@unittest.skipIf(BROWSER is None, "needs Playwright and a Chrome or Chromium binary")
+class RenderedBatchApproval(BrowserPage):
+    """Dev39 review S2: the consolidated batch page, in a real phone-sized Chrome with a virtual passkey."""
+
+    def setUp(self):
+        super().setUp()
+        self.installer = BatchInstaller(self.xy)
+        self.installer.origin = self.base
+        self.flow.broker = self.installer
+        self.singles = [self.file_push(n) for n in range(1, 5)]
+        steps = [{k: v for k, v in self.store.payload(rid).items() if k != "expires_at"} for rid in self.singles]
+        self.rid = self.file_batch(steps, self.singles)
+
+    def push_payload(self, n):
+        return {"kind": "runner", "action": "repo_push", "name": "stynpilot", "owner": OWNER, "device": DEVICE,
+                "client": "claude-connector", "repository": "stynpilot", "branch": "work/claude-batch-%d" % n,
+                "commit": ("%x" % (n % 16)) * 40, "expected_remote": "0" * 40,
+                "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 1200))}
+
+    def file_push(self, n):
+        receipt, _ = self.store.submit(kind="runner", software="stynpilot-repository-push", device=DEVICE, owner=OWNER,
+                                       proposer=SimpleNamespace(client="claude-connector", name="claude"),
+                                       payload=self.push_payload(n), summary=["push"], expires=time.time() + 1200)
+        return receipt["request_id"]
+
+    def file_batch(self, steps, supersedes):
+        from stynpilot.broker.proof import render_summary
+        payload = {"kind": "runner", "action": "batch", "name": "batch", "owner": OWNER, "device": DEVICE,
+                   "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 1200)),
+                   "operations": steps, "supersedes": supersedes}
+        receipt, _ = self.store.submit_batch(device=DEVICE, owner=OWNER,
+                                             proposer=SimpleNamespace(client="claude-connector", name="claude"),
+                                             payload=payload, summary=render_summary(payload), expires=time.time() + 1200)
+        return receipt["request_id"]
+
+    def page_lines(self):
+        return [li.strip() for li in self.page.locator("li").all_inner_texts()]
+
+    def test_every_numbered_step_and_exact_destination_is_on_the_phone_page(self):
+        self.open()
+        lines = self.page_lines()
+        self.assertIn("exactly these 4 steps", lines[0])
+        numbered = [line for line in lines if line[:2] in ("1.", "2.", "3.", "4.")]
+        self.assertEqual([line[:2] for line in numbered], ["1.", "2.", "3.", "4."])
+        text = " ".join(lines)
+        for n in range(1, 5):
+            self.assertIn("work/claude-batch-%d" % n, text)
+            self.assertIn(("%x" % n) * 12, text)
+        self.assertIn("Replaces 4 separate pending request", text)
+        self.assertEqual(self.page.locator("#repository-credential").count(), 0)   # no token box on a batch
+        self.assertEqual(self.errors, [])
+
+    def test_one_tap_approves_the_whole_batch_once(self):
+        self.open()
+        self.page.tap("button[data-d=approve]")
+        self.page.wait_for_url("**/approve/status/" + self.rid, timeout=10000)
+        self.assertEqual(self.installer.executed, [["work/claude-batch-%d" % n for n in range(1, 5)]])
+        self.assertEqual(self.state(), "done")
+        self.page.goto("%s/approve/%s" % (self.base, self.rid))               # a decided batch offers nothing to approve
+        self.assertEqual(self.page.locator("button[data-d=approve]").count(), 0)
+        self.assertEqual(len(self.installer.executed), 1)
+
+    def test_deny_and_cancel_change_nothing(self):
+        self.open()
+        self.page.evaluate("""() => { window.__realGet = navigator.credentials.get.bind(navigator.credentials);
+            navigator.credentials.get = () => Promise.reject(new DOMException('cancelled', 'NotAllowedError')); }""")
+        self.page.tap("button[data-d=approve]")
+        self.wait_message("Nothing was changed")
+        self.assertEqual((self.state(), self.installer.executed), ("pending", []))
+        self.page.evaluate("() => { navigator.credentials.get = window.__realGet; }")
+        self.page.tap("button[data-d=deny]")
+        self.page.wait_for_url("**/approve/status/" + self.rid, timeout=10000)
+        self.assertEqual((self.state(), self.installer.executed), ("denied", []))
+
+    def test_superseded_single_requests_cannot_be_approved(self):
+        for rid in self.singles:
+            self.page.goto("%s/approve/%s" % (self.base, rid))
+            self.assertEqual(self.page.locator("button[data-d=approve]").count(), 0, rid)
+        self.assertEqual(self.installer.executed, [])
+
+    def test_a_phone_that_skips_user_verification_is_refused(self):
+        self.cdp.send("WebAuthn.setResponseOverrideBits", {"authenticatorId": self.authenticator, "isBadUV": True})
+        self.open()
+        self.page.tap("button[data-d=approve]")
+        self.assertIn("did not confirm it was you", self.wait_message("Try again", timeout=10000))
+        self.assertEqual((self.state(), self.installer.executed), ("pending", []))
+
+    def test_the_largest_batch_is_shown_in_full(self):
+        steps = [{k: v for k, v in self.push_payload(n).items() if k != "expires_at"} for n in range(11, 19)]
+        self.rid = self.file_batch(steps, [])
+        self.open()
+        text = " ".join(self.page_lines())
+        self.assertIn("exactly these 8 steps", text)
+        for n in range(11, 19):
+            self.assertIn("work/claude-batch-%d" % n, text)
+        last = self.page.locator("li").last.bounding_box()
+        self.assertIsNotNone(last)                                             # rendered, not cut off

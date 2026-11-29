@@ -347,6 +347,30 @@ def _check_safety(tx, *, expected=None):
         raise ERROR("verified_safety_backup_changed")
 
 
+_BATCH_RANK = {"failed": 1, "done": 2, "unverified": 3}
+
+
+def _batch_union(old, db):
+    """Batch step evidence only ever tightens: a restore never lets a finished or unverified step run again.
+    Missing live rows are imported (a step that was running in the archive becomes unverified); a live 'failed'
+    row gives way to archived 'done'/'unverified'; live 'done'/'unverified' rows are never weakened."""
+    tables = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "batch_steps" not in tables:
+        return
+    db.execute("""CREATE TABLE IF NOT EXISTS batch_steps (
+        manifest TEXT NOT NULL, step INTEGER NOT NULL, batch TEXT NOT NULL, state TEXT NOT NULL,
+        result TEXT, started REAL NOT NULL, finished REAL, PRIMARY KEY (manifest, step))""")
+    for manifest, step, batch, state, result, started, finished in old.execute(
+            "SELECT manifest, step, batch, state, result, started, finished FROM batch_steps"):
+        state = "unverified" if state == "running" else state
+        if state not in _BATCH_RANK:
+            raise ERROR("batch_evidence_unreadable")
+        live = db.execute("SELECT state FROM batch_steps WHERE manifest=? AND step=?", (manifest, step)).fetchone()
+        if live is None or (live[0] == "failed" and _BATCH_RANK[state] > 1):
+            db.execute("INSERT OR REPLACE INTO batch_steps VALUES (?,?,?,?,?,?,?)",
+                       (manifest, step, batch, state, result, started, finished))
+
+
 def _security_union(state, tx, rid):
     """Tighten live authority in place, independently of operational-state rollback."""
     with _db(tx / "archived-runs.sqlite3") as old, _db(state / "runs.sqlite3", True) as db:
@@ -358,6 +382,7 @@ def _security_union(state, tx, rid):
             elif row != [(req, proof)]:
                 raise ERROR("conflicting_spent_proof")
         db.execute("UPDATE challenges SET used=expires WHERE used IS NULL")
+        _batch_union(old, db)
     archived = tx / "archived-passkeys.sqlite3"
     current = state / "passkeys.sqlite3"
     if archived.exists() and not current.exists():

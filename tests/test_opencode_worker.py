@@ -46,6 +46,15 @@ def unix_http(path, method, target, body=None, length=None):
     return status, out.split(b"\r\n\r\n", 1)[1]
 
 
+def _inet_available():
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM).close()
+        return True
+    except OSError:
+        return False
+
+
+@unittest.skipUnless(_inet_available(), "needs AF_INET (the release build sandbox allows only AF_UNIX)")
 class RelayTests(unittest.TestCase):
     def setUp(self):
         FakeOllama.seen = []

@@ -82,11 +82,11 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
     def challenge(self, payload, decision="approve"):
         return self.executor.challenge(payload, decision)["challenge"]
 
-    def software_admin(self, mode, days=0):
+    def software_admin(self, mode, days=0, updates=False):
         client = "chatgpt-connector"
         revision = self.executor.software_profiles.status(client)["revision"]
         payload = {"kind": "runner", "action": "software_profile", "name": "ubuntu-software", "owner": OWNER,
-                   "device": DEVICE, "client": client, "mode": mode, "days": days, "revision": revision,
+                   "device": DEVICE, "client": client, "mode": mode, "days": days, "updates": updates, "revision": revision,
                    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")}
         challenge = self.challenge(payload)
         approval = proof_for(self.phone, payload, challenge)
@@ -132,6 +132,21 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         self.assertTrue(self.executor.software_profiles.status(client)["suspended"])
         self.software_admin("resume")
         self.assertTrue(self.executor.install_routine(client, ["htop"])["ok"])
+
+    def test_routine_upgrade_requires_update_permission_and_a_verified_previous_version(self):
+        client = "chatgpt-connector"
+        self.machine.available["tiny-utils"] = "1.2"
+        self.machine.installed["tiny-utils"] = "1.1"
+        self.software_admin("grant", 1)
+        self.denied("software_requires_owner_review", self.executor.install_routine, client, ["tiny-utils"])
+        self.software_admin("grant", 1, updates=True)
+        self.denied("backup_not_possible_current_version_unavailable", self.executor.install_routine, client, ["tiny-utils"])
+        self.assertEqual(self.machine.changes(), [])
+        self.machine.archive["tiny-utils"] = {"1.1"}
+        result = self.executor.install_routine(client, ["tiny-utils"])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["backup"]["saved_package_files"], 1)
+        self.assertEqual(self.machine.installed["tiny-utils"], "1.2")
 
     def test_profile_leaves_services_scripts_and_protected_packages_for_owner_review(self):
         self.software_admin("grant", 1)

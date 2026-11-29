@@ -1226,7 +1226,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("approvals.request-batch", device_id, work, write=True)
 
-    def request_software_profile(device_id, mode, days, client):
+    def request_software_profile(device_id, mode, days, client, updates):
         def work(owner):
             proposer = ctx.proposer
             if client and mode != "revoke":
@@ -1235,7 +1235,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             state = broker.runner("software_profile_status", {"client": target})
             expires = now() + timedelta(minutes=20)
             payload = {"kind": "runner", "action": "software_profile", "name": "ubuntu-software", "owner": owner,
-                       "device": device_id, "client": target, "mode": mode, "days": days,
+                       "device": device_id, "client": target, "mode": mode, "days": days, "updates": updates,
                        "revision": state["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="ubuntu-software", device=device_id, owner=owner,

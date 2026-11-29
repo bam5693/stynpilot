@@ -21,17 +21,18 @@ class ProfileError(ValueError):
 
 
 def check(payload, owner, device, now):
-    if (set(payload) != {"kind", "action", "name", "owner", "device", "client", "mode", "days",
+    if (set(payload) != {"kind", "action", "name", "owner", "device", "client", "mode", "days", "updates",
                          "revision", "expires_at"}
             or payload["kind"] != "runner" or payload["action"] != ACTION or payload["name"] != "ubuntu-software"
             or (payload["owner"], payload["device"]) != (owner, device)
             or type(payload["mode"]) is not str or payload["mode"] not in MODES
             or type(payload["client"]) is not str or not CLIENT.fullmatch(payload["client"])
             or type(payload["revision"]) is not int or payload["revision"] < 0
-            or type(payload["days"]) is not int):
+            or type(payload["days"]) is not int or type(payload["updates"]) is not bool):
         raise ProfileError("software_profile_invalid")
     days = payload["days"]
-    if (payload["mode"] == "grant" and not 1 <= days <= MAX_DAYS) or (payload["mode"] != "grant" and days):
+    if (payload["mode"] == "grant" and not 1 <= days <= MAX_DAYS) or (
+            payload["mode"] != "grant" and (days or payload["updates"])):
         raise ProfileError("software_profile_invalid")
     try:
         deadline = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -49,7 +50,9 @@ def summary(payload):
                  % (payload["client"], payload["days"], suffix),
                  "The grant covers new packages and their automatically resolved dependencies. Each transaction is limited "
                  "to %d MiB installed and %d transactions per day." % (MAX_SIZE_KB // 1024, MAX_REQUESTS_PER_DAY),
-                 "Upgrades, removals, package scripts, services and changes to protected paths require separate review.",
+                 "Routine updates also require a verified copy of the installed version for rollback."
+                 if payload["updates"] else "Updates require separate approval.",
+                 "Removals, package scripts, services and changes to protected paths require separate review.",
                  "You can revoke the grant or suspend routine software installation. Transactions already started are "
                  "allowed to settle to preserve the package database."]
     elif mode == "revoke":
@@ -68,7 +71,7 @@ class Profiles:
                        "revision INTEGER NOT NULL, suspended INTEGER NOT NULL)")
             db.execute("INSERT OR IGNORE INTO software_policy VALUES (1, 0, 0)")
             db.execute("CREATE TABLE IF NOT EXISTS software_grants (client TEXT PRIMARY KEY, expires REAL NOT NULL, "
-                       "approval TEXT NOT NULL)")
+                       "approval TEXT NOT NULL, updates INTEGER NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS software_transactions (id TEXT PRIMARY KEY, client TEXT NOT NULL, "
                        "approval TEXT NOT NULL, started REAL NOT NULL, plan TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS software_transactions_by_client "
@@ -77,7 +80,7 @@ class Profiles:
     @staticmethod
     def _read(db, client):
         state = dict(db.execute("SELECT revision, suspended FROM software_policy WHERE id=1").fetchone())
-        grant = db.execute("SELECT expires, approval FROM software_grants WHERE client=?", (client,)).fetchone()
+        grant = db.execute("SELECT expires, approval, updates FROM software_grants WHERE client=?", (client,)).fetchone()
         return state, grant
 
     def status(self, client):
@@ -96,7 +99,8 @@ class Profiles:
             suspended = state["suspended"]
             if mode == "grant":
                 expires = self.runs.clock() + payload["days"] * 86400
-                db.execute("INSERT OR REPLACE INTO software_grants VALUES (?,?,?)", (client, expires, approval))
+                db.execute("INSERT OR REPLACE INTO software_grants VALUES (?,?,?,?)",
+                           (client, expires, approval, int(payload["updates"])))
             elif mode == "revoke":
                 db.execute("DELETE FROM software_grants WHERE client=?", (client,))
             else:

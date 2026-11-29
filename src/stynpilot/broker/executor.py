@@ -2376,7 +2376,7 @@ class Executor:
                 self.software_profiles.dispatch(client, state["revision"], rid, content, hashes)
 
             try:
-                result = self._install_apt(rid, content, routine=dispatch)
+                result = self._install_apt(rid, content, routine=dispatch, routine_updates=state["grant"]["updates"] == 1)
             except software_profiles.ProfileError as denied:
                 raise ExecutionDenied(denied.code) from None
             finally:
@@ -2613,7 +2613,7 @@ class Executor:
         finally:
             shutil.rmtree(cache, ignore_errors=True)
 
-    def _install_apt(self, rid, content, *, routine=None, reviewed_hashes=None):
+    def _install_apt(self, rid, content, *, routine=None, routine_updates=False, reviewed_hashes=None):
         wanted = {p["name"]: p["version"] for step in content["steps"] for p in step["packages"]}
         pins = sorted(wanted.items())
         before = apt.state(self.run)
@@ -2625,7 +2625,7 @@ class Executor:
             from .software_profiles import MAX_SIZE_KB
             meta = apt.package_info(sorted(wanted), self.run)
             sizes = [meta.get(name, {}).get("installed_size_kb") for name in wanted]
-            if (upgraded or any(meta.get(name, {}).get("version") != version for name, version in pins)
+            if ((upgraded and not routine_updates) or any(meta.get(name, {}).get("version") != version for name, version in pins)
                     or any(type(size) is not int or size <= 0 for size in sizes) or sum(sizes) > MAX_SIZE_KB):
                 raise ExecutionDenied("software_requires_owner_review")
         hashes = self._fetch_verified(pins, cache, canonical=routine is not None)
@@ -2650,6 +2650,8 @@ class Executor:
         manifest = self._backup(rollback_id, before, manual_before, upgraded, wanted)
         if routine is not None:
             try:
+                if upgraded:
+                    self._check_routine_rollback(rollback_id, manifest)
                 routine(hashes)
             except Exception:
                 shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
@@ -2660,6 +2662,16 @@ class Executor:
             return self._change_and_record(rid, rollback_id, manifest, pins, wanted, expected, before, cache, content)
         except Exception as error:
             return self._recover(rid, rollback_id, manifest, before, "post_change_failure_%s" % type(error).__name__)
+
+    def _check_routine_rollback(self, rollback_id, manifest):
+        if manifest["files"]:
+            raise ExecutionDenied("software_requires_owner_review")
+        old = [(name, item["version"]) for name, item in manifest["debs"].items()]
+        for name, version in old:
+            if (not apt.origin_is_ubuntu(name, version, self.run, canonical=True)
+                    or apt.sha256_of_version(name, version, self.run) != {manifest["debs"][name]["sha256"]}):
+                raise ExecutionDenied("software_requires_owner_review")
+        self._inspect_downloads(old, self.dir / "snapshots" / rollback_id / "debs", routine=True)
 
     def _change_and_record(self, rid, rollback_id, manifest, pins, wanted, expected, before, cache, content):
         if not apt.install(pins, self.run, cache=cache, no_download=True):

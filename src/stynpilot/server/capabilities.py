@@ -142,6 +142,7 @@ class SoftwareProfileRequest(EmptyInput):
     mode: Literal["grant", "revoke", "suspend", "resume"]
     days: int = Field(default=0, ge=0, le=30)
     client: str = Field(default="", pattern=r"^(?:[A-Za-z0-9._:-]{1,128})?$")
+    updates: bool = False
 
 
 class RoutineSoftwareInstall(EmptyInput):

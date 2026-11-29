@@ -327,11 +327,19 @@ class RequestStore:
         return receipt
 
     def completed(self, action):
-        """Owner-side replay: payloads of this owner store's DONE runner requests for one action, oldest first."""
+        """Owner-side replay: (request_id, decided, payload) of DONE runner requests for one action, in the order the
+        owner DECIDED them (review B3: never creation order). Each carries its durable receipt ID and decision time."""
         with self._tx() as db:
-            rows = db.execute("SELECT payload FROM requests WHERE kind='runner' AND state='done' ORDER BY created").fetchall()
-        found = [json.loads(row["payload"]) for row in rows]
-        return [p for p in found if p.get("action") == action]
+            rows = db.execute("SELECT request_id, decided, payload FROM requests WHERE kind='runner' AND state='done' "
+                              "AND decided IS NOT NULL ORDER BY decided, request_id").fetchall()
+        found = [(row["request_id"], row["decided"], json.loads(row["payload"])) for row in rows]
+        return [item for item in found if item[2].get("action") == action]
+
+    def decided(self, request_id_value):
+        """The owner's decision time for one request (None if undecided)."""
+        with self._tx() as db:
+            row = db.execute("SELECT decided FROM requests WHERE request_id=?", (request_id_value,)).fetchone()
+        return None if row is None else row["decided"]
 
     def payload(self, request_id_value):
         """The exact stored payload, for the owner's approval page and the executor (never for AIs)."""

@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -646,6 +646,17 @@ class RunnerToolTests(unittest.TestCase):
         self.clients.revoke("claude-connector")
         self.assertFalse(self.call("commander_task_list", query, "claude")["ok"])
 
+    def _decide(self, rid, minutes):
+        self.now[0] += timedelta(minutes=minutes)            # decisions happen at distinct times
+        self.store.transition(rid, "pending", "approved")
+        self.store.transition(rid, "approved", "running")
+        self.store.transition(rid, "running", "done", result={"ok": True})
+
+    def _assistants(self, board):
+        with board._tx() as db:
+            return {r["client_id"]: (json.loads(r["projects"]), r["can_assign"], r["enabled"])
+                    for r in db.execute("SELECT * FROM assistants")}
+
     def test_board_enrollment_is_requested_then_applied_only_from_approved_requests(self):
         from stynpilot.board import Board
         from stynpilot.service import apply_board_enrollments, _board_after_run
@@ -655,21 +666,19 @@ class RunnerToolTests(unittest.TestCase):
         def invoke(operation, arguments, token="chatgpt"):
             return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
         self.assertFalse(invoke("board.create", {"project": "stynpilot", "title": "x"})["ok"])   # not enrolled yet
-        for token, projects in (("chatgpt", ["deckplay-hq", "stynpilot"]), ("claude", ["stynpilot"])):
+        for minutes, (token, projects) in enumerate((("chatgpt", ["deckplay-hq", "stynpilot"]), ("claude", ["stynpilot"])), 1):
             filed = invoke("board.request-enrollment", {"projects": projects, "can_assign": token == "chatgpt"}, token)
             self.assertTrue(filed["ok"], filed)
-            payload = self.store.payload(filed["result"]["request_id"])
+            rid = filed["result"]["request_id"]
+            payload = self.store.payload(rid)
             self.assertEqual(payload["action"], "board_enroll")
             self.assertFalse(filed["result"]["approved_by_ai"])
-            self.assertEqual(apply_board_enrollments(board, self.store), 0 if token == "chatgpt" else 1)  # pending: not applied
-            self.store.transition(filed["result"]["request_id"], "pending", "approved")
-            self.store.transition(filed["result"]["request_id"], "approved", "running")
-            self.store.transition(filed["result"]["request_id"], "running", "done", result={"ok": True})
-            _board_after_run([board])(payload, filed["result"]["request_id"], {"ok": True})
-        self.assertEqual(apply_board_enrollments(board, self.store), 2)              # replay is idempotent
-        with board._tx() as db:
-            names = {r["client_id"]: (r["name"], r["kind"], r["can_assign"]) for r in db.execute("SELECT * FROM assistants")}
-        self.assertEqual(names, {"chatgpt-connector": ("chatgpt", "chatgpt", 1), "claude-connector": ("claude", "claude", 0)})
+            self.assertEqual(apply_board_enrollments(board, self.store), 0)          # pending: nothing applied
+            self._decide(rid, minutes)
+            _board_after_run([board], self.store)(payload, rid, {"ok": True})
+        self.assertEqual(apply_board_enrollments(board, self.store), 0)              # replay applies nothing again
+        self.assertEqual(self._assistants(board), {"chatgpt-connector": (["deckplay-hq", "stynpilot"], 1, 1),
+                                                   "claude-connector": (["stynpilot"], 0, 1)})
         created = invoke("board.create", {"project": "stynpilot", "title": "Review Dev40",
                                           "assignee_client_id": "claude-connector"})
         self.assertTrue(created["ok"], created)
@@ -681,6 +690,41 @@ class RunnerToolTests(unittest.TestCase):
         self.assertFalse(invoke("board.create", {"project": "stynpilot", "title": "x"}, "readonly")["ok"])
         self.assertEqual(invoke("board.request-enrollment", {"projects": ["Bad Name"]})["error"],
                          "capability_arguments_invalid")
+
+    def test_the_latest_owner_decision_wins_across_restarts_and_revocation_stands(self):
+        from stynpilot.board import Board
+        from stynpilot.service import apply_board_enrollments, _board_after_run
+        for order in ("narrow_first", "broad_first"):
+            with self.subTest(order=order):
+                path = self.tmp / "state" / ("board-%s.sqlite3" % order)
+                board = Board(path)
+                self.server = self.make_server(task_board=board)
+
+                def invoke(arguments):
+                    return self.call("stynpilot_invoke", self.d(operation="board.request-enrollment",
+                                                                arguments=arguments, version=1), "claude")
+                broad = invoke({"projects": ["deckplay-hq", "stynpilot"], "can_assign": True})["result"]["request_id"]
+                narrow = invoke({"projects": ["stynpilot"]})["result"]["request_id"]
+                first, second = (narrow, broad) if order == "narrow_first" else (broad, narrow)
+                self._decide(first, 1)
+                self._decide(second, 1)                                  # decided later = the owner's latest word
+                # the live application ran for the second decision only (e.g. service down for the first)
+                _board_after_run([board], self.store)(self.store.payload(second), second, {"ok": True})
+                for _ in range(2):                                       # two restarts
+                    apply_board_enrollments(Board(path), self.store)
+                latest = (["deckplay-hq", "stynpilot"], 1) if second == broad else (["stynpilot"], 0)
+                self.assertEqual(self._assistants(Board(path))["claude-connector"][:2], latest)
+                Board(path).revoke_assistant("claude-connector")
+                # an approval decided BEFORE the revocation but never applied (service was down) shows up later
+                late = invoke({"projects": ["deckplay-hq"]})["result"]["request_id"]
+                with self.store._tx() as db:
+                    db.execute("UPDATE requests SET decided=?, state='done' WHERE request_id=?",
+                               (self.now[0].timestamp() - 3600, late))
+                for _ in range(2):
+                    apply_board_enrollments(Board(path), self.store)
+                self.assertEqual(self._assistants(Board(path))["claude-connector"], (*latest, 0))   # still revoked
+                with self.store._tx() as db:
+                    db.execute("DELETE FROM requests")                    # independent store per subtest
 
     # -- asking the owner --------------------------------------------------------------------------------
     def test_setup_and_authorization_requests_are_filed_for_the_owner_only(self):

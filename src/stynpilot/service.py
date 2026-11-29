@@ -302,23 +302,25 @@ def _owner_after_approval(get_vault, *, sleep=time.sleep, attempts=20):
     return after
 
 
-def apply_board_enrollments(board, store, payloads=None):
-    """Apply owner-approved task-board identities (idempotent). Bad entries are skipped, never partially applied."""
+def apply_board_enrollments(board, store, decisions=None):
+    """Apply owner-approved task-board identities, each decision at most once and only if newer than what that
+    identity already has (board receipts; review B3). Bad entries are skipped, never partially applied."""
     applied = 0
-    for payload in (store.completed("board_enroll") if payloads is None else payloads):
+    for request_id, decided, payload in (store.completed("board_enroll") if decisions is None else decisions):
         try:
-            board.apply_enrollment(payload["client"], payload["client_name"], payload["client_kind"],
-                                   payload["projects"], can_assign=payload["can_assign"])
-            applied += 1
+            outcome = board.apply_enrollment(payload["client"], payload["client_name"], payload["client_kind"],
+                                             payload["projects"], can_assign=payload["can_assign"],
+                                             request_id=request_id, revision=decided)
+            applied += outcome in ("enrolled", "updated", "unchanged")
         except (KeyError, TypeError, ValueError):
             logging.getLogger("stynpilot.board").warning("approved board enrollment could not be applied")
     return applied
 
 
-def _board_after_run(board_ref):
+def _board_after_run(board_ref, store):
     def after(payload, rid, result):
         if payload.get("action") == "board_enroll" and result.get("ok") and board_ref[0] is not None:
-            apply_board_enrollments(board_ref[0], None, [payload])
+            apply_board_enrollments(board_ref[0], None, [(rid, store.decided(rid), payload)])
         return result
     return after
 
@@ -454,7 +456,7 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
                         authorize={"endpoint": config.authorize_endpoint, "client_id": config.approval_client_id,
                                    "redirect_uri": config.redirect_uri},
                         clock=clock, background=True, before_run=_owner_before_run(state, lambda: service_vault[0], broker.status),
-                        after_run=_board_after_run(board_ref))
+                        after_run=_board_after_run(board_ref, store))
     recovered, waiting = flow.recover(patient=True)        # settle what the installer already knows, BEFORE accepting anything
     service = OwnerService(flow, None, None, recovered, waiting)
     try:

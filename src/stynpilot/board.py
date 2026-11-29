@@ -80,6 +80,9 @@ CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_task_id);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, actor TEXT NOT NULL,
   event TEXT NOT NULL, task_id TEXT, detail TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS events_actor ON events(actor, ts);
+CREATE TABLE IF NOT EXISTS enrollment_receipts(request_id TEXT PRIMARY KEY, client_id TEXT NOT NULL,
+  revision REAL NOT NULL, outcome TEXT NOT NULL, applied_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS enrollment_revisions(client_id TEXT PRIMARY KEY, revision REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS instructions(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, from_client TEXT NOT NULL,
   text TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL, delivered REAL);
 CREATE INDEX IF NOT EXISTS instructions_task ON instructions(task_id, state);
@@ -183,30 +186,52 @@ class Board:
                    1 if can_assign is True else 0, _int(max_open, 1, 20), _int(rate_per_minute, 1, 120), 1)
             with self._tx() as db:
                 db.execute("INSERT INTO assistants VALUES(?,?,?,?,?,?,?,?)", row)
+                self._owner_revision(db, client_id)
                 self._event(db, "owner", "enroll", None, name)
         except (Denied, sqlite3.IntegrityError):
             raise ValueError("Invalid or duplicate assistant") from None
 
-    def apply_enrollment(self, client_id, name, kind, projects, *, can_assign=False):
-        """Owner-approved enrollment (Dev40): add the identity, or update its projects/assign flag. Idempotent, so the
-        owner service can replay every completed approval at start-up. Never re-enables a revoked identity."""
+    def _owner_revision(self, db, client_id):
+        """An owner-side change (console enrollment, revocation) is newer than any approval decided before it."""
+        db.execute("INSERT INTO enrollment_revisions VALUES(?,?) ON CONFLICT(client_id) DO UPDATE SET "
+                   "revision=MAX(revision, excluded.revision)", (client_id, self.clock()))
+
+    def apply_enrollment(self, client_id, name, kind, projects, *, can_assign=False, request_id, revision):
+        """One owner-approved enrollment decision (Dev40, review B3), applied AT MOST ONCE and only if it is newer than
+        everything already decided for that identity. ``revision`` is the owner's decision time from the request
+        store; ``request_id`` is the durable receipt. A replayed, duplicate or older decision changes nothing, so a
+        stale approval can never restore broader projects or assign rights. Never re-enables a revoked identity."""
         projects = sorted({_name(p) for p in projects}) if type(projects) in (list, tuple) else None
         if (type(client_id) is not str or not CLIENT.fullmatch(client_id) or kind not in KINDS
-                or not projects or len(projects) > 16):
-            raise ValueError("Valid client id, kind and one to sixteen projects required")
+                or not projects or len(projects) > 16 or type(request_id) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", request_id) or type(revision) not in (int, float)):
+            raise ValueError("Valid client id, kind, one to sixteen projects and a decision receipt required")
         with self._tx() as db:
-            row = db.execute("SELECT * FROM assistants WHERE client_id=?", (client_id,)).fetchone()
-            if row is None:
-                db.execute("INSERT INTO assistants VALUES(?,?,?,?,?,?,?,?)",
-                           (client_id, _name(name), kind, json.dumps(projects), 1 if can_assign is True else 0, 5, 20, 1))
-                self._event(db, "owner", "enroll", None, name)
-                return "enrolled"
-            if (json.loads(row["projects"]), bool(row["can_assign"])) == (projects, can_assign is True):
-                return "unchanged"
-            db.execute("UPDATE assistants SET projects=?, can_assign=? WHERE client_id=?",
-                       (json.dumps(projects), 1 if can_assign is True else 0, client_id))
-            self._event(db, "owner", "enrollment_changed", None, name)
-            return "updated"
+            if db.execute("SELECT 1 FROM enrollment_receipts WHERE request_id=?", (request_id,)).fetchone():
+                return "already_applied"
+            latest = db.execute("SELECT revision FROM enrollment_revisions WHERE client_id=?", (client_id,)).fetchone()
+            if latest is not None and revision <= latest["revision"]:
+                outcome = "superseded"
+            else:
+                row = db.execute("SELECT * FROM assistants WHERE client_id=?", (client_id,)).fetchone()
+                if row is None:
+                    db.execute("INSERT INTO assistants VALUES(?,?,?,?,?,?,?,?)",
+                               (client_id, _name(name), kind, json.dumps(projects), 1 if can_assign is True else 0,
+                                5, 20, 1))
+                    self._event(db, "owner", "enroll", None, name)
+                    outcome = "enrolled"
+                elif (json.loads(row["projects"]), bool(row["can_assign"])) == (projects, can_assign is True):
+                    outcome = "unchanged"
+                else:
+                    db.execute("UPDATE assistants SET projects=?, can_assign=? WHERE client_id=?",
+                               (json.dumps(projects), 1 if can_assign is True else 0, client_id))
+                    self._event(db, "owner", "enrollment_changed", None, name)
+                    outcome = "updated"
+                db.execute("INSERT INTO enrollment_revisions VALUES(?,?) ON CONFLICT(client_id) DO UPDATE SET "
+                           "revision=excluded.revision", (client_id, revision))
+            db.execute("INSERT INTO enrollment_receipts VALUES(?,?,?,?,?)",
+                       (request_id, client_id, revision, outcome, self.clock()))
+            return outcome
 
     def revoke_assistant(self, client_id):
         """Disable one identity. Its tasks are blocked and their claims released; others are untouched."""
@@ -214,6 +239,7 @@ class Board:
         with self._tx() as db:
             if db.execute("UPDATE assistants SET enabled=0 WHERE client_id=?", (client_id,)).rowcount != 1:
                 raise ValueError("Unknown assistant")
+            self._owner_revision(db, client_id)
             blocked = db.execute("""UPDATE tasks SET state='blocked',lease_id=NULL,lease_deadline=NULL,updated=?
                 WHERE assignee=? AND state IN ('queued','running')""", (now, client_id)).rowcount
             db.execute("UPDATE instructions SET state='void' WHERE from_client=? AND state IN ('pending','delivered')",

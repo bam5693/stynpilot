@@ -1460,6 +1460,16 @@ class Executor:
             return self._archive_call(call, args)
         if call == "mirror_plan":
             return self._mirror_plan(args)
+        if call == "local_ai_process_evidence":
+            # GREEN, read-only, booleans only (Dev42): the owner service names the PID it identified; root checks it is
+            # the owner's Ollama in that unit's cgroup before reading its environment and socket table.
+            from . import ollama_evidence
+            if set(args) != {"pid"} or type(self.owner_uid) is not int:
+                raise ExecutionDenied("local_ai_evidence_invalid")
+            try:
+                return ollama_evidence.evidence(self.owner_uid, args["pid"])
+            except (OSError, ValueError, UnicodeError):
+                raise ExecutionDenied("local_ai_evidence_unavailable") from None
         if call in {"repository_target", "repository_grants", "repository_connect", "repository_probe",
                     "repository_archive_read", "gitlab_service_status", "repository_archive_shares",
                     "repository_archive_unshare", "repository_archive_end_client_shares"}:

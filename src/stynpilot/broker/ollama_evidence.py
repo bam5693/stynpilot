@@ -1,0 +1,77 @@
+"""Installer-side (root) process evidence for the owner's local Ollama service (Dev42, review Dev41 S2).
+
+The sandboxed owner service cannot read another process's environment or socket table. Root can, so this answers the
+two questions the readiness check needs, for ONE exact PID that must be the owner's ``stynpilot-local-ollama`` process
+in that unit's own cgroup, and returns only booleans (never environment values, paths or other processes' data):
+
+- does that process's RUNNING environment hold each required setting exactly once with the exact value?
+- is the only TCP listener on port 11435 (IPv4 or IPv6, any address) a 127.0.0.1 socket held by that process?
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from .. import inference_settlement, local_ai_readiness
+
+PORT_HEX = "%04X" % 11435
+LOOPBACK_HEX = "0100007F"
+MAX_FDS = 4096
+
+
+def _read(path, limit=1 << 20):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        data = os.read(fd, limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise ValueError("too large")
+    return data
+
+
+def _listeners(proc):
+    """(local address hex, inode) of every LISTEN socket on our port, in the process's own network namespace."""
+    found = []
+    for table in ("tcp", "tcp6"):
+        for line in _read(proc / "net" / table).decode("ascii").splitlines()[1:]:
+            fields = line.split()
+            if len(fields) < 10:
+                raise ValueError("socket table")
+            address, port = fields[1].rsplit(":", 1)
+            if port == PORT_HEX and fields[3] == "0A":
+                found.append((table, address, fields[9]))
+    return found
+
+
+def evidence(owner_uid, pid, *, proc_root=Path("/proc")):
+    if type(owner_uid) is not int or owner_uid <= 0 or type(pid) is not int or not 1 < pid < 1 << 22:
+        raise ValueError("invalid")
+    proc = proc_root / str(pid)
+    cgroup = str(inference_settlement.service_cgroup(owner_uid)).removeprefix("/sys/fs/cgroup")
+    if _read(proc / "comm", 128).strip() != b"ollama":
+        return {"process_identified": False}
+    uids = [line.split()[1:] for line in _read(proc / "status").splitlines() if line.startswith(b"Uid:")]
+    if uids != [[str(owner_uid).encode()] * 4] or _read(proc / "cgroup", 4096).strip() != ("0::" + cgroup).encode():
+        return {"process_identified": False}
+    items = _read(proc / "environ").split(b"\0")
+    env = {key.decode().lower(): [i[len(key) + 1:] for i in items if i.startswith(key + b"=")] == [value]
+           for key, value in local_ai_readiness.ENV_REQUIRED.items()}
+    listeners = _listeners(proc)
+    own = set()
+    fds = sorted(os.listdir(proc / "fd"))
+    if len(fds) > MAX_FDS:
+        raise ValueError("too many descriptors")
+    for fd in fds:
+        try:
+            target = os.readlink(proc / "fd" / fd)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            own.add(target[8:-1])
+    listener = (len(listeners) == 1 and listeners[0][0] == "tcp" and listeners[0][1] == LOOPBACK_HEX
+                and listeners[0][2] in own)
+    # Re-check identity last: a restart during sampling must not pass.
+    still = (_read(proc / "comm", 128).strip() == b"ollama"
+             and _read(proc / "cgroup", 4096).strip() == ("0::" + cgroup).encode())
+    return {"process_identified": still, "environment": env, "loopback_listener_owned": listener}

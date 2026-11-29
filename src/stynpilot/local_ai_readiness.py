@@ -96,7 +96,7 @@ def evaluate_limits(values):
                     "tasks_max": tasks}
 
 
-def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.model_catalog):
+def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.model_catalog, evidence=None):
     """Fail closed if any mandatory observation is missing or inconsistent."""
     uid = os.getuid() if uid is None else uid
     report = {"unit": UNIT, "resource_checks_passed": False, "checks": {},
@@ -146,22 +146,32 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
             entries = [item[len(key)+1:] for item in items if item.startswith(key+b"=")]
             checks[key.decode().lower()] = entries == [expected]
         stage = "listener"
-        lines = run(LISTEN).splitlines()
-        fields = lines[0].split() if len(lines) == 1 else []
-        owner_shown = "users:" in lines[0] if len(lines) == 1 else True
-        checks["loopback_listener"] = (
-            len(fields) >= 5 and fields[0] == "LISTEN" and fields[3] == "127.0.0.1:11435"
-            and (re.search(r"\bpid=" + str(pid) + r"\b", lines[0]) is not None if owner_shown else True))
-        # Without permission to see other processes' sockets, ss shows no owner: then this is the ONLY listener on
-        # the port, on loopback, while the identified unit stays active (re-checked below). Reported, not hidden.
-        report["listener_source"] = "process" if owner_shown else "address_only"
+        if report.get("environment_source") == "unit" and evidence is not None:
+            # Dev42: root reads the RUNNING process's environment and socket ownership (booleans only).
+            proof = evidence(pid)
+            if (type(proof) is dict and proof.get("process_identified") is True
+                    and type(proof.get("environment")) is dict
+                    and set(proof["environment"]) == {k.decode().lower() for k in ENV_REQUIRED}):
+                for key, ok in proof["environment"].items():
+                    checks[key] = ok is True
+                checks["loopback_listener"] = proof.get("loopback_listener_owned") is True
+                report["environment_source"] = report["listener_source"] = "installer"
+        lines = run(LISTEN).splitlines() if report.get("listener_source") != "installer" else None
+        if lines is not None:
+            fields = lines[0].split() if len(lines) == 1 else []
+            owner_shown = "users:" in lines[0] if len(lines) == 1 else True
+            checks["loopback_listener"] = (
+                len(fields) >= 5 and fields[0] == "LISTEN" and fields[3] == "127.0.0.1:11435"
+                and (re.search(r"\bpid=" + str(pid) + r"\b", lines[0]) is not None if owner_shown else True))
+            # Without permission to see other processes' sockets, ss shows no owner: reported, never passing.
+            report["listener_source"] = "process" if owner_shown else "address_only"
         # Re-read identity after sampling to reject a restart during observation.
         checks["stable_unit"] = dict(line.split("=", 1) for line in run(SHOW).splitlines()) == info
         # Review S2: the unit's configured Environment is not the running process's, and an address-only listener is
         # not proven to belong to the identified PID. Report them, but never as equivalent proof: inference stays
         # refused until process-level evidence is available (installer-side evidence is planned).
-        checks["process_evidence"] = (report.get("environment_source") == "process"
-                                      and report.get("listener_source") == "process")
+        checks["process_evidence"] = (report.get("environment_source"), report.get("listener_source")) in (
+            ("process", "process"), ("installer", "installer"))
         report["resource_checks_passed"] = all(checks.values())
         if checks["loopback_listener"] and checks["stable_unit"]:
             try:

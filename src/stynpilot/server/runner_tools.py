@@ -320,7 +320,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         reserve=lambda jid: activity_call("inference_claim", jid),
         finish=lambda jid: activity_call("inference_finish", jid),
         worker_lease=inference_worker_lease or inference_fence.worker)
-    readiness_probe = inference_readiness_probe or local_ai_readiness.inspect
+    readiness_probe = inference_readiness_probe or (lambda: local_ai_readiness.inspect(
+        evidence=lambda pid: broker.runner("local_ai_process_evidence", {"pid": pid})))
 
     @server.tool(name="local_ai_readiness", title="Inspect fixed local AI resource controls", annotations=READ_ONLY,
                  description="Read-only bounded evidence for the owner-managed Ollama service. Reports effective cgroup limits, process identity, fixed environment checks, listener and installed model manifest match.")

@@ -109,6 +109,10 @@ def main(src):
     limits = dict(coding, writable=[str(ws / "src"), str(ws / "notes.md")])
     job = jr._start(str(ws), "opencode-run", ("/usr/bin/python3", "-I", "-c", PROBE), limits, 120)
     status = jr.wait(job["job_id"], 120)
+    for _ in range(50):
+        if jr.stopped(job["job_id"]):
+            break
+        time.sleep(0.2)
     out = jr.output(job["job_id"])["text"].strip().splitlines()
     try:
         probe = json.loads(out[-1])
@@ -164,16 +168,25 @@ def main(src):
         checks["still_refused_until_stopped"] = False
     except jobs.JobError:
         checks["still_refused_until_stopped"] = True
-    subprocess.run(["systemctl", "kill", "--signal=SIGKILL", "stynpilot-job-%s.service" % held["job_id"]],
-                   capture_output=True)
+    # The retried cancel (what the dispatcher does on every pass) now really kills the unit.
+    live = jr._live.get(held["job_id"])
+    real_cancel(held["job_id"], live[1] if live else None)
     jr.wait(held["job_id"], 30)
     for _ in range(50):
         if jr.status(held["job_id"])["stopped"]:
             break
         time.sleep(0.2)
     checks["coding_proven_stopped"] = jr.status(held["job_id"])["stopped"] is True
-    after = jr._start(str(ws), "npm-test", ("/bin/true",), {"seconds": 60, "memory_mb": 256, "tasks": 32, "writes": True}, 60)
-    checks["writer_admitted_after_stop"] = jr.wait(after["job_id"], 30)["state"] in ("done", "failed")
+    try:
+        after = jr._start(str(ws), "npm-test", ("/bin/true",),
+                          {"seconds": 60, "memory_mb": 256, "tasks": 32, "writes": True}, 60)
+        checks["writer_admitted_after_stop"] = jr.wait(after["job_id"], 30)["state"] in ("done", "failed")
+    except jobs.JobError as error:
+        checks["writer_admitted_after_stop"] = False
+        evidence["admission_after_stop"] = error.code
+        evidence["units"] = {jid: sh("systemctl", "show", "--property=ActiveState,SubState,Job,ControlGroup",
+                                     "stynpilot-job-%s.service" % jid) for jid in (job["job_id"], held["job_id"])}
+        evidence["stopped"] = {jid: jr.stopped(jid) for jid in (job["job_id"], plain["job_id"], held["job_id"])}
 
     evidence["checks"] = checks
     print(json.dumps(evidence, sort_keys=True, default=str))

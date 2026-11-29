@@ -51,6 +51,14 @@ class WorkspaceNameInput(EmptyInput):
     workspace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+class BrowserTestInput(WorkspaceNameInput):
+    spec_file: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,120}$")
+
+
+class ScreenshotInput(WorkspaceNameInput):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,100}\.png$")
+
+
 class LocalAIContainmentInput(EmptyInput):
     rollback_request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 

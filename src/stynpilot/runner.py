@@ -110,6 +110,7 @@ class Recipe:
     tmp_mb: int = 256                 # size of the private memory-backed /tmp (counts against memory_mb)
     npm_cache: bool = False           # Dev43: this workspace's verified plan cache, bound READ-ONLY; still no network
     coding_worker: bool = False       # Dev43: ONLY via the owner-side coordinator, under the inference claim
+    browser: bool = False             # Dev43: the root-held browser tool bound read-only; loopback of its OWN namespace only
 
 
 _GIT = ("/usr/bin/git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -146,6 +147,13 @@ RECIPES = {r.id: r for r in (
         "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';sys.path.insert(0,'/usr/lib/stynpilot/lib');"
         "from stynpilot.opencode_worker import main;raise SystemExit(main())"), max_extra=1, positional="relpath",
         seconds=1800, memory_mb=2048, tasks=256, coding_worker=True),
+    # Dev43 browser tests (GREEN, no network): the StyNpilot harness opens the project's pages in the root-held,
+    # digest-verified Chromium (desktop + mobile layouts), from a static folder or one npm script serving on the job's
+    # own loopback. Screenshots, console and page errors, failed/blocked requests and step results are written to
+    # stynpilot-browser-results/ in the workspace. Outside requests have no route and are refused by the harness too.
+    Recipe("browser-test", "Browser tests, desktop and mobile (local Chromium, no network)",
+           ("/usr/bin/node", "/usr/lib/stynpilot/lib/stynpilot/browser_harness.mjs"), max_extra=1, positional="relpath",
+           seconds=900, memory_mb=2048, tasks=512, tmp_mb=768, browser=True),
     # Dev41 local database tests (GREEN, no network): a throwaway PostgreSQL cluster in the job's private /tmp, unix
     # socket only (no TCP at all), then ``npm test`` / ``pytest`` with PGHOST/DATABASE_URL pointing at it; gone after.
     Recipe("postgres-npm-test", "npm test with a throwaway PostgreSQL", _PGTEST + ("npm-test",), max_extra=0,
@@ -241,7 +249,7 @@ IO_WRITE_BPS = 64 * 1024 * 1024    # EXACT bytes per second ceiling per disk (sy
 RESOLVER_FILE = "/run/systemd/resolve/stub-resolv.conf"
 
 
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None):
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None, browser=None):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -297,6 +305,17 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
                   "IPAddressDeny=any", "IPAddressAllow=127.0.0.0/8",
                   "BindPaths=%s:/run/stynpilot-inference.sock" % relay,
                   "BindReadOnlyPaths=%s:/run/stynpilot-opencode" % binary]
+    if browser is not None:
+        if (network or coding is not None or type(browser) is not str
+                or not re.fullmatch(r"/var/lib/stynpilot-tools/browser-[0-9.]{1,20}-[0-9.]{1,20}", browser)):
+            raise RunnerError("browser_binds_invalid")
+        props = [p for p in props if not p.startswith("RestrictAddressFamilies=")]
+        props += ["RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",  # the browser's own IPC + its private loopback
+                  "IPAddressDeny=any", "IPAddressAllow=localhost",
+                  # Chromium probes calls outside @system-service (thread priorities); they stay DENIED, but are
+                  # answered with EPERM instead of killing the browser. Nothing more is allowed.
+                  "SystemCallErrorNumber=EPERM",
+                  "BindReadOnlyPaths=%s:/run/stynpilot-browser" % browser]
     if npm_cache is not None:
         if type(npm_cache) is not str or not re.fullmatch(r"/var/lib/stynpilot-npm-plans/[0-9a-f]{64}", npm_cache):
             raise RunnerError("npm_cache_invalid")

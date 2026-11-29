@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import stat
 import time
@@ -161,6 +162,25 @@ class Workspace:
         window = clean[offset:offset + limit]
         return {"text": window, "offset": offset, "next_offset": offset + len(window), "total": len(clean),
                 "sha256": hashlib.sha256(data).hexdigest(), "redactions": found, "note": safefs.UNTRUSTED}
+
+    SCREENSHOTS = "stynpilot-browser-results"
+    _SHOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,100}\.png")
+
+    def read_screenshot(self, name):
+        """One PNG the browser-test recipe wrote (Dev43): only from its results folder, a plain file up to 1 MiB with
+        a real PNG header. Image bytes are shown to the caller as an image, never interpreted."""
+        if type(name) is not str or not self._SHOT.fullmatch(name):
+            raise WorkspaceError("screenshot_name_invalid")
+        parent = self._dir([self.SCREENSHOTS])
+        try:
+            data, _ = self._file_bytes(parent, name)
+        finally:
+            os.close(parent)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 24:
+            raise WorkspaceError("not_a_png")
+        width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+        return {"name": name, "bytes": len(data), "width": width, "height": height,
+                "sha256": hashlib.sha256(data).hexdigest(), "png": data}
 
     # -- writing --------------------------------------------------------------------------------------
     def _put(self, parent, name, data, *, executable=False):

@@ -189,6 +189,15 @@ def render_summary(payload):
                       "deletion, never a forced update; refs that differ from GitHub are left alone for you to decide.",
                       "Refused if GitHub or a mirror changed since this was prepared. CI is skipped on GitLab.", expires]
             return lines
+        if payload.get("action") == "tool_install" and payload.get("name") == "browser":
+            from .tools import CHROMIUM_SHA512, CHROMIUM_VERSION, PLAYWRIGHT_SHA512, PLAYWRIGHT_VERSION
+            return ["Install the browser testing tool on this computer, as asked by %s: Playwright core %s and "
+                    "Chromium %s." % (payload.get("client"), PLAYWRIGHT_VERSION, CHROMIUM_VERSION),
+                    "From the official npm packages only, checked against pinned fingerprints (sha512 %s... and "
+                    "%s...); no install scripts run. Stored by StyNpilot where no AI can change it; it runs only "
+                    "inside the network-less test sandbox and opens only the project's own local pages."
+                    % (PLAYWRIGHT_SHA512[:16], CHROMIUM_SHA512[:16]),
+                    "Nothing else is installed or changed.", expires]
         if payload.get("action") == "tool_install":
             from .tools import OPENCODE_SHA512, OPENCODE_VERSION
             return ["Install OpenCode %s for local AI coding on this computer, as asked by %s." % (

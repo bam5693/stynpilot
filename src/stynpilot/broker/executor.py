@@ -824,7 +824,7 @@ class Executor:
         if action == "board_enroll":
             return self._check_board_payload(payload)
         if action == "tool_install":
-            if (set(payload) != self._RUNNER_KEYS | {"client"} or payload["name"] != "opencode"
+            if (set(payload) != self._RUNNER_KEYS | {"client"} or payload["name"] not in ("opencode", "browser")
                     or payload["owner"] != self.owner or payload["device"] != self.device
                     or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])):
                 raise ExecutionDenied("tool_install_invalid")
@@ -1418,12 +1418,12 @@ class Executor:
         if action == "tool_install":
             from . import tools
             try:
-                done = tools.install_opencode()
+                done = (tools.install_opencode if payload["name"] == "opencode" else tools.install_browser)()
             except (tools.ToolError, OSError) as error:
                 # Publication is one rename at the very end; any failure before it leaves the previous state.
                 return {"ok": False, "action": action, "stopped": getattr(error, "code", "tool_install_failed"),
                         "changed_anything": False}
-            return {"ok": True, "action": action, "tool": "opencode", **done}
+            return {"ok": True, "action": action, "tool": payload["name"], **done}
         if action == "repository_mirror_sync":
             from . import mirror
             from .repo_push import Transport

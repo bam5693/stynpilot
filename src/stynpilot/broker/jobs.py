@@ -473,6 +473,14 @@ class JobRunner:
             if not getattr(self.backend, "enforces_limits", False):
                 raise JobError("coding_worker_needs_the_systemd_sandbox")
             limits["coding"] = self.coding_binds(relay_id)
+        if recipe.browser:
+            from . import tools
+            if not getattr(self.backend, "enforces_limits", False):
+                raise JobError("browser_needs_the_systemd_sandbox")
+            try:
+                limits["browser"] = tools.verified_browser()            # every file re-hashed now, bound read-only
+            except tools.ToolError as error:
+                raise JobError(error.code) from None
         if recipe.npm_cache:
             # Admission: re-snapshot the files NOW and bind only the plan published for exactly these bytes.
             from . import npm_plans

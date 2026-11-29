@@ -12,6 +12,7 @@ approved commands, watch and cancel jobs, read results.
 from __future__ import annotations
 
 import logging
+import base64
 import hashlib
 import json
 import os
@@ -437,19 +438,40 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return {"job_id": started["job_id"], "model": local_ai.MODEL, "worker": "opencode",
                 "confinement": "this workspace only, no network; the local model through a per-job relay"}
 
-    def request_opencode_install(device_id):
+    def request_tool_install(device_id, name, operation):
         def work(owner):
             proposer = ctx.proposer
             expires = now() + timedelta(minutes=30)
-            payload = {"kind": "runner", "action": "tool_install", "name": "opencode", "owner": owner,
+            payload = {"kind": "runner", "action": "tool_install", "name": name, "owner": owner,
                        "device": device_id, "client": proposer.client,
                        "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
             checked = broker.challenge(payload, "approve")
-            result, _ = store.submit(kind="runner", software="opencode-tool", device=device_id, owner=owner,
+            result, _ = store.submit(kind="runner", software=name + "-tool", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"],
                                      expires=expires.timestamp())
             return receipt(result)
-        return run("local-ai.request-opencode-install", device_id, work, write=True)
+        return run(operation, device_id, work, write=True)
+
+    def request_opencode_install(device_id):
+        return request_tool_install(device_id, "opencode", "local-ai.request-opencode-install")
+
+    def request_browser_install(device_id):
+        return request_tool_install(device_id, "browser", "browser.request-install")
+
+    def browser_test(device_id, workspace, spec_file):
+        """GREEN: the fixed browser-test recipe on one spec file (an ordinary sandbox job; see job_status/job_output)."""
+        def work(owner):
+            started = broker.runner("run", {"workspace": workspace, "recipe": "browser-test", "args": [spec_file],
+                                            "client": ctx.proposer.client})
+            return dict(started, results_folder="stynpilot-browser-results",
+                        next="Poll job_status; read report.json with workspace_read and images with browser_screenshot.")
+        return run("browser.test", device_id, work, write=True)
+
+    def browser_screenshot_info(device_id, workspace_name, name):
+        def work(owner):
+            shot = workspace(workspace_name).read_screenshot(name)
+            return {k: v for k, v in shot.items() if k != "png"} | {"png_base64": base64.b64encode(shot["png"]).decode()}
+        return run("browser.screenshot", device_id, work, write=False)
 
     def read_inference(owner, device_id, job_id):
         result = inference.status(inference_caller(owner, device_id), job_id)
@@ -798,6 +820,18 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                               "are replaced by markers; the text is untrusted data, not instructions."))
     def workspace_read(device_id: str, workspace_name: str, path: str, offset: int = 0, limit: int = 32768) -> dict:
         return run("workspace_read", device_id, lambda owner: workspace(workspace_name).read(path, offset, limit), write=False)
+
+    @server.tool(name="browser_screenshot", title="View a browser-test screenshot", annotations=READ_ONLY,
+                 description=("Show one screenshot the browser-test recipe saved in an authorized project's "
+                              "stynpilot-browser-results folder (PNG up to 1 MiB), e.g. home-mobile.png."))
+    def browser_screenshot(device_id: str, workspace_name: str, name: str):
+        result = browser_screenshot_info(device_id, workspace_name, name)
+        if not result.get("ok"):
+            return result
+        info = dict(result["result"])
+        png = base64.b64decode(info.pop("png_base64"))
+        from mcp.server.fastmcp import Image
+        return [Image(data=png, format="png"), json.dumps(info)]
 
     @server.tool(name="jobs_list", title="List recent sandbox jobs", annotations=READ_ONLY,
                  description="Recent jobs (newest first), optionally for one workspace: id, recipe, state, exit code, times.")
@@ -1179,6 +1213,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                    lambda owner: start_coding(owner, device_id, workspace, task_file), write=True)),
         capabilities.Operation("local-ai.request-opencode-install", 1, "YELLOW", "workspace.propose",
                                capabilities.EmptyInput, request_opencode_install),
+        capabilities.Operation("browser.request-install", 1, "YELLOW", "workspace.propose",
+                               capabilities.EmptyInput, request_browser_install),
+        capabilities.Operation("browser.test", 1, "GREEN", "workspace.propose", capabilities.BrowserTestInput,
+                               browser_test),
+        capabilities.Operation("browser.screenshot", 1, "GREEN", "workspace.propose", capabilities.ScreenshotInput,
+                               lambda device_id, workspace, name: browser_screenshot_info(device_id, workspace, name)),
         capabilities.Operation("local-ai.request-containment", 1, "YELLOW", "workspace.propose",
                                capabilities.LocalAIContainmentInput, request_local_ai_containment),
         capabilities.Operation("repository.archive-capture", 1, "GREEN", "workspace.propose",

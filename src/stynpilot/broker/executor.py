@@ -309,7 +309,8 @@ class Executor:
             if root_vault is not None and self._recover_root_rotation(root_vault, rid, kind):
                 continue
             if not os.path.lexists(self.dir / "attention" / ("%s.json" % rid)):
-                self._attention(rid, None, "interrupted_by_restart_or_crash", None)
+                rollback_id = (self.runs.status(rid).get("result") or {}).get("rollback_id")
+                self._attention(rid, rollback_id, "interrupted_by_restart_or_crash", None)
             self.runs.finish(rid, "needs_owner_intervention", {"ok": False, "stopped": "interrupted_by_restart_or_crash",
                                                                "needs_owner_intervention": True})
 
@@ -475,9 +476,11 @@ class Executor:
                     native_packages = payload["steps"][0]["requested"]
                 else:
                     native_packages = list(catalog.entry(payload["software"])["packages"])
+                summary = [line for line in summary if not line.startswith("Backup limits:")]
                 summary += ["Use the computer's native package manager as its owner to review and install this package set.",
                             "Requested packages are %s. Confirm their current sources and changes in the package manager."
                             % ", ".join(native_packages),
+                            "Review any optional recommendations the native package manager adds to the transaction.",
                             "Root package scripts and host configuration changes can have effects beyond package removal. "
                             "Recovery may require a verified system backup."]
                 summary += ["%s %s ships %s. %s" % (name, version, path, impact.affected_component(path))
@@ -2372,8 +2375,8 @@ class Executor:
                 raise ExecutionDenied("plan_invalid_or_expired") from None
             rid = secrets.token_hex(32)
 
-            def dispatch(hashes):
-                self.software_profiles.dispatch(client, state["revision"], rid, content, hashes)
+            def dispatch(hashes, rollback_id):
+                self.software_profiles.dispatch(client, state["revision"], rid, content, hashes, rollback_id)
 
             try:
                 result = self._install_apt(rid, content, routine=dispatch, routine_updates=state["grant"]["updates"] == 1)
@@ -2614,6 +2617,8 @@ class Executor:
             shutil.rmtree(cache, ignore_errors=True)
 
     def _install_apt(self, rid, content, *, routine=None, routine_updates=False, reviewed_hashes=None):
+        if not apt.audit_clean(self.run):
+            raise ExecutionDenied("package_database_requires_owner_repair")
         wanted = {p["name"]: p["version"] for step in content["steps"] for p in step["packages"]}
         pins = sorted(wanted.items())
         before = apt.state(self.run)
@@ -2636,7 +2641,7 @@ class Executor:
             raise ExecutionDenied("blocked_package:package_touches_login_or_boot_files")
         try:
             would, removals, chosen = apt.simulate_install(apt._pins(pins), self.run, cache=cache, no_download=True,
-                                                           with_origins=True)
+                                                           with_origins=True, only_configure_planned=True)
         except RuntimeError:
             raise ExecutionDenied("approved_version_no_longer_available") from None
         if any(not apt.origins_trusted(chosen.get(n)) for n in would):
@@ -2652,7 +2657,9 @@ class Executor:
             try:
                 if upgraded:
                     self._check_routine_rollback(rollback_id, manifest)
-                routine(hashes)
+                if not apt.audit_clean(self.run):
+                    raise ExecutionDenied("package_database_requires_owner_repair")
+                routine(hashes, rollback_id)
             except Exception:
                 shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
                 raise
@@ -2677,11 +2684,8 @@ class Executor:
         if not apt.install(pins, self.run, cache=cache, no_download=True):
             return self._recover(rid, rollback_id, manifest, before, "install_failed")
         after = apt.state(self.run)
-        diff = self._diff(before, after)
-        if diff != expected:
-            return self._recover(rid, rollback_id, manifest, before, "transaction_differed_from_plan",
-                                 extra_added=sorted(n for n, v in diff.items()
-                                                    if v is not None and before.get(n) is None and n not in wanted))
+        if self._diff(before, after) != expected or not apt.audit_clean(self.run):
+            return self._recover(rid, rollback_id, manifest, before, "transaction_differed_from_plan")
         manifest["after"] = {n: after.get(n) for n in wanted}
         self._write_manifest(rollback_id, manifest)
         self.ledger.record(rollback_id=rollback_id, software=content["software"], owner=self.owner,
@@ -2691,19 +2695,21 @@ class Executor:
                 "rollback_id": rollback_id, "backup_verified": True, "backup_scope": BACKUP_SCOPE, "limits": LIMITS,
                 "backup": {"saved_package_files": len(manifest["debs"]), "saved_settings_files": len(manifest["files"])}}
 
-    def _recover(self, rid, rollback_id, manifest, before, reason, extra_added=()):
+    def _recover(self, rid, rollback_id, manifest, before, reason):
         """Put the machine back from the backup. If we can't PROVE it is back, record that durably."""
         left, detail = None, None
         try:
             try:
-                if not extra_added:                               # find packages that appeared that we didn't plan
-                    now = apt.state(self.run)
-                    extra_added = sorted(n for n, v in now.items() if before.get(n) is None and n not in manifest["before"])
-            except Exception:
-                extra_added = ()
-            restored = self._restore(manifest, extra_added=extra_added)
+                now = apt.state(self.run)
+            except RuntimeError:
+                now = None  # Restore can still inspect the exact affected package set separately.
+            if now is not None:
+                outside = self._diff(before, now).keys() - manifest["before"].keys()
+                if outside:
+                    detail = "unattributed_package_changes: %s" % ", ".join(sorted(outside))
+            restored = self._restore(manifest)
             left = self._diff(before, apt.state(self.run))
-            if not restored and not left:
+            if not left and (not restored or not apt.audit_clean(self.run)):
                 # Package versions match but a settings file or an auto/manual mark did not come back.
                 detail = "settings_or_marks_not_restored"
                 left = None
@@ -2779,17 +2785,23 @@ class Executor:
             raise ExecutionDenied("backup_damaged") from None
         return manifest
 
-    def _restore(self, manifest, extra_added=()):
+    def _restore(self, manifest):
         """Put the affected packages, settings files and marks back. True if dpkg agrees afterwards."""
         root = self.dir / "snapshots" / manifest["rollback_id"]
         before = manifest["before"]
         current = apt.installed_versions(sorted(before), self.run)
-        added = sorted({n for n, v in before.items() if v is None and current[n] is not None} | set(extra_added))
+        added = sorted(n for n, v in before.items() if v is None and current[n] is not None)
         ok = True
         if added:
+            if set(apt.simulate_remove(added, self.run)) != set(added):
+                return False
             ok = apt.remove(added, self.run) and ok
         olds = sorted((n, item["version"]) for n, item in manifest["debs"].items())
         if olds:
+            would, removals = apt.simulate_install(apt._pins(olds), self.run, cache=root / "debs", no_download=True,
+                                                   allow_downgrades=True)
+            if removals or would != {name: version for name, version in olds if current[name] != version}:
+                return False
             ok = apt.install(olds, self.run, cache=root / "debs", no_download=True, allow_downgrades=True) and ok
         for path, item in manifest["files"].items():
             target = self.file_root / path.lstrip("/")

@@ -83,7 +83,7 @@ def parse_transaction(out):
 
 
 def simulate_install(names_or_pins, run=real_run, *, cache=None, no_download=False, allow_downgrades=False,
-                     with_origins=False):
+                     with_origins=False, only_configure_planned=False):
     argv = ["apt-get", "-s", "-q", "-y", "--no-install-recommends", *SAFE_OPTS, *_cache_opts(cache)]
     if no_download:
         argv.append("--no-download")
@@ -93,7 +93,15 @@ def simulate_install(names_or_pins, run=real_run, *, cache=None, no_download=Fal
     if code != 0:
         raise RuntimeError("apt_simulation_failed")
     installs, _, removals, origins = parse_transaction(out)
+    if only_configure_planned and any(line.split()[1] not in installs for line in out.splitlines()
+                                      if line.startswith("Conf ") and len(line.split()) > 1):
+        raise RuntimeError("apt_simulation_would_configure_unplanned_packages")
     return (installs, removals, origins) if with_origins else (installs, removals)
+
+
+def audit_clean(run=real_run):
+    code, out = run(["dpkg", "--audit"])
+    return code == 0 and not out.strip()
 
 
 def simulate_remove(names, run=real_run):

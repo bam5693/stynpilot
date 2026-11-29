@@ -22,21 +22,29 @@ _OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 
 def _qualification_file(name):
-    return name == CLAIMED_PATHS_CHECK or name.startswith("src/stynpilot/") and name.endswith((".py", ".mjs"))
+    return (name == CLAIMED_PATHS_CHECK or name.startswith("src/stynpilot/")
+            and "__pycache__" not in name.split("/") and not name.endswith(".pyc"))
 
 
 def _file_set_digest(files):
     digest = hashlib.sha256()
-    for name, data in sorted(files.items()):
-        digest.update(name.encode("utf-8") + b"\x00" + data)
+    for name, (executable, data) in sorted(files.items()):
+        digest.update(name.encode("utf-8") + b"\x00" + bytes([executable]) + data)
     return digest.hexdigest()
 
 
 def qualification_build_digest(root):
     """Fingerprint the packaged code and the exact confinement check shipped by this build."""
     candidates = [root / CLAIMED_PATHS_CHECK, *(root / "src/stynpilot").rglob("*")]
-    return _file_set_digest({p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).digest()
-                             for p in candidates if p.is_file() and _qualification_file(p.relative_to(root).as_posix())})
+    files = {}
+    for path in candidates:
+        if not _qualification_file(path.relative_to(root).as_posix()) or path.is_dir():
+            continue
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise LabError("lab_source_member_invalid")
+        files[path.relative_to(root).as_posix()] = (bool(info.st_mode & 0o111), hashlib.sha256(path.read_bytes()).digest())
+    return _file_set_digest(files)
 
 
 def qualification_archive_digest(archive):
@@ -46,12 +54,12 @@ def qualification_archive_digest(archive):
         for index, member in enumerate(source):
             if index >= MAX_ENTRIES:
                 raise LabError("lab_source_member_limit")
-            if not _qualification_file(member.name):
+            if not _qualification_file(member.name) or member.isdir():
                 continue
             if member.name in files or not member.isfile() or not 0 <= member.size <= MAX_FILE:
                 raise LabError("lab_source_member_invalid")
             with source.extractfile(member) as contents:
-                files[member.name] = hashlib.sha256(contents.read()).digest()
+                files[member.name] = (bool(member.mode & 0o111), hashlib.sha256(contents.read()).digest())
     if CLAIMED_PATHS_CHECK not in files:
         raise LabError("lab_guest_check_missing")
     return _file_set_digest(files)

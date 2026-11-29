@@ -69,6 +69,8 @@ class FakeMachine:
     def __call__(self, argv):
         self.commands.append(list(argv))
         tool = argv[0]
+        if argv == ["dpkg", "--audit"]:
+            return 0, ""
         if tool == "dpkg-query":
             if "--" in argv and "${Conffiles}\\n" in argv:
                 name = argv[argv.index("--") + 1]

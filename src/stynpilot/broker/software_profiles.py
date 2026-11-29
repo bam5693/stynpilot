@@ -117,7 +117,7 @@ class Profiles:
                                       "state": row["state"], "result": json.loads(row["result"]) if row["result"] else None}
                                      for row in rows]}
 
-    def dispatch(self, client, revision, operation, plan, hashes):
+    def dispatch(self, client, revision, operation, plan, hashes, rollback_id):
         """Linearize admission against grant changes and journal before the package manager runs."""
         with self.runs._tx() as db:
             state, grant = self._read(db, client)
@@ -128,8 +128,9 @@ class Profiles:
                                 (client, now - 86400)).fetchone()
             if count >= MAX_REQUESTS_PER_DAY:
                 raise ProfileError("software_profile_daily_limit")
-            db.execute("INSERT INTO runs (request_id,proof,kind,state,started) VALUES (?,?,?,?,?)",
-                       (operation, "software-profile:" + operation, ACTION, "running", now))
+            db.execute("INSERT INTO runs (request_id,proof,kind,state,started,result) VALUES (?,?,?,?,?,?)",
+                       (operation, "software-profile:" + operation, ACTION, "running", now,
+                        json.dumps({"rollback_id": rollback_id})))
             packages = [{**package, "sha256": hashes[package["name"]]} for package in plan["steps"][0]["packages"]]
             db.execute("INSERT INTO software_transactions VALUES (?,?,?,?,?)",
                        (operation, client, grant["approval"], now, json.dumps(packages, sort_keys=True)))

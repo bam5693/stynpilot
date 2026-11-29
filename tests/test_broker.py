@@ -464,13 +464,14 @@ class BrokerTests(unittest.TestCase):
         self.denied("catalog_resolution_failed", self.executor.install, payload, token, challenge)
         self.assertEqual(self.machine.changes(), [])
 
-    def test_extra_change_during_install_is_caught_and_undone(self):
+    def test_extra_change_during_install_is_reported_and_preserved(self):
         payload = self.plan()
         self.machine.extra_on_install = {"sneaky": "1.0"}
         result = self.install(payload)
         self.assertEqual((result["ok"], result["stopped"], result["restored_from_backup"]),
-                         (False, "transaction_differed_from_plan", True))
-        self.assertEqual(self.machine.installed, {"bash": "5.2"})
+                         (False, "transaction_differed_from_plan", False))
+        self.assertTrue(result["needs_owner_intervention"])
+        self.assertEqual(self.machine.installed, {"bash": "5.2", "sneaky": "1.0"})
 
     def test_an_unrelated_package_changed_during_the_install_is_reported_not_claimed_restored(self):
         payload = self.plan()

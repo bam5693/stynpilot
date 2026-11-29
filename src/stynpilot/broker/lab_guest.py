@@ -263,6 +263,7 @@ runcmd:
     trap 'systemctl poweroff --no-block' EXIT
     test "$(cat /sys/class/dmi/id/product_name)" = STYNPILOT-DISPOSABLE || exit 1
     test "$(ls /sys/class/net)" = lo || exit 1
+    systemctl mask --runtime --now serial-getty@ttyS0.service || exit 1
     mkdir -p /mnt/stynpilot-lab /root/candidate
     mount -o ro,nosuid,nodev,noexec /dev/sr1 /mnt/stynpilot-lab || exit 1
     cd /mnt/stynpilot-lab
@@ -277,7 +278,10 @@ runcmd:
     for tool in setfacl systemd-run python3; do
       command -v "$tool" >/dev/null || {{ echo "STYNPILOT_GUEST_MISSING $tool" >/dev/ttyS0; exit 1; }}
     done
-    /usr/bin/python3 -I /root/candidate/tools/dev/claimed_paths_check.py /root/candidate/src >/dev/ttyS0 2>&1
+    check_status=0
+    /usr/bin/python3 -I /root/candidate/tools/dev/claimed_paths_check.py /root/candidate/src >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
+    cat /root/stynpilot-guest-check.log >/dev/ttyS0 || exit 1
+    exit "$check_status"
 """
 
 

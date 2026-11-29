@@ -837,6 +837,40 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.runner("repository_archive_unshare", {"client": client, "archive": match[0], "recipient": peer})
         return run("repository.archive-unshare", device_id, work, write=True)
 
+    def request_batch(device_id, request_ids, resume_request_id):
+        """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
+        from ..broker import batch as batching
+
+        def work(owner):
+            proposer = ctx.proposer
+            if (request_ids is None) == (resume_request_id is None) or (
+                    request_ids is not None and len(set(request_ids)) != len(request_ids)):
+                raise RequestError("batch_invalid")
+            if resume_request_id is not None:
+                old = store.status(resume_request_id, owner=owner, device=device_id, client=proposer.client)
+                prior = store.payload(resume_request_id)
+                if prior.get("action") != batching.ACTION or old["state"] not in ("failed", "expired", "superseded"):
+                    raise RequestError("batch_not_resumable")
+                steps, replaced = prior["operations"], []
+            else:
+                steps, replaced = [], list(request_ids)
+                for rid in replaced:
+                    row = store.status(rid, owner=owner, device=device_id, client=proposer.client)
+                    single = store.payload(rid)
+                    if row["state"] != "pending" or single.get("kind") != "runner":
+                        raise RequestError("batch_request_not_replaceable")
+                    steps.append({key: value for key, value in single.items() if key != "expires_at"})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": batching.ACTION, "name": "batch", "owner": owner, "device": device_id,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ"), "operations": steps, "supersedes": replaced}
+            # The installer validates every step now, exactly as if each were filed alone, and writes the summary the
+            # owner will read; nothing is filed if any step would be refused.
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit_batch(device=device_id, owner=owner, proposer=proposer, payload=payload,
+                                           summary=checked["summary"], expires=expires.timestamp())
+            return receipt(result)
+        return run("approvals.request-batch", device_id, work, write=True)
+
     # Treat these as public API contracts. New operations extend discovery
     # without changing either tool signature or exposing the registered MCP tool table.
     operations = (
@@ -860,6 +894,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayCredentialPurpose, deckplay_credential_status),
         capabilities.Operation("repository.request-deckplay-credential", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayCredentialRequest, request_deckplay_credential),
+        capabilities.Operation("approvals.request-batch", 1, "YELLOW", "workspace.propose",
+                               capabilities.BatchRequest, request_batch),
         *((capabilities.Operation("repository.request-archive-share", 1, "YELLOW", "workspace.propose",
                                   capabilities.ArchiveShareRequest, request_archive_share),
            capabilities.Operation("repository.archive-shares", 1, "GREEN", "workspace.propose",

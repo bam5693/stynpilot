@@ -123,6 +123,8 @@ class ApprovalFlow:
             required = "repository_access_requires_passkey"
         if payload.get("action") in gitlab_service.ACTIONS:
             required = "repository_access_requires_passkey"
+        if payload.get("action") == "batch":
+            required = "batch_requires_passkey"
         with self._lock:
             self._sweep()
             if len(self._views) >= MAX_VIEWS:

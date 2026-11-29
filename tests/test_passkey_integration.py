@@ -690,6 +690,108 @@ class PasskeyAdministration(unittest.TestCase, Enrolling):
                     {"client": "claude-connector", "repository": "fixture", "profile": profile, "source": source,
                      "archive": payload["manifest_sha256"]})                          # half a share binding is malformed
 
+    def batch_of(self, steps, minutes=20):
+        return {"kind": "runner", "action": "batch", "name": "batch", "owner": OWNER, "device": DEVICE,
+                "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60 * minutes)),
+                "operations": steps, "supersedes": []}
+
+    def share_steps(self, payload, recipients):
+        base = {k: v for k, v in payload.items() if k != "expires_at"}
+        return [{**base, "recipient": r} for r in recipients]
+
+    def approve_batch(self, phone, batch):
+        challenge = self.executor.challenge(batch, "approve")["challenge"]
+        return self.executor.runner_admin(batch, proof_for(phone, batch, challenge), challenge)
+
+    def test_one_passkey_approval_runs_every_listed_step_once(self):
+        phone = self.enroll(self.pk)
+        repos, payload = self.share_fixture()
+        batch = self.batch_of(self.share_steps(payload, ["claude-connector", "local-worker", "codex-connector"]))
+        summary = self.executor.challenge(batch, "approve")["summary"]
+        self.assertIn("exactly these 3 steps", summary[0])
+        self.assertEqual([line[:3] for line in summary if line[:1].isdigit()], ["1. ", "2. ", "3. "])
+        self.assertTrue(any("claude-connector" in line for line in summary) and any("codex-connector" in line for line in summary))
+        challenge = self.executor.challenge(batch, "approve")["challenge"]
+        self.denied("batch_requires_passkey", self.executor.runner_admin, batch, self.proof(batch, challenge), challenge)
+        self.assertEqual(repos.shares_of("chatgpt-connector"), {"shares": []})
+        result = self.approve_batch(phone, batch)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([(row["step"], row["state"]) for row in result["steps"]], [(1, "done"), (2, "done"), (3, "done")])
+        self.assertEqual((result["completed"], result["total"]), (3, 3))
+        self.assertEqual(len(repos.shares_of("chatgpt-connector")["shares"]), 3)
+        # the same manifest again (fresh expiry): nothing left to do, so nothing to approve
+        self.denied("batch_already_complete", self.executor.challenge, self.batch_of(batch["operations"], 15), "approve")
+        self.denied("batch_decision_unavailable", self.executor.challenge, batch, "approve")
+
+    def test_every_step_is_validated_before_the_owner_is_asked(self):
+        _, payload = self.share_fixture()
+        steps = self.share_steps(payload, ["claude-connector", "local-worker"])
+        for bad, code in (([steps[0]], "batch_size_invalid"), (steps * 5, "batch_size_invalid"),
+                          ([steps[0], steps[0]], "batch_duplicate_step"),
+                          ([steps[0], {**steps[1], "days": 31}], "repository_grant_invalid"),
+                          ([steps[0], {**steps[1], "recipient": "chatgpt-connector"}], "repository_grant_invalid"),
+                          ([steps[0], {**steps[1], "expires_at": payload["expires_at"]}], "batch_step_not_allowed"),
+                          ([steps[0], {**steps[1], "action": "deckplay_checkout"}], "batch_step_not_allowed"),
+                          ([steps[0], {**steps[1], "action": "repository_credential_install"}], "batch_step_not_allowed"),
+                          ([steps[0], self.batch_of(steps)], "batch_step_not_allowed"),
+                          ([steps[0], {**steps[1], "owner": "acct_" + "b" * 40}], "batch_step_not_allowed")):
+            with self.subTest(code=code):
+                self.denied(code, self.executor.challenge, self.batch_of(bad), "approve")
+        self.denied("plan_invalid_or_expired", self.executor.challenge, self.batch_of(steps, 90), "approve")
+        self.denied("batch_invalid", self.executor.challenge, {**self.batch_of(steps), "extra": 1}, "approve")
+        self.denied("batch_invalid", self.executor.challenge, {**self.batch_of(steps), "supersedes": ["nope"]}, "approve")
+
+    def test_a_failed_step_stops_the_batch_and_the_same_manifest_resumes_without_repeating(self):
+        from unittest.mock import patch
+        from stynpilot.broker import repository_auth as auth
+        phone = self.enroll(self.pk)
+        repos, payload = self.share_fixture()
+        steps = self.share_steps(payload, ["claude-connector", "local-worker", "codex-connector"])
+        real, calls = repos.share, []
+
+        def flaky(*args):
+            calls.append(args[1])
+            if args[1] == "local-worker" and calls.count("local-worker") == 1:
+                raise auth.AuthorizationError("repository_authorization_busy")
+            return real(*args)
+        with patch.object(repos, "share", side_effect=flaky):
+            first = self.approve_batch(phone, self.batch_of(steps))
+            self.assertFalse(first["ok"])
+            self.assertEqual(first["stopped"], "repository_authorization_busy")
+            self.assertTrue(first["resumable"])
+            self.assertEqual([row["state"] for row in first["steps"]], ["done", "failed", "not_run"])
+            self.assertEqual(calls, ["claude-connector", "local-worker"])
+            again = self.approve_batch(phone, self.batch_of(steps, 15))        # owner taps once more
+        self.assertTrue(again["ok"], again)
+        self.assertEqual([row["state"] for row in again["steps"]], ["already_done", "done", "done"])
+        self.assertEqual(calls, ["claude-connector", "local-worker", "local-worker", "codex-connector"])
+
+    def test_a_step_interrupted_mid_run_is_never_retried_automatically(self):
+        from unittest.mock import patch
+        phone = self.enroll(self.pk)
+        _, payload = self.share_fixture()
+        steps = self.share_steps(payload, ["claude-connector", "local-worker"])
+
+        class Crash(BaseException):
+            pass
+        with patch.object(self.executor, "_runner_do", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.approve_batch(phone, self.batch_of(steps))
+        self.denied("batch_step_outcome_unverified", self.executor.challenge, self.batch_of(steps, 15), "approve")
+
+    def test_a_step_that_became_invalid_after_approval_is_refused_and_stops_the_batch(self):
+        phone = self.enroll(self.pk)
+        repos, payload = self.share_fixture()
+        batch = self.batch_of(self.share_steps(payload, ["claude-connector", "local-worker"]))
+        challenge = self.executor.challenge(batch, "approve")["challenge"]
+        repos.apply("repository_revoke", "chatgpt-connector", "fixture", [], 0, "f" * 64)   # sharer loses access meanwhile
+        result = self.executor.runner_admin(batch, proof_for(phone, batch, challenge), challenge)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stopped"], "repository_grant_unavailable")
+        self.assertEqual([row["state"] for row in result["steps"]], ["failed", "not_run"])
+        self.assertEqual(result["completed"], 0)
+        self.assertEqual(repos.shares_of("chatgpt-connector"), {"shares": []})
+
     def test_every_approval_path_goes_through_the_one_gate(self):
         """Install, rollback, upgrade, runner, passkey and deny each call ``_decide`` and nothing else checks owner proof."""
         import inspect

@@ -74,6 +74,9 @@ def repository_credential_nonce(nonce, digest):
 
 def render_summary(payload):
     """Plain-English text of an install or rollback payload, produced by the root installer itself."""
+    if payload.get("kind") == "runner" and payload.get("action") == "batch":
+        from .batch import summary as batch_summary
+        return batch_summary(payload, render_summary)
     if payload.get("kind") == "release":
         i = payload.get("intent") or {}
         lines = ["Publish and install a new StyNpilot release, version %s, in ONE approval." % str(i.get("version")),

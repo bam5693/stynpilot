@@ -59,7 +59,7 @@ from .. import backup, release, vault
 from . import apt
 from .. import runner as runner_policy
 from .jobs import JobError
-from . import archive_jobs, gitlab_service, lab, repository_auth
+from . import archive_jobs, batch, gitlab_service, lab, repository_auth
 from .selftest import clean_diagnostics
 from .passkeys import PasskeyError
 from .release_authority import AuthorityError, _write_private
@@ -92,6 +92,9 @@ class Runs:
             db.execute("""CREATE TABLE IF NOT EXISTS runs (
                 request_id TEXT PRIMARY KEY, proof TEXT UNIQUE NOT NULL, kind TEXT NOT NULL,
                 state TEXT NOT NULL, result TEXT, started REAL NOT NULL, finished REAL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS batch_steps (
+                manifest TEXT NOT NULL, step INTEGER NOT NULL, batch TEXT NOT NULL, state TEXT NOT NULL,
+                result TEXT, started REAL NOT NULL, finished REAL, PRIMARY KEY (manifest, step))""")
             db.execute("""CREATE TABLE IF NOT EXISTS challenges (
                 challenge TEXT PRIMARY KEY, request_id TEXT NOT NULL, decision TEXT NOT NULL,
                 expires REAL NOT NULL, used REAL)""")
@@ -171,6 +174,26 @@ class Runs:
                 if result.get("action") == "rotate_key" and result.get("side") == "root" and result.get("rotation") == "in_progress":
                     out.append(row["request_id"])
             return out
+
+    def batch_step(self, manifest, step):
+        with self._tx() as db:
+            row = db.execute("SELECT state, result FROM batch_steps WHERE manifest=? AND step=?", (manifest, step)).fetchone()
+        return {"state": "not_started"} if row is None else {"state": row["state"],
+                                                             "result": json.loads(row["result"]) if row["result"] else None}
+
+    def batch_step_start(self, manifest, step, batch):
+        """Record that a step is about to run (so a crash leaves it 'running', i.e. outcome unknown)."""
+        with self._tx() as db:
+            row = db.execute("SELECT state FROM batch_steps WHERE manifest=? AND step=?", (manifest, step)).fetchone()
+            if row is not None and row["state"] != "failed":
+                raise ExecutionDenied("batch_step_not_rerunnable")
+            db.execute("INSERT OR REPLACE INTO batch_steps (manifest,step,batch,state,started) VALUES (?,?,?,?,?)",
+                       (manifest, step, batch, "running", self.clock()))
+
+    def batch_step_finish(self, manifest, step, state, result):
+        with self._tx() as db:
+            db.execute("UPDATE batch_steps SET state=?, result=?, finished=? WHERE manifest=? AND step=?",
+                       (state, json.dumps(result, sort_keys=True), self.clock(), manifest, step))
 
     def running_operations(self):
         with self._tx() as db:
@@ -473,6 +496,8 @@ class Executor:
                 raise ExecutionDenied("workspace_access_requires_passkey")
             if payload.get("action") in repository_auth.ACTIONS | gitlab_service.ACTIONS | {repository_auth.SHARE}:
                 raise ExecutionDenied("repository_access_requires_passkey")
+            if payload.get("action") == batch.ACTION:
+                raise ExecutionDenied("batch_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
         return rid
@@ -752,6 +777,8 @@ class Executor:
             return self._check_repository_payload(payload)
         if action == repository_auth.SHARE:
             return self._check_share_payload(payload)
+        if action == batch.ACTION:
+            return self._check_batch_payload(payload)
         lab_request = action == "lab_enroll"
         if self.jobs is None and not lab_request:
             raise ExecutionDenied("runner_not_available")
@@ -891,6 +918,34 @@ class Executor:
             raise ExecutionDenied("repository_grant_decision_unavailable")
         return payload
 
+    def _check_batch_payload(self, payload):
+        """Every pending step must pass its own single-request validation now; finished steps are skipped."""
+        try:
+            steps = batch.check_shape(payload, self.owner, self.device)
+        except batch.BatchError as error:
+            raise ExecutionDenied(error.code) from None
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("batch_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("batch_decision_unavailable")      # one approval decides one batch request, once
+        manifest = batch.manifest_digest(steps)
+        pending = 0
+        for index, step in enumerate(steps):
+            state = self.runs.batch_step(manifest, index)["state"]
+            if state == "done":
+                continue
+            if state == "running":
+                raise ExecutionDenied("batch_step_outcome_unverified")
+            self._check_payload(batch.step_payload(step, payload["expires_at"]))
+            pending += 1
+        if pending == 0:
+            raise ExecutionDenied("batch_already_complete")
+        return payload
+
     _SHARE_KEYS = frozenset({"client", "recipient", "repository", "archive_id", "manifest_sha256", "days", "origin",
                              "authorization_profile"})
 
@@ -929,6 +984,8 @@ class Executor:
             if self.inference_settlement_fence is None:
                 raise ExecutionDenied("inference_fence_unavailable")
             fence = self.inference_settlement_fence()
+        if type(payload) is dict and payload.get("action") == batch.ACTION:
+            return self._batch_admin(payload, proof_token, challenge)
         try:
             with fence:
                 self._check_payload(payload)
@@ -950,6 +1007,56 @@ class Executor:
                 state = "needs_owner_intervention" if result.get("needs_owner_intervention") else "done" if result.get("ok") else "failed"
                 self._record_result(rid, state, result)
                 return result
+        except managed_activity.ActivityError as error:
+            raise ExecutionDenied(error.code) from None
+
+    _STEP_FAILURES = (JobError, runner_policy.RunnerError, managed_activity.ActivityError, lab.LabError,
+                      repository_auth.AuthorizationError)
+
+    def _batch_admin(self, payload, proof_token, challenge):
+        """One passkey approval, then each step in order: re-validated, recorded, run, recorded. Stops at the first
+        failure; a re-approval of the same manifest resumes after the last finished step."""
+        try:
+            self._check_payload(payload)
+            steps = payload["operations"]
+            self._no_other_change(repository_action=batch.touches_repositories(steps))
+            rid = self._decide(payload, proof_token, challenge, "approve", "runner")
+            manifest, results, stopped = batch.manifest_digest(steps), [], None
+            for index, step in enumerate(steps):
+                single = batch.step_payload(step, payload["expires_at"])
+                if stopped is not None:
+                    results.append({"step": index + 1, "action": step["action"], "state": "not_run"})
+                    continue
+                if self.runs.batch_step(manifest, index)["state"] == "done":
+                    results.append({"step": index + 1, "action": step["action"], "state": "already_done"})
+                    continue
+                try:
+                    self._check_payload(single)              # the state may have changed since the owner approved
+                except ExecutionDenied as refused:
+                    stopped = refused.code
+                    results.append({"step": index + 1, "action": step["action"], "state": "refused", "stopped": refused.code})
+                    continue
+                self.runs.batch_step_start(manifest, index, rid)
+                try:
+                    result = self._runner_do(single)
+                except self._STEP_FAILURES as error:
+                    result = {"ok": False, "stopped": error.code, "changed_anything": None, "action": step["action"]}
+                except Exception as error:
+                    result = {"ok": False, "stopped": "unexpected_%s" % type(error).__name__, "changed_anything": None,
+                              "action": step["action"]}
+                public = batch.public_result(result)
+                state = "done" if result.get("ok") else "failed"
+                self.runs.batch_step_finish(manifest, index, state, public)
+                results.append({"step": index + 1, "action": step["action"], "state": state, "result": public})
+                if state != "done":
+                    stopped = public.get("stopped") or "batch_step_failed"
+            done = sum(1 for row in results if row["state"] in ("done", "already_done"))
+            outcome = {"ok": stopped is None, "action": batch.ACTION, "steps": results, "completed": done,
+                       "total": len(steps), "manifest_sha256": manifest}
+            if stopped is not None:
+                outcome.update(stopped=stopped, resumable=True, changed_anything=done > 0 or None)
+            self._record_result(rid, "done" if stopped is None else "failed", outcome)
+            return outcome
         except managed_activity.ActivityError as error:
             raise ExecutionDenied(error.code) from None
 

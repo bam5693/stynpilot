@@ -72,6 +72,13 @@ class FakeBroker:
     def __init__(self):
         self.calls, self.enabled, self.gate, self.workspaces, self.fail = [], False, False, [], None
 
+    def challenge(self, payload, decision):
+        # the installer validates the batch and writes the owner's summary; tests can make it refuse
+        self.calls.append(("challenge", {"action": payload.get("action"), "decision": decision}))
+        if getattr(self, "refuse_challenge", None):
+            raise Refused(self.refuse_challenge)
+        return {"summary": render_summary(payload), "challenge": "c" * 64}
+
     def runner(self, call, args=None):
         self.calls.append((call, dict(args or {})))
         if self.fail:
@@ -330,6 +337,69 @@ class RunnerToolTests(unittest.TestCase):
                          "archive_share_not_found")
         self.assertFalse(invoke("repository.archive-unshare", {"archive_id": manifest[:32], "recipient": "claude"},
                                 "readonly")["ok"])
+
+    def test_batch_groups_own_pending_requests_into_one_owner_approval(self):
+        self.server, manifest = self.share_server()
+
+        def invoke(operation, arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        rids = [invoke("repository.request-archive-share", {"archive_id": manifest[:32], "recipient": r, "days": d})
+                ["result"]["request_id"] for r, d in (("claude", 7), ("claude", 3))]
+        self.assertEqual(len(set(rids)), 2)
+        ops = {op["name"]: op for op in self.call("stynpilot_capabilities", self.d(), "readonly")["result"]["operations"]}
+        self.assertEqual(ops["approvals.request-batch"]["permission"], "YELLOW")
+        filed = invoke("approvals.request-batch", {"request_ids": rids})
+        self.assertTrue(filed["ok"], filed)
+        batch = filed["result"]
+        self.assertEqual((batch["state"], batch["approved_by_ai"]), ("pending", False))
+        self.assertIn("/approve/" + batch["request_id"], batch["owner_approval_url"])
+        self.assertIn("exactly these 2 steps", batch["summary"][0])
+        payload = self.store.payload(batch["request_id"])
+        self.assertEqual(payload["supersedes"], rids)
+        singles = [{k: v for k, v in self.store.payload(rid).items() if k != "expires_at"} for rid in rids]
+        self.assertEqual(payload["operations"], singles)                         # exactly the reviewed steps
+        for rid in rids:                                                         # can no longer be approved alone
+            status = self.store.status(rid, owner=OWNER, device=DEVICE)
+            self.assertEqual((status["state"], status["result"]["superseded_by"]), ("superseded", batch["request_id"]))
+            self.assertFalse(self.store.transition(rid, "pending", "approved"))
+        again = invoke("approvals.request-batch", {"request_ids": rids})
+        self.assertEqual(again["error"], "batch_request_not_replaceable")       # already folded into a batch
+        # someone else's requests, unknown requests, one request, and an installer refusal file nothing
+        other = invoke("repository.request-archive-share", {"archive_id": manifest[:32], "recipient": "claude", "days": 5})
+        mine = other["result"]["request_id"]
+        self.assertFalse(invoke("approvals.request-batch", {"request_ids": [mine, "f" * 64]})["ok"])
+        self.assertFalse(invoke("approvals.request-batch", {"request_ids": [mine, rids[0]]}, "claude")["ok"])
+        self.assertEqual(invoke("approvals.request-batch", {"request_ids": [mine]})["error"], "capability_arguments_invalid")
+        self.assertEqual(invoke("approvals.request-batch", {})["error"], "batch_invalid")
+        self.assertEqual(invoke("approvals.request-batch", {"request_ids": [mine, mine]})["error"], "batch_invalid")
+        self.broker.refuse_challenge = "repository_grant_invalid"
+        fourth = invoke("repository.request-archive-share", {"archive_id": manifest[:32], "recipient": "claude", "days": 4})
+        self.assertEqual(invoke("approvals.request-batch", {"request_ids": [mine, fourth["result"]["request_id"]]})["error"],
+                         "repository_grant_invalid")
+        self.assertEqual(self.store.status(mine, owner=OWNER, device=DEVICE)["state"], "pending")   # untouched
+        self.broker.refuse_challenge = None
+        self.assertFalse(invoke("approvals.request-batch", {"request_ids": [mine, fourth["result"]["request_id"]]},
+                                "readonly")["ok"])
+
+    def test_a_stopped_batch_can_be_resumed_as_one_new_approval(self):
+        self.server, manifest = self.share_server()
+
+        def invoke(operation, arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        rids = [invoke("repository.request-archive-share", {"archive_id": manifest[:32], "recipient": "claude", "days": d})
+                ["result"]["request_id"] for d in (7, 3)]
+        first = invoke("approvals.request-batch", {"request_ids": rids})["result"]["request_id"]
+        self.assertEqual(invoke("approvals.request-batch", {"resume_request_id": first})["error"], "batch_not_resumable")
+        self.assertTrue(self.store.transition(first, "pending", "approved"))
+        self.assertTrue(self.store.transition(first, "approved", "running"))
+        self.assertTrue(self.store.transition(first, "running", "failed", result={"ok": False, "stopped": "x"}))
+        resumed = invoke("approvals.request-batch", {"resume_request_id": first})
+        self.assertTrue(resumed["ok"], resumed)
+        new = self.store.payload(resumed["result"]["request_id"])
+        self.assertEqual(new["operations"], self.store.payload(first)["operations"])   # same manifest, fresh expiry
+        self.assertEqual(new["supersedes"], [])
+        self.assertNotEqual(resumed["result"]["request_id"], first)
+        self.assertFalse(invoke("approvals.request-batch", {"resume_request_id": first}, "claude")["ok"])
 
     def test_existing_http_client_discovers_an_added_operation_with_same_tool_catalog(self):
         from contextlib import AsyncExitStack

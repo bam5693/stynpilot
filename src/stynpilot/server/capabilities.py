@@ -1,7 +1,7 @@
 """Fixed, versioned operation contracts for MCP clients that cache tool lists."""
 
 from dataclasses import dataclass
-from typing import Annotated, Callable, Literal
+from typing import Annotated, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
@@ -53,6 +53,13 @@ class DeckPlayCredentialPurpose(EmptyInput):
 
 class DeckPlayCredentialRequest(DeckPlayCredentialPurpose):
     action: Literal["enroll", "revoke"]
+
+
+class BatchRequest(EmptyInput):
+    """Either 2-8 of the caller's own pending request IDs, or one stopped batch to resume."""
+    request_ids: Optional[list[Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]]] = Field(default=None, min_length=2,
+                                                                                         max_length=8)
+    resume_request_id: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class ArchiveShareRequest(EmptyInput):

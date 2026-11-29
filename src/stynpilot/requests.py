@@ -29,9 +29,10 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-STATES = ("pending", "approved", "denied", "expired", "running", "done", "failed", "needs_owner_intervention")
+STATES = ("pending", "approved", "denied", "expired", "running", "done", "failed", "needs_owner_intervention",
+          "superseded")
 # The only legal moves. Owner-side code only: there is no AI-facing way to call transition().
-_MOVES = {"pending": ("approved", "denied"), "approved": ("running", "needs_owner_intervention"),
+_MOVES = {"pending": ("approved", "denied", "superseded"), "approved": ("running", "needs_owner_intervention"),
           "running": ("done", "failed", "needs_owner_intervention")}
 _SAFE_RESULT = ("ok", "stopped", "installed", "rollback_id", "restored", "restored_from_backup", "changed_anything",
                 "not_restored", "needs_owner_intervention", "denied_by_owner", "backup_scope", "limits",
@@ -41,11 +42,13 @@ _SAFE_RESULT = ("ok", "stopped", "installed", "rollback_id", "restored", "restor
                 "side", "mode", "restore", "generation", "rotation", "progress", "reencrypted", "left_with_old_key", "moved_unreadable",
                 "generations_kept", "owner_side_authorized", "finished_later",
                 "source_commit", "source_tree", "plan_sha256", "snapshot_commit",
-                "service_account", "configured", "expires", "previous_provider_revocation")
+                "service_account", "configured", "expires", "previous_provider_revocation",
+                "steps", "completed", "total", "manifest_sha256", "resumable", "superseded_by")
 KINDS = ("install", "rollback", "upgrade", "runner", "passkey", "release", "backup")
 MAX_PENDING_PER_CLIENT = 5
 _REQUEST_ID = re.compile(r"[a-f0-9]{64}\Z")
-_CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "gitlab_service_credential", "gitlab_service_revoke"})
+_CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "gitlab_service_credential", "gitlab_service_revoke",
+                            "repository_archive_share", "batch"})
 
 
 class RequestError(Exception):
@@ -145,6 +148,50 @@ class RequestStore:
                        "client_name, payload, summary, state, created, expires) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (rid, logical, kind, software, device, owner, proposer.client, proposer.name, canonical,
                         json.dumps(summary[:16]), "pending", self.clock(), float(expires)))
+            return self._receipt(db.execute("SELECT * FROM requests WHERE request_id=?", (rid,)).fetchone()), True
+
+    def submit_batch(self, *, device, owner, proposer, payload, summary, expires):
+        """File ONE batch request built from this client's own pending requests, atomically: every replaced request
+        must still be pending, must be this client's, and must be exactly one of the batch's steps (its payload
+        minus expiry). The replaced requests become 'superseded' and can no longer be approved on their own."""
+        if type(summary) is not list or not all(type(s) is str for s in summary):
+            raise RequestError("invalid_request")
+        if type(expires) not in (int, float) or expires <= self.clock():
+            raise RequestError("expired")
+        steps, replaced = payload.get("operations"), payload.get("supersedes")
+        if (payload.get("kind") != "runner" or payload.get("action") != "batch" or type(steps) is not list
+                or type(replaced) is not list or len(replaced) != len(set(replaced))):
+            raise RequestError("invalid_request")
+        rid, canonical = request_id(payload)
+        wanted = [json.dumps(step, sort_keys=True) for step in steps]
+        with self._tx() as db:
+            self._expire(db)
+            row = db.execute("SELECT * FROM requests WHERE request_id=?", (rid,)).fetchone()
+            if row is not None:
+                if row["owner"] != owner or row["device"] != device or row["client"] != proposer.client:
+                    raise RequestError("request_conflict")
+                return self._receipt(row), False
+            for old in replaced:
+                row = db.execute("SELECT * FROM requests WHERE request_id=?", (old,)).fetchone()
+                if (row is None or row["state"] != "pending" or row["owner"] != owner or row["device"] != device
+                        or row["client"] != proposer.client or row["kind"] != "runner"):
+                    raise RequestError("batch_request_not_replaceable")
+                single = json.loads(row["payload"])
+                single.pop("expires_at", None)
+                if json.dumps(single, sort_keys=True) not in wanted:
+                    raise RequestError("batch_request_not_replaceable")
+            pending = db.execute("SELECT COUNT(*) FROM requests WHERE client=? AND state='pending'",
+                                 (proposer.client,)).fetchone()[0]
+            if pending - len(replaced) >= MAX_PENDING_PER_CLIENT:
+                raise RequestError("too_many_pending_requests")
+            db.execute("INSERT INTO requests (request_id, logical_key, kind, software, device, owner, client, "
+                       "client_name, payload, summary, state, created, expires) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (rid, "runner|batch|%s|%s|%s" % (owner, device, rid), "runner", "batch", device, owner,
+                        proposer.client, proposer.name, canonical, json.dumps(summary[:72]), "pending", self.clock(),
+                        float(expires)))
+            for old in replaced:
+                db.execute("UPDATE requests SET state='superseded', decided=?, result=? WHERE request_id=? AND state='pending'",
+                           (self.clock(), json.dumps({"superseded_by": rid}), old))
             return self._receipt(db.execute("SELECT * FROM requests WHERE request_id=?", (rid,)).fetchone()), True
 
     def status(self, request_id_value, *, owner, device, client=None):

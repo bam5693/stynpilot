@@ -107,9 +107,7 @@ class Recipe:
     memory_mb: int = 2048
     tasks: int = 256
     writes: bool = True               # may the command write inside the workspace (ProtectSystem + ReadWritePaths)
-    public_network: bool = False      # Dev41: dependency fetches only; public internet, never local/private addresses
     tmp_mb: int = 256                 # size of the private memory-backed /tmp (counts against memory_mb)
-    coding_worker: bool = False       # Dev41: started ONLY by the owner-side coordinator, with the relay bound in
 
 
 _GIT = ("/usr/bin/git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -118,10 +116,6 @@ _PGTEST = ("/usr/bin/python3", "-IB", "-c",
            "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
            "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
            "from stynpilot.pgtest import main;raise SystemExit(main())")
-_OPENCODE = ("/usr/bin/python3", "-IB", "-c",
-             "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
-             "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
-             "from stynpilot.opencode_worker import main;raise SystemExit(main())")
 _GIT_WORKER = ("/usr/bin/python3", "-IB", "-c",
                "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
                "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
@@ -135,21 +129,12 @@ RECIPES = {r.id: r for r in (
            positional="relpath"),
     Recipe("make", "make", ("/usr/bin/make",), flags=frozenset({"-k", "-n", "-s"}), flag_patterns=(_JOBS,), positional="word"),
     Recipe("npm-test", "npm test", ("/usr/bin/npm", "test"), max_extra=0),
-    # Dev41 dependency setup (GREEN): exactly what package-lock.json lists (npm verifies each package's integrity), NO
-    # lifecycle scripts (so no downloaded code runs), user/global npm config ignored, public internet only.
-    Recipe("npm-ci", "npm ci (lockfile, no scripts)",
-           ("/usr/bin/npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--userconfig=/dev/null",
-            "--globalconfig=/dev/null", "--cache=/tmp/npm-cache", "--update-notifier=false"),
-           max_extra=0, seconds=900, memory_mb=2048, tasks=256, public_network=True, tmp_mb=1024),
     # Dev41 local database tests (GREEN, no network): a throwaway PostgreSQL cluster in the job's private /tmp, unix
     # socket only (no TCP at all), then ``npm test`` / ``pytest`` with PGHOST/DATABASE_URL pointing at it; gone after.
     Recipe("postgres-npm-test", "npm test with a throwaway PostgreSQL", _PGTEST + ("npm-test",), max_extra=0,
            seconds=900, memory_mb=2048, tmp_mb=768),
     Recipe("postgres-pytest", "pytest with a throwaway PostgreSQL", _PGTEST + ("pytest",), max_extra=0,
            seconds=900, memory_mb=2048, tmp_mb=768),
-    # Dev41 local AI coding worker: OpenCode on the pinned local model, through the owner's inference relay only.
-    Recipe("opencode-run", "OpenCode coding task (local model)", _OPENCODE, max_extra=1, positional="relpath",
-           seconds=1800, memory_mb=2048, tasks=256, coding_worker=True),
     Recipe("cargo-test", "cargo test", ("/usr/bin/cargo", "test", "--offline"), flags=frozenset({"-q", "--release"}), positional="word"),
     Recipe("ruff-check", "ruff check", ("/usr/bin/ruff", "check", "--no-cache"), flags=frozenset({"--statistics"}),
            positional="relpath", seconds=300, writes=False),
@@ -239,14 +224,7 @@ IO_WRITE_BPS = 64 * 1024 * 1024    # EXACT bytes per second ceiling per disk (sy
 RESOLVER_FILE = "/run/systemd/resolve/stub-resolv.conf"
 
 
-# Addresses a public-network job may never reach: this computer, the local network, the tailnet (the Pi, the approval
-# page), link-local metadata. IPAddressAllow wins over IPAddressDeny, so ONLY the local DNS stub is re-opened.
-PRIVATE_NETS = ("localhost", "link-local", "multicast", "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12",
-                "192.168.0.0/16", "198.18.0.0/15", "fc00::/7")
-DNS_STUB = "127.0.0.53/32"
-
-
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, public_only=False, tmp_mb=TMP_MB, binds=()):
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -291,17 +269,6 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=200%",
         "KillMode=control-group", "TimeoutStopSec=5",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
-    for source, target, read_only in binds:
-        # Only the two fixed coding-worker mounts, onto fixed names inside the job's own /run.
-        if (target not in ("/run/stynpilot-inference.sock", "/run/stynpilot-opencode") or type(source) is not str
-                or not os.path.isabs(source) or not _PATH_CHARS.fullmatch(source) or ".." in source.split("/")
-                or read_only is not (target == "/run/stynpilot-opencode")):
-            raise RunnerError("bind_invalid")
-        props.append(("BindReadOnlyPaths=%s:%s" if read_only else "BindPaths=%s:%s") % (source, target))
-    if public_only and not network:
-        raise RunnerError("public_only_requires_network")
-    if public_only:
-        props += ["IPAddressDeny=" + " ".join(PRIVATE_NETS), "IPAddressAllow=" + DNS_STUB]
     if network and resolver:
         # /etc/resolv.conf is a link into /run, which this sandbox replaces with an empty tmpfs; without this the unit has network but
         # cannot resolve a name. Expose ONLY that one read-only file (never the /run/systemd/resolve folder, which holds sockets).

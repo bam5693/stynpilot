@@ -121,8 +121,17 @@ class SandboxedOwnerServiceTests(ContainmentTests):
 
     def test_ready_and_private_environment(self):
         report = self.report()
-        self.assertTrue(report["resource_checks_passed"], report)
+        self.assertFalse(report["resource_checks_passed"], report)              # weaker evidence never passes
         self.assertEqual((report["environment_source"], report["listener_source"]), ("unit", "address_only"))
+        self.assertEqual(report["error"], "local_ai_process_evidence_unavailable")
+        self.assertTrue(all(v for k, v in report["checks"].items() if k != "process_evidence"))
+        self.assertFalse(report["model_pin_verified"] and report["resource_checks_passed"])
+
+    def test_configured_values_changed_without_restart_or_another_process_on_the_port_never_pass(self):
+        self.listener = 'LISTEN 0 4096 127.0.0.1:11435 0.0.0.0:* users:(("python3",pid=456,fd=3))'
+        self.assertFalse(self.report()["resource_checks_passed"])
+        self.listener = "LISTEN 0 4096 127.0.0.1:11435 0.0.0.0:*"
+        self.assertFalse(self.report()["resource_checks_passed"])
 
     def test_environment_required_and_duplicate_refused(self):
         old = self.unit_env

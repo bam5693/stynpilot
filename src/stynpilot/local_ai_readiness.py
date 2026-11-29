@@ -157,13 +157,20 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
         report["listener_source"] = "process" if owner_shown else "address_only"
         # Re-read identity after sampling to reject a restart during observation.
         checks["stable_unit"] = dict(line.split("=", 1) for line in run(SHOW).splitlines()) == info
+        # Review S2: the unit's configured Environment is not the running process's, and an address-only listener is
+        # not proven to belong to the identified PID. Report them, but never as equivalent proof: inference stays
+        # refused until process-level evidence is available (installer-side evidence is planned).
+        checks["process_evidence"] = (report.get("environment_source") == "process"
+                                      and report.get("listener_source") == "process")
         report["resource_checks_passed"] = all(checks.values())
         if checks["loopback_listener"] and checks["stable_unit"]:
             try:
                 report["model_pin_verified"] = local_ai.pinned_model_present(inventory())
             except (OSError, http.client.HTTPException, local_ai.LocalAIError):
                 pass
-        if not report["resource_checks_passed"]:
+        if not checks["process_evidence"] and all(v for k, v in checks.items() if k != "process_evidence"):
+            report["error"] = "local_ai_process_evidence_unavailable"
+        elif not report["resource_checks_passed"]:
             report["error"] = "local_ai_containment_required"
         elif not report["model_pin_verified"]:
             report["error"] = "local_ai_model_pin_mismatch"

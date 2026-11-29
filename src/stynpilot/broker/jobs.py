@@ -90,14 +90,6 @@ def _kill_group(proc):
         pass
 
 
-def _exists(user):
-    try:
-        pwd.getpwnam(user)
-        return True
-    except KeyError:
-        return False
-
-
 class JobRunner:
     def __init__(self, state_dir, *, owner_uid, home, backend=None, run=apt.real_run, run_user=runner.RUN_USER, clock=time.time,
                  max_running=2, extra_deny=(), projects_dir=None, disk_start_free=6 << 30, disk_kill_free=4 << 30, disk_growth=4 << 30,
@@ -431,33 +423,7 @@ class JobRunner:
         return [dict(r) for r in self._db.execute("select * from workspaces order by path")]
 
     # -- jobs ---------------------------------------------------------------------------------------------
-    def coding_binds(self, relay_id):
-        """The two fixed coding-worker mounts: the owner's relay socket for this one job, and the OpenCode binary from the
-        owner's enrolled ``opencode-tools`` workspace (installed there with the npm-ci recipe). Checked as root."""
-        if type(relay_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", relay_id):
-            raise JobError("coding_relay_invalid")
-        relay = os.path.join(self.home, ".local", "state", "stynpilot", "relay", relay_id + ".sock")
-        try:
-            info = os.lstat(relay)
-        except OSError:
-            raise JobError("coding_relay_not_running") from None
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != self.owner_uid:
-            raise JobError("coding_relay_invalid")
-        tools = [w["path"] for w in self.workspaces() if os.path.basename(w["path"]) == "opencode-tools"]
-        if len(tools) != 1:
-            raise JobError("opencode_tools_workspace_not_enrolled")
-        binary = os.path.join(tools[0], "node_modules", "opencode-linux-x64", "bin", "opencode")
-        real = os.path.realpath(binary)
-        try:
-            info = os.lstat(real)
-        except OSError:
-            raise JobError("opencode_not_installed") from None
-        if (real != binary or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
-                or info.st_uid not in {self.owner_uid} | {pwd.getpwnam(u).pw_uid for u in self.pool if _exists(u)}):
-            raise JobError("opencode_binary_unsafe")
-        return ((relay, "/run/stynpilot-inference.sock", False), (binary, "/run/stynpilot-opencode", True))
-
-    def run(self, workspace, recipe_id, args, *, relay_id=None):
+    def run(self, workspace, recipe_id, args):
         self.require_ready()
         real = self._workspace_ok(workspace)                                                      # still the same real folder
         if real != workspace:
@@ -467,16 +433,6 @@ class JobRunner:
         limits = {"seconds": recipe.seconds, "memory_mb": recipe.memory_mb, "tasks": recipe.tasks, "writes": recipe.writes}
         if recipe.tmp_mb != runner.TMP_MB:
             limits["tmp_mb"] = recipe.tmp_mb
-        if recipe.coding_worker != (relay_id is not None):
-            raise JobError("coding_worker_needs_the_owner_coordinator")     # never via the ordinary job tool
-        if recipe.coding_worker:
-            if not getattr(self.backend, "enforces_limits", False):
-                raise JobError("coding_worker_needs_the_systemd_sandbox")
-            limits["binds"] = self.coding_binds(relay_id)
-        if recipe.public_network:
-            if not getattr(self.backend, "enforces_limits", False):
-                raise JobError("public_network_needs_the_systemd_sandbox")      # never unfiltered network
-            limits.update(network=True, resolver=True, public_only=True)
         return self._start(real, recipe_id, argv, limits, recipe.seconds)
 
     @staticmethod

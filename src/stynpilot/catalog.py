@@ -55,7 +55,7 @@ _ENTRIES = {
         "kind": "apt",
         "title": "Node.js and npm (JavaScript runtime and package manager)",
         "packages": ("nodejs", "npm"),
-        "note": "For JavaScript projects: npm test and lockfile dependency setup (npm-ci recipe) in the sandbox.",
+        "note": "For JavaScript projects: npm test in the sandbox (dependency setup comes in a later release).",
     },
     "postgresql": {
         "kind": "apt",

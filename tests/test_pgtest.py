@@ -43,3 +43,22 @@ class ThrowawayPostgresTests(unittest.TestCase):
         self.assertEqual(pgtest.main(["bash"]), 2)
         with patch.object(pgtest, "postgres_bin", return_value=None):
             self.assertEqual(pgtest.main(["pytest"]), 2)
+
+
+class ThrowawayPostgresUnitTests(unittest.TestCase):
+    """Review S3: the real unit for these recipes has no network and cannot see the host's PostgreSQL socket."""
+    def test_unit_is_offline_and_hides_host_sockets(self):
+        from stynpilot import runner
+        for rid in ("postgres-npm-test", "postgres-pytest"):
+            recipe = runner.RECIPES[rid]
+            argv = runner.build_argv(rid, [], "/home/o/StyNpilot-Projects/app")
+            cmd = runner.unit_command("a" * 32, list(argv), "/home/o/StyNpilot-Projects/app", seconds=recipe.seconds,
+                                      memory_mb=recipe.memory_mb, tasks=recipe.tasks, tmp_mb=recipe.tmp_mb)
+            props = [cmd[i + 1] for i, v in enumerate(cmd) if v == "-p"]
+            self.assertIn("PrivateNetwork=yes", props)
+            self.assertIn("RestrictAddressFamilies=AF_UNIX", props)
+            self.assertIn("TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=8M", props)   # host /run/postgresql hidden
+            self.assertIn("TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev,size=768M", props)  # cluster lives here only
+            self.assertEqual(argv[-1], {"postgres-npm-test": "npm-test", "postgres-pytest": "pytest"}[rid])
+            with self.assertRaises(runner.RunnerError):
+                runner.build_argv(rid, ["--anything"], "/home/o/StyNpilot-Projects/app")

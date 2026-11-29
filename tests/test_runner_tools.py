@@ -521,54 +521,6 @@ class RunnerToolTests(unittest.TestCase):
                          "capability_arguments_invalid")
         self.assertFalse(invoke("repository.request-mirror-sync", {"destinations": ["pi"]}, "readonly")["ok"])
 
-    def test_opencode_job_runs_only_under_the_claim_with_its_own_relay_and_releases_both(self):
-        from stynpilot import local_ai
-        relay_dir = self.tmp / "relay"
-        self.server = self.make_server(relay_dir=str(relay_dir), coding_poll=0.05)
-        self.broker.workspaces, self.broker.enabled, self.broker.gate = [local_ai.WORKSPACE, "app"], True, True
-        state = {"job": "running", "socket_seen": None}
-        original = self.broker.runner
-
-        def runner(call, args=None):
-            if call in ("inference_claim", "inference_validate", "inference_finish"):
-                self.broker.calls.append((call, dict(args)))
-                return {"ok": True}
-            if call == "coding_run":
-                self.broker.calls.append((call, dict(args)))
-                sock = relay_dir / (args["relay_id"] + ".sock")
-                state["socket_seen"] = sock.exists()
-                return {"job_id": "c" * 32, "argv": [], "limits": {}}
-            if call == "job_status":
-                return {"state": state["job"]}
-            return original(call, args)
-        self.broker.runner = runner
-
-        def invoke(arguments, token="chatgpt"):
-            return self.call("stynpilot_invoke", self.d(operation="local-ai.code", arguments=arguments, version=1), token)
-        started = invoke({"workspace": "app", "task_file": "tasks/TASK.md"})
-        self.assertTrue(started["ok"], started)
-        self.assertEqual(started["result"]["job_id"], "c" * 32)
-        calls = [c for c, _ in self.broker.calls]
-        self.assertLess(calls.index("inference_claim"), calls.index("coding_run"))
-        run_args = dict(self.broker.calls)["coding_run"]
-        self.assertEqual((run_args["recipe"], run_args["args"], run_args["workspace"]), ("opencode-run", ["tasks/TASK.md"], "app"))
-        self.assertTrue(state["socket_seen"])
-        self.assertEqual(invoke({"workspace": "app", "task_file": "x.md"})["error"], "local_ai_busy")   # one at a time
-        state["job"] = "done"
-        for _ in range(100):
-            if "inference_finish" in [c for c, _ in self.broker.calls]:
-                break
-            import time as _time
-            _time.sleep(0.02)
-        self.assertIn(("inference_finish", {"job_id": run_args["relay_id"]}), self.broker.calls)
-        self.assertFalse((relay_dir / (run_args["relay_id"] + ".sock")).exists())
-        self.readiness.return_value = {"resource_checks_passed": False, "model_pin_verified": True}
-        _time.sleep(0.1)
-        self.assertEqual(invoke({"workspace": "app", "task_file": "x.md"})["error"], "local_ai_containment_required")
-        for bad in ({"workspace": "../x", "task_file": "a"}, {"workspace": "app", "task_file": "/etc/passwd"}):
-            self.assertEqual(invoke(bad)["error"], "capability_arguments_invalid")
-        self.assertFalse(invoke({"workspace": "app", "task_file": "t.md"}, "readonly")["ok"])
-
     def test_four_distinct_push_requests_become_one_owner_approval(self):
         """Dev39 review B1, through the public push tool exactly as an assistant uses it."""
         def push(n, token="claude"):

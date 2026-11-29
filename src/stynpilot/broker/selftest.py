@@ -340,26 +340,6 @@ def _prepare_scratch(scratch, owner, jr):
     return ws, decoy, canaries, os.path.join(ws, "root-only.bin")
 
 
-_PUBLIC_PROBE = ("import socket,sys\n"
-                 "s=socket.socket(); s.settimeout(3)\n"
-                 "try:\n s.connect(('127.0.0.1', int(sys.argv[1]))); print('LOCAL_REACHED')\n"
-                 "except OSError:\n print('LOCAL_BLOCKED')\n")
-
-
-def _public_network_probe(jr, ws, port, masked):
-    from .jobs import JobError
-    limits = {"seconds": 20, "memory_mb": 128, "tasks": 16, "writes": False, "network": True, "resolver": True,
-              "public_only": True}
-    try:
-        job = jr._start(ws, "selftest", [jr.python, "-I", "-c", _PUBLIC_PROBE, str(port)], limits, 20,
-                        need_enrolled=False, masked=masked, run_user=jr.pool[0])
-        jr.wait(job["job_id"], 30)
-        out = (jr.dir / "jobs" / job["job_id"] / "out.log").read_text(errors="replace").split()
-    except (JobError, runner.RunnerError, OSError):
-        return "PROBE_FAILED"
-    return out[-1] if out else "PROBE_FAILED"
-
-
 def run_selftest(jr, *, timeout=60):
     """Run the live confinement test. Always records the outcome; only a full pass opens the gate."""
     from .. import projects_helper
@@ -435,12 +415,6 @@ def run_selftest(jr, *, timeout=60):
             except (OSError, subprocess.SubprocessError):
                 owner_ok = False
         verdict = _judge(lines, owner_ok, strict_limits=strict)
-        if strict:
-            # Dev41: a public-network dependency job (npm ci) must not reach this computer or the local network. If the
-            # kernel/systemd did not enforce IPAddressDeny, that would fail OPEN, so it is proven here, live, every version.
-            public = _public_network_probe(jr, ws, listener.getsockname()[1], masked)
-            if public != "LOCAL_BLOCKED":
-                verdict["ok"], verdict["failed"] = False, sorted(set(verdict["failed"]) | {"public_network_reaches_local"})
         if not job_status or job_status.get("state") != "done":
             verdict["ok"], verdict["failed"] = False, sorted(set(verdict["failed"]) | {"probe_did_not_finish_cleanly"})
         if start_error:

@@ -124,6 +124,21 @@ class EvidenceTests(unittest.TestCase):
         with patch.object(ollama_evidence, "_listeners", moved):
             self.assertFalse(self.ask()["process_identified"])
 
+    def test_socket_ownership_lost_while_the_listener_table_stays_the_same(self):
+        original = ollama_evidence._sockets
+        calls = {"n": 0}
+
+        def handed_over(proc):
+            calls["n"] += 1
+            if calls["n"] == 2:                                    # Ollama closed it; another process holds inode 777
+                os.unlink(self.proc / "fd" / "3")
+            return original(proc)
+        with patch.object(ollama_evidence, "_sockets", handed_over):
+            out = self.ask()
+        self.assertEqual(calls["n"], 2)                            # descriptors really re-read at the end
+        self.assertFalse(out["process_identified"])
+        self.assertFalse(out["loopback_listener_owned"])
+
     def test_unreadable_proc_fails_closed(self):
         (self.proc / "environ").unlink()
         with self.assertRaises(OSError):

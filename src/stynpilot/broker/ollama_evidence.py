@@ -55,6 +55,22 @@ def _identity(proc, owner_uid, cgroup):
             "comm": _read(proc / "comm", 128).strip()}
 
 
+def _sockets(proc):
+    """Inodes of the sockets this process holds open right now."""
+    fds = sorted(os.listdir(proc / "fd"))
+    if len(fds) > MAX_FDS:
+        raise ValueError("too many descriptors")
+    own = set()
+    for fd in fds:
+        try:
+            target = os.readlink(proc / "fd" / fd)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            own.add(target[8:-1])
+    return own
+
+
 def evidence(owner_uid, pid, *, main_pid, executable, proc_root=Path("/proc")):
     """``main_pid``/``executable`` come from the owner's systemd user manager (the unit's MainPID and ExecStart path),
     obtained by the installer itself; the PID the owner service named must be that MainPID."""
@@ -71,21 +87,12 @@ def evidence(owner_uid, pid, *, main_pid, executable, proc_root=Path("/proc")):
     env = {key.decode().lower(): [i[len(key) + 1:] for i in items if i.startswith(key + b"=")] == [value]
            for key, value in local_ai_readiness.ENV_REQUIRED.items()}
     listeners = _listeners(proc)
-    own = set()
-    fds = sorted(os.listdir(proc / "fd"))
-    if len(fds) > MAX_FDS:
-        raise ValueError("too many descriptors")
-    for fd in fds:
-        try:
-            target = os.readlink(proc / "fd" / fd)
-        except OSError:
-            continue
-        if target.startswith("socket:[") and target.endswith("]"):
-            own.add(target[8:-1])
+    own = _sockets(proc)
     listener = (len(listeners) == 1 and listeners[0][0] == "tcp" and listeners[0][1] == LOOPBACK_HEX
                 and listeners[0][2] in own)
     # The same process from first read to last (PID replacement, exec of another binary, uid change all fail), and the
     # listener still owned by it.
-    still = _identity(proc, owner_uid, cgroup) == first and listener and \
-        [l for l in _listeners(proc)] == listeners
+    # ... and the listener still owned by it: the socket table AND the process's own descriptors, read again.
+    still = (_identity(proc, owner_uid, cgroup) == first and listener and _listeners(proc) == listeners
+             and listeners[0][2] in _sockets(proc))
     return {"process_identified": still, "environment": env, "loopback_listener_owned": listener and still}

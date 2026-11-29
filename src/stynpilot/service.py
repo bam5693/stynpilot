@@ -308,7 +308,8 @@ def apply_board_enrollments(board, store, decisions=None):
     applied = 0
     for request_id, decided, payload in (store.completed("board_enroll") if decisions is None else decisions):
         try:
-            outcome = board.apply_enrollment(payload["client"], payload["client_name"], payload["client_kind"],
+            outcome = board.apply_enrollment(payload.get("worker", payload["client"]), payload["client_name"],
+                                             payload["client_kind"],
                                              payload["projects"], can_assign=payload["can_assign"],
                                              request_id=request_id, revision=decided)
             applied += outcome in ("enrolled", "updated", "unchanged")
@@ -533,6 +534,7 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
         from .board import Board
         try:
             runner_tools["task_board"] = board = Board(board_path)
+            runner_tools["local_worker"] = True          # Dev43 #5: board tasks for the local coder run here
             board_ref[0] = board
             apply_board_enrollments(board, store)
         except (OSError, ValueError, sqlite3.Error):

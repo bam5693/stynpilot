@@ -49,7 +49,7 @@ def _error(code):
 
 def register(server, *, router, clients, store, bearer, broker, projects_dir, approval_url=None, clock=None, limiter=None,
              vault=None, lab_probe=None, inference_readiness_probe=None, inference_worker_lease=None, archive_store=None,
-             task_board=None, relay_dir=None, coding_poll=2.0):
+             task_board=None, relay_dir=None, coding_poll=2.0, local_worker=False):
     gate = ProposeGate(router=router, clients=clients)
     limiter = limiter or RateLimit(per_minute=120)
     now = clock or (lambda: datetime.now(timezone.utc))
@@ -358,10 +358,21 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     coding_lock = threading.Lock()
 
     def start_coding(owner, device_id, workspace, task_file):
-        """Dev41 OpenCode worker: one coding job at a time, under the installer's inference claim, through a relay
-        that serves only this job and only the pinned local model; the claim is released when the job ends."""
-        from .. import inference_relay
+        """Dev41 OpenCode worker for the calling client: its bearer is re-checked on every relay request."""
         caller = inference_caller(owner, device_id)
+        header = bearer()
+
+        def authorized():
+            proposer, current_owner = gate.check(header, device_id)
+            return (current_owner, device_id, proposer.client) == caller
+        return coding_job(caller[2], workspace, task_file, authorized)
+
+    def coding_job(client, workspace, task_file, authorized, *, writable=None, on_end=None):
+        """One coding job at a time, under the installer's inference claim, through a relay that serves only this job
+        and only the pinned local model; the claim is released when the job ends. ``authorized()`` is asked on
+        every relay request (the MCP caller's token, or for a board task its creator and lease). ``writable``: a
+        delegated task's claimed paths, the only writable part of the workspace. ``on_end(state)`` after cleanup."""
+        from .. import inference_relay
         readiness = readiness_probe()
         if readiness.get("resource_checks_passed") is not True:
             raise local_ai.LocalAIError("local_ai_containment_required")
@@ -369,7 +380,6 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             raise local_ai.LocalAIError("local_ai_model_pin_mismatch")
         if not coding_lock.acquire(blocking=False):
             raise local_ai.LocalAIError("local_ai_busy")
-        header = bearer()
         relay_id = secrets.token_hex(16)
         relay = None
         try:
@@ -383,8 +393,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 """Every relay request: the caller still authorized, the claim still ours, and (at most every 30 s)
                 the workspace still visible to this client and containment/pin still proven."""
                 try:
-                    proposer, current_owner = gate.check(header, device_id)
-                    if (current_owner, device_id, proposer.client) != caller:
+                    if authorized() is not True:
                         return False
                     activity_call("inference_validate", relay_id)
                     if time.monotonic() - checked["at"] > 30:
@@ -399,8 +408,11 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 except Exception:                      # noqa: BLE001 - any doubt stops forwarding
                     return False
             relay = inference_relay.Relay(relay_root / (relay_id + ".sock"), allowed=allowed).start()
-            started = broker.runner("coding_run", {"workspace": workspace, "recipe": "opencode-run", "args": [task_file],
-                                                   "client": caller[2], "relay_id": relay_id})
+            args = {"workspace": workspace, "recipe": "opencode-run", "args": [task_file], "client": client,
+                    "relay_id": relay_id}
+            if writable is not None:
+                args["writable"] = list(writable)
+            started = broker.runner("coding_run", args)
         except BaseException:
             if relay is not None:
                 relay.stop()
@@ -412,10 +424,11 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             raise
 
         def watch():
+            state = "running"
             try:
                 while True:
                     try:
-                        state = broker.runner("job_status", {"job_id": started["job_id"], "client": caller[2]})["state"]
+                        state = broker.runner("job_status", {"job_id": started["job_id"], "client": client})["state"]
                     except Exception:                  # noqa: BLE001
                         state = "running"
                     if state != "running":
@@ -426,17 +439,23 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                     # Something is still in flight: keep the inference claim held (fail closed); the owner sees it.
                     logging.getLogger("stynpilot.local_ai").warning("coding relay did not go quiet; claim kept")
                     coding_lock.release()
-                    return
-                for _ in range(30):
+                else:
+                    for _ in range(30):
+                        try:
+                            activity_call("inference_finish", relay_id)
+                            break
+                        except Exception:              # noqa: BLE001 - Ollama may still be finishing; retry, else stay held
+                            time.sleep(coding_poll)
+                    coding_lock.release()
+                if on_end is not None:
                     try:
-                        activity_call("inference_finish", relay_id)
-                        break
-                    except Exception:                  # noqa: BLE001 - Ollama may still be finishing; retry, else stay held
-                        time.sleep(coding_poll)
-                coding_lock.release()
+                        on_end(state)
+                    except Exception:                  # noqa: BLE001
+                        logging.getLogger("stynpilot.local_ai").warning("coding job end hook failed")
         threading.Thread(target=watch, daemon=True, name="stynpilot-coding-watch").start()
         return {"job_id": started["job_id"], "model": local_ai.MODEL, "worker": "opencode",
-                "confinement": "this workspace only, no network; the local model through a per-job relay"}
+                "confinement": ("this workspace only, no network; the local model through a per-job relay"
+                                + ("; writable: the task's claimed paths only" if writable is not None else ""))}
 
     def request_tool_install(device_id, name, operation):
         def work(owner):
@@ -508,6 +527,18 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             raise WorkspaceError("workspace_not_authorized")          # the installer's list is the only authority
         ctx.private_workspace |= name == "deckplay-hq"
         return Workspace(os.path.join(projects, name))
+
+    def editable(name, *paths):
+        """Dev43 #5: direct file changes respect the board too; a path claimed by another identity's active task
+        (queued or running) is refused, so two workers never edit the same files at the same time."""
+        ws = workspace(name)
+        if task_board is not None:
+            from ..workspace import parts_of
+            for rel in paths:
+                holder = task_board.path_claimed_by_other(name, "/".join(parts_of(rel)), ctx.client)
+                if holder is not None:
+                    raise WorkspaceError("path_claimed_by_another_task")
+        return ws
 
     def receipt(result):
         if approval_url:
@@ -858,22 +889,22 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                  description=("Create a text file (or replace one with overwrite=true) inside an authorized project; missing folders are "
                               "created. Up to 1 MiB, atomic. Refused: credential-named files, .git, links, binary content."))
     def workspace_write(device_id: str, workspace_name: str, path: str, content: str, overwrite: bool = False) -> dict:
-        return run("workspace_write", device_id, lambda owner: workspace(workspace_name).write(path, content, overwrite=overwrite), write=True)
+        return run("workspace_write", device_id, lambda owner: editable(workspace_name, path).write(path, content, overwrite=overwrite), write=True)
 
     @server.tool(name="workspace_edit", title="Edit a file in an authorized project folder", annotations=WORKS,
                  description=("Replace exact text in a file: old must occur exactly once unless replace_all=true. Read the file first."))
     def workspace_edit(device_id: str, workspace_name: str, path: str, old: str, new: str, replace_all: bool = False) -> dict:
-        return run("workspace_edit", device_id, lambda owner: workspace(workspace_name).edit(path, old, new, replace_all=replace_all), write=True)
+        return run("workspace_edit", device_id, lambda owner: editable(workspace_name, path).edit(path, old, new, replace_all=replace_all), write=True)
 
     @server.tool(name="workspace_move", title="Move or rename a file in an authorized project folder", annotations=WORKS,
                  description="Move or rename a file or folder inside one authorized project. Existing files are replaced only with overwrite=true.")
     def workspace_move(device_id: str, workspace_name: str, source: str, destination: str, overwrite: bool = False) -> dict:
-        return run("workspace_move", device_id, lambda owner: workspace(workspace_name).move(source, destination, overwrite=overwrite), write=True)
+        return run("workspace_move", device_id, lambda owner: editable(workspace_name, source, destination).move(source, destination, overwrite=overwrite), write=True)
 
     @server.tool(name="workspace_delete", title="Delete (to the trash) in an authorized project folder", annotations=WORKS,
                  description="Move a file or folder to the project's .stynpilot-trash folder. Nothing is destroyed; the owner can restore it.")
     def workspace_delete(device_id: str, workspace_name: str, path: str) -> dict:
-        return run("workspace_delete", device_id, lambda owner: workspace(workspace_name).trash(path), write=True)
+        return run("workspace_delete", device_id, lambda owner: editable(workspace_name, path).trash(path), write=True)
 
     @server.tool(name="job_run", title="Run an approved recipe in the sandbox", annotations=WORKS,
                  description=("Run ONE approved recipe (see runner_status: python-unittest, pytest, make, npm-test, cargo-test, ruff-check, "
@@ -1094,6 +1125,25 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("board.request-enrollment", device_id, work, write=True)
 
+    def request_local_worker(device_id, projects):
+        """YELLOW: the owner-approved board identity of the LOCAL coding worker (Dev43 #5), for these projects only.
+        It can never assign work; assistants that may assign can delegate to it. Owner passkey."""
+        from .local_workers import LOCAL_CODER, LOCAL_NAME
+
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(minutes=30)
+            payload = {"kind": "runner", "action": "board_enroll", "name": "task-board", "owner": owner,
+                       "device": device_id, "client": proposer.client, "worker": LOCAL_CODER, "client_kind": "local",
+                       "client_name": LOCAL_NAME, "projects": sorted(set(projects)), "can_assign": False,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="task-board-" + LOCAL_NAME, device=device_id,
+                                     owner=owner, proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("board.request-local-worker", device_id, work, write=True)
+
     def request_batch(device_id, request_ids, resume_request_id):
         """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
         from ..broker import batch as batching
@@ -1237,6 +1287,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayPublishRequest, request_deckplay_publish),
         capabilities.Operation("deckplay.request-github-credential", 1, "YELLOW", "workspace.propose",
                                capabilities.EmptyInput, request_deckplay_github_credential),
+        capabilities.Operation("board.request-local-worker", 1, "YELLOW", "workspace.propose",
+                               capabilities.BoardLocalWorkerRequest, request_local_worker),
         capabilities.Operation("board.request-enrollment", 1, "YELLOW", "workspace.propose",
                                capabilities.BoardEnrollmentRequest, request_board_enrollment),
         capabilities.Operation("repository.mirror-plan", 1, "GREEN", "workspace.propose",
@@ -1255,5 +1307,37 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     )
 
     capabilities.register(server, operations=operations, run=run, bearer=bearer, router=router)
+
+    if task_board is not None and local_worker:
+        from .local_workers import TASK_DIR, Dispatcher
+
+        def visible(client, name):
+            return name in [w["name"] for w in broker.runner("workspaces", {"client": client})["workspaces"]]
+
+        def write_task(project, task_id, text):
+            rel = "%s/%s.md" % (TASK_DIR, task_id)
+            Workspace(os.path.join(projects, project)).write(rel, text, overwrite=True)
+            return rel
+
+        def can_start():
+            if coding_lock.locked():
+                return False
+            ready = readiness_probe()
+            return ready.get("resource_checks_passed") is True and ready.get("model_pin_verified") is True
+
+        def output_tail(jid, client):
+            first = broker.runner("job_output", {"job_id": jid, "offset": 0, "limit": 1, "client": client})
+            start = max(0, int(first.get("total", 0)) - 2000)
+            return broker.runner("job_output", {"job_id": jid, "offset": start, "limit": 2000,
+                                                "client": client}).get("text", "")
+
+        dispatcher = Dispatcher(
+            task_board, can_start=can_start, coding_job=coding_job,
+            job_cancel=lambda jid, client: broker.runner("job_cancel", {"job_id": jid, "client": client}),
+            job_output=output_tail,
+            workspace_visible=visible, client_active=clients.active, write_task=write_task,
+            remove_task=lambda project, rel: Workspace(os.path.join(projects, project)).trash(rel),
+            state_path=task_board.path.parent / "local-worker.json")
+        server.stynpilot_local_worker = dispatcher.start()
 
 

@@ -384,3 +384,47 @@ class InstallerToolAndCodingTests(InstallerMirrorTests):
             with patch.object(managed_activity, "current", return_value=claim):
                 answer = self.service.handle({"op": "runner", "call": "coding_run", "args": args})
             self.assertEqual(answer.get("error"), "coding_worker_needs_the_inference_claim", claim)
+
+
+class InstallerDev43Tests(InstallerToolAndCodingTests):
+    test_opencode_install_needs_the_owners_passkey_and_installs_once = None
+    test_coding_run_requires_exactly_the_held_inference_claim = None
+
+    def _expires(self):
+        from datetime import datetime, timedelta, timezone
+        return (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_local_worker_enrollment_is_fixed_and_can_never_assign(self):
+        payload = {"kind": "runner", "action": "board_enroll", "name": "task-board", "owner": "owner",
+                   "device": "dtdev_SYNTHETIC900", "client": "chatgpt-connector", "worker": "stynpilot-local-coder",
+                   "client_kind": "local", "client_name": "local-coder", "projects": ["app"], "can_assign": False,
+                   "expires_at": self._expires()}
+        for bad in ({**payload, "can_assign": True}, {**payload, "worker": "chatgpt-connector"},
+                    {**payload, "client_kind": "chatgpt"}, {**payload, "client_name": "other"}):
+            self.assertFalse(self.approve(bad)["ok"], bad)
+        self.assertEqual(self.approve(payload, passkey=False)["error"], "board_enrollment_requires_passkey")
+        answer = self.approve(payload)
+        self.assertTrue(answer["result"]["ok"], answer)
+        self.assertIn("never assign", " ".join(answer["summary"]))
+
+    def test_browser_install_needs_the_owners_passkey(self):
+        from stynpilot.broker import tools
+        payload = {"kind": "runner", "action": "tool_install", "name": "browser", "owner": "owner",
+                   "device": "dtdev_SYNTHETIC900", "client": "assistant", "expires_at": self._expires()}
+        self.assertEqual(self.approve(payload, passkey=False)["error"], "tool_install_requires_passkey")
+        with patch.object(tools, "install_browser", return_value={"playwright": "1.65.0", "chromium": "158.0.0",
+                                                                  "files": 119}) as install, \
+                patch.object(tools, "install_opencode") as other:
+            answer = self.approve(payload)
+        self.assertTrue(answer["result"]["ok"], answer)
+        self.assertEqual(answer["result"]["tool"], "browser")
+        install.assert_called_once_with()
+        other.assert_not_called()
+
+    def test_coding_run_passes_claimed_paths_and_refuses_bad_shapes(self):
+        from stynpilot import managed_activity
+        args = {"workspace": "app", "recipe": "opencode-run", "args": ["TASK.md"], "client": "assistant",
+                "relay_id": "a" * 32, "writable": "src"}
+        with patch.object(managed_activity, "current", return_value={"kind": "inference", "job_id": "a" * 32}):
+            answer = self.service.handle({"op": "runner", "call": "coding_run", "args": args})
+        self.assertEqual(answer.get("error"), "runner_call_invalid")

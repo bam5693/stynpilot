@@ -1563,7 +1563,14 @@ class Executor:
         from ..server.clients import KINDS
         from ..board import NAME as board_names
         projects = payload.get("projects")
-        if (set(payload) != self._RUNNER_KEYS | self._BOARD_KEYS or payload["owner"] != self.owner
+        # Dev43 #5: or the LOCAL coding worker's identity, requested by an enrolled client (``client``), never able
+        # to assign work. Its name and kind are fixed.
+        worker = "worker" in payload
+        if worker and (payload["worker"] != "stynpilot-local-coder" or payload.get("client_kind") != "local"
+                       or payload.get("client_name") != "local-coder" or payload.get("can_assign") is not False):
+            raise ExecutionDenied("board_enrollment_invalid")
+        if (set(payload) != self._RUNNER_KEYS | self._BOARD_KEYS | ({"worker"} if worker else set())
+                or payload["owner"] != self.owner
                 or payload["device"] != self.device or payload["name"] != "task-board"
                 or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])
                 or payload["client_kind"] not in KINDS
@@ -1792,7 +1799,11 @@ class Executor:
                         raise ExecutionDenied("coding_worker_needs_the_inference_claim")
                 except managed_activity.ActivityError as error:
                     raise ExecutionDenied(error.code) from None
-                started = jobs.run(path, recipe, extra, relay_id=relay_id)
+                writable = args.get("writable")
+                if writable is not None and (type(writable) is not list or not all(type(w) is str for w in writable)):
+                    raise ExecutionDenied("runner_call_invalid")
+                started = (jobs.run(path, recipe, extra, relay_id=relay_id) if writable is None
+                           else jobs.run(path, recipe, extra, relay_id=relay_id, writable=writable))
             else:
                 started = jobs.run(path, recipe, extra)
             return {"job_id": started["job_id"], "argv": started["argv"], "limits": started["limits"]}

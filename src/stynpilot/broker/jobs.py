@@ -204,6 +204,19 @@ class JobRunner:
             raise JobError("dependency_snapshot_invalid")
         return files, answer["npmrc"]
 
+    def claimed_paths(self, path, names):
+        """Dev43 #5: absolute paths of the board-claimed files/folders a delegated coding job may write, each checked
+        owner-side (no links, plain file or folder, same file system). Root never opens the workspace itself."""
+        real = self._workspace_ok(path)
+        if type(names) not in (list, tuple) or not 1 <= len(names) <= 8 or len(set(names)) != len(names) \
+                or not all(type(n) is str and runner._relpath(n) for n in names):
+            raise JobError("claimed_paths_invalid")
+        answer = self._ask("claimed_paths", 20, name=os.path.basename(real), paths=list(names))
+        kinds = answer.get("kinds")
+        if type(kinds) is not dict or set(kinds) != set(names) or any(k not in ("dir", "file") for k in kinds.values()):
+            raise JobError("claimed_paths_invalid")
+        return [os.path.join(real, n) for n in sorted(names)]
+
     def enroll(self, path):
         """The workspace folder is created (if missing), checked and given its access by the OWNER-side helper in one step; this
         root-side code never looks at the home folder."""
@@ -457,7 +470,7 @@ class JobRunner:
         except tools.ToolError as error:
             raise JobError(error.code) from None
 
-    def run(self, workspace, recipe_id, args, *, relay_id=None):
+    def run(self, workspace, recipe_id, args, *, relay_id=None, writable=None):
         self.require_ready()
         real = self._workspace_ok(workspace)                                                      # still the same real folder
         if real != workspace:
@@ -473,6 +486,11 @@ class JobRunner:
             if not getattr(self.backend, "enforces_limits", False):
                 raise JobError("coding_worker_needs_the_systemd_sandbox")
             limits["coding"] = self.coding_binds(relay_id)
+            if writable is not None:
+                # Delegated board task: the workspace is read-only except exactly the task's claimed paths.
+                limits["writable"] = self.claimed_paths(real, writable)
+        elif writable is not None:
+            raise JobError("writable_paths_only_for_coding")
         if recipe.browser:
             from . import tools
             if not getattr(self.backend, "enforces_limits", False):
@@ -544,10 +562,16 @@ class JobRunner:
                         raise JobError("workspace_git_busy")
                     if not self._db.execute("select 1 from workspaces where path=?", (real,)).fetchone():
                         raise JobError("workspace_not_enrolled")
+                    if limits.get("writable") and running:
+                        # Nothing else may be changing the folder while the claimed paths are checked and bound.
+                        raise JobError("workspace_busy_for_delegated_coding")
                 # Look at everything that exists NOW: ordinary files get sandbox access, protected names lose it and are hidden.
                 # Anything the helper cannot see completely is a refusal (never a partial scan).
                 done = self._ask("grant", name=os.path.basename(real))
                 masked = self._safe_masked(real, [real + "/" + p for p in done["protected"]])
+                if limits.get("writable"):
+                    limits = dict(limits, writable=self.claimed_paths(
+                        real, [os.path.relpath(p, real) for p in limits["writable"]]))       # re-checked under the lock
             masked = list(masked or [])
             base = self._measure(real, local=not need_enrolled)
             if base["free"] < self.disk_start_free or (base["itotal"] > 0 and base["ifree"] < self.inode_start * base["itotal"]):

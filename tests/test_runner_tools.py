@@ -1103,3 +1103,73 @@ class RunnerToolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(create_server is None, "MCP SDK not installed")
+class Dev43WorkforceAndBrowserTests(unittest.TestCase):
+    setUp, make_server, call, d, authorize = (RunnerToolTests.setUp, RunnerToolTests.make_server, RunnerToolTests.call,
+                                              RunnerToolTests.d, RunnerToolTests.authorize)
+
+    def invoke(self, operation, arguments, token="chatgpt"):
+        return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+
+    def test_local_worker_identity_is_requested_for_owner_approval_and_never_assigns(self):
+        from stynpilot.board import Board
+        from stynpilot.server.local_workers import LOCAL_CODER
+        from stynpilot.service import apply_board_enrollments
+        board = Board(self.tmp / "state" / "task-board.sqlite3")
+        self.server = self.make_server(task_board=board)
+        filed = self.invoke("board.request-local-worker", {"projects": ["app"]})
+        self.assertTrue(filed["ok"], filed)
+        payload = self.store.payload(filed["result"]["request_id"])
+        self.assertEqual((payload["client"], payload["worker"], payload["client_kind"], payload["can_assign"]),
+                         ("chatgpt-connector", LOCAL_CODER, "local", False))
+        self.assertFalse(filed["result"]["approved_by_ai"])
+        self.assertEqual(apply_board_enrollments(board, self.store), 0)          # nothing until the owner decides
+        self.assertIn("local-coder", " ".join(filed["result"]["summary"]))
+        rid = filed["result"]["request_id"]
+        self.now[0] += timedelta(minutes=1)
+        for a, b in (("pending", "approved"), ("approved", "running")):
+            self.store.transition(rid, a, b)
+        self.store.transition(rid, "running", "done", result={"ok": True})
+        self.assertEqual(apply_board_enrollments(board, self.store), 1)
+        self.assertTrue(board.active(LOCAL_CODER))
+        self.assertFalse(board.active("chatgpt-connector"))            # the requester itself gains nothing
+
+    def test_direct_file_tools_refuse_paths_another_identity_claims(self):
+        from stynpilot.board import Board
+        board = Board(self.tmp / "state" / "task-board.sqlite3")
+        board.enroll_assistant("chatgpt-connector", "chatgpt", "chatgpt", ["app"], can_assign=True)
+        board.enroll_assistant("claude-connector", "claude", "claude", ["app"])
+        self.server = self.make_server(task_board=board)
+        self.authorize("app")
+        board.create("chatgpt-connector", "app", "ChatGPT edits src", claims=["path:src"])
+        write = {"workspace_name": "app", "path": "src/a.py", "content": "x = 1\n"}
+        refused = self.call("workspace_write", self.d(**write), "claude")
+        self.assertEqual(refused.get("error"), "path_claimed_by_another_task", refused)
+        self.assertTrue(self.call("workspace_write", self.d(**write), "chatgpt")["ok"])       # its own claim
+        self.assertTrue(self.call("workspace_write", self.d(**dict(write, path="docs/b.md")), "claude")["ok"])
+        moved = self.call("workspace_move", self.d(workspace_name="app", source="docs/b.md", destination="src/b.md"),
+                          "claude")
+        self.assertEqual(moved.get("error"), "path_claimed_by_another_task", moved)
+
+    def test_browser_operations(self):
+        self.authorize("app")
+        started = self.invoke("browser.test", {"workspace": "app", "spec_file": "tests/browser.json"})
+        self.assertTrue(started["ok"], started)
+        self.assertEqual(self.broker.calls[-1], ("run", {"workspace": "app", "recipe": "browser-test",
+                                                         "args": ["tests/browser.json"], "client": "chatgpt-connector"}))
+        self.assertFalse(self.invoke("browser.test", {"workspace": "app", "spec_file": "../x.json"})["ok"])
+        filed = self.invoke("browser.request-install", {})
+        self.assertTrue(filed["ok"], filed)
+        payload = self.store.payload(filed["result"]["request_id"])
+        self.assertEqual((payload["action"], payload["name"]), ("tool_install", "browser"))
+        self.assertIn("Chromium 158.0.0", " ".join(filed["result"]["summary"]))
+        results = self.projects / "app" / "stynpilot-browser-results"
+        results.mkdir()
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (10).to_bytes(4, "big") + (20).to_bytes(4, "big") + b"x"
+        (results / "home-mobile.png").write_bytes(png)
+        shot = self.invoke("browser.screenshot", {"workspace": "app", "name": "home-mobile.png"})
+        self.assertEqual((shot["result"]["width"], shot["result"]["height"]), (10, 20))
+        self.assertFalse(self.invoke("browser.screenshot", {"workspace": "app", "name": "../../.env"})["ok"])
+        self.assertFalse(self.invoke("browser.screenshot", {"workspace": "other", "name": "home-mobile.png"})["ok"])

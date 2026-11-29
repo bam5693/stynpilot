@@ -249,7 +249,7 @@ IO_WRITE_BPS = 64 * 1024 * 1024    # EXACT bytes per second ceiling per disk (sy
 RESOLVER_FILE = "/run/systemd/resolve/stub-resolv.conf"
 
 
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None, browser=None):
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None, browser=None, writable=None):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -305,6 +305,15 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
                   "IPAddressDeny=any", "IPAddressAllow=127.0.0.0/8",
                   "BindPaths=%s:/run/stynpilot-inference.sock" % relay,
                   "BindReadOnlyPaths=%s:/run/stynpilot-opencode" % binary]
+    if writable is not None:
+        # Dev43 #5: a board-delegated coding job writes ONLY its task's claimed paths; the rest is read-only.
+        if (coding is None or not writes or type(writable) not in (list, tuple) or not 1 <= len(writable) <= 8
+                or len(set(writable)) != len(writable)
+                or any(type(w) is not str or not _PATH_CHARS.fullmatch(w) or not w.startswith(workspace + "/")
+                       or ".." in w.split("/") or "/." in w for w in writable)):
+            raise RunnerError("writable_paths_invalid")
+        props = [("BindReadOnlyPaths=" + workspace) if p == "BindPaths=" + workspace else p for p in props]
+        props += ["BindPaths=" + w for w in writable]
     if browser is not None:
         if (network or coding is not None or type(browser) is not str
                 or not re.fullmatch(r"/var/lib/stynpilot-tools/browser-[0-9.]{1,20}-[0-9.]{1,20}", browser)):

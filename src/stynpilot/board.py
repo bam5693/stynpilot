@@ -511,6 +511,52 @@ class Board:
             return self._view(db, self._row(db, task_id))
         return self._run(client_id, "finish", body)
 
+    def release(self, client_id, task_id, lease_id, note=""):
+        """Give a held task back for a bounded retry (Dev43 #5): queued again while attempts remain, otherwise
+        blocked for the owner. Fenced by the lease, like progress and finish."""
+        def body(db):
+            row = self._fenced(db, client_id, task_id, lease_id)
+            state = "queued" if row["attempts"] < MAX_ATTEMPTS else "blocked"
+            db.execute("UPDATE tasks SET state=?,note=?,lease_id=NULL,lease_deadline=NULL,updated=? WHERE task_id=?",
+                       (state, _text(note, 300, empty=True), self.clock(), task_id))
+            self._event(db, client_id, "release", task_id, state)
+            return self._view(db, self._row(db, task_id))
+        return self._run(client_id, "release", body)
+
+    # -- owner-side reads (never assistant tools) --------------------------------------------
+    def origin(self, task_id):
+        """Who asked for a task and what it covers, for the owner-side local-worker dispatcher."""
+        with self._tx() as db:
+            row = self._row(db, task_id) if type(task_id) is str else None
+            if row is None:
+                return None
+            return {"task_id": row["task_id"], "project": row["project"], "creator": row["creator"],
+                    "assignee": row["assignee"], "kind": row["task_kind"], "state": row["state"],
+                    "claims": json.loads(row["claims"]), "attempts": row["attempts"], "lease_id": row["lease_id"]}
+
+    def active(self, client_id):
+        """Whether an identity is enrolled and enabled (owner-side check)."""
+        with self._tx() as db:
+            return bool(type(client_id) is str and db.execute(
+                "SELECT 1 FROM assistants WHERE client_id=? AND enabled=1", (client_id,)).fetchone())
+
+    def path_claimed_by_other(self, project, rel, client_id):
+        """The id of an active task in ``project`` that claims ``rel`` (or a folder above or below it) and is held
+        by another identity, else None. Lets direct file tools respect the board's claims too."""
+        try:
+            wanted = _claim("path:" + rel)
+            proj = _name(project)
+        except Denied:
+            return None
+        with self._tx() as db:
+            for row in db.execute("SELECT task_id,assignee,claims FROM tasks WHERE project=? AND state IN "
+                                  "('queued','running')", (proj,)):
+                if row["assignee"] == client_id:
+                    continue
+                if any(_overlap(_claim(c), wanted) for c in json.loads(row["claims"]) if c.startswith("path:")):
+                    return row["task_id"]
+        return None
+
     def withdraw(self, client_id, task_id):
         """Cancel a task. Only its creator or assignee may. The worker's next checkpoint gets lease_lost."""
         def body(db):

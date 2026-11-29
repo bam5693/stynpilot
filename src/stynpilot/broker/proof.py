@@ -206,6 +206,13 @@ def render_summary(payload):
                     "Stored by StyNpilot where no AI can change it; it runs only inside the network-less coding "
                     "sandbox and reaches only your local model." % OPENCODE_SHA512[:16],
                     "Nothing else is installed or changed.", expires]
+        if payload.get("action") == "board_enroll" and "worker" in payload:
+            return ["Give the LOCAL coding worker (%s, OpenCode on your local model) an identity on the shared task "
+                    "board, as asked by %s." % (payload.get("worker"), payload.get("client")),
+                    "Projects: %s. It can never assign tasks. Assistants you allowed to assign may give it work; "
+                    "each job runs in the network-less coding sandbox and can change only the files its task "
+                    "claims." % ", ".join(payload.get("projects") or []),
+                    "The board grants no permission. You can revoke this identity at any time.", expires]
         if payload.get("action") == "board_enroll":
             return ["Give AI client %s (%s, \"%s\") its own identity on the shared task board." % (
                         payload.get("client"), payload.get("client_kind"), payload.get("client_name")),

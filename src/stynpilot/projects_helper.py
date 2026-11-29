@@ -778,7 +778,56 @@ def op_dependency_files(request):
     return {"files": files, "npmrc": npmrc}
 
 
-OPS = {"dependency_files": op_dependency_files, "prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
+_CLAIM_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@-]{0,100}")
+
+
+def op_claimed_paths(request):
+    """Dev43 #5: what each board-claimed path in a workspace is, checked owner-side and fd-relative: every component
+    a real folder on the workspace's own file system (no links, nothing hidden), the last one a folder or a
+    single-link regular file. Root binds ONLY these writable for a delegated coding job; nothing is changed here."""
+    path = _workspace(request)
+    names = request.get("paths")
+    if type(names) is not list or not 1 <= len(names) <= 8 or len(set(names)) != len(names):
+        raise Refuse("claimed_paths_invalid")
+    rootfd, info = _open_root(path)
+    kinds = {}
+    try:
+        for rel in names:
+            parts = rel.split("/") if type(rel) is str and len(rel) <= 160 else None
+            if not parts or any(not _CLAIM_PART.fullmatch(p) or p in (".", "..") for p in parts) \
+                    or is_protected_name(parts[0]):
+                raise Refuse("claimed_path_invalid")
+            fd = os.dup(rootfd)
+            try:
+                for part in parts[:-1]:
+                    try:
+                        nxt = os.open(part, _DIR, dir_fd=fd)
+                    except OSError:
+                        raise Refuse("claimed_path_not_a_plain_folder") from None
+                    os.close(fd)
+                    fd = nxt
+                    if os.fstat(fd).st_dev != info.st_dev:
+                        raise Refuse("claimed_path_other_file_system")
+                try:
+                    st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    raise Refuse("claimed_path_missing") from None
+            finally:
+                os.close(fd)
+            if st.st_dev != info.st_dev:
+                raise Refuse("claimed_path_other_file_system")
+            if stat.S_ISDIR(st.st_mode):
+                kinds[rel] = "dir"
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                kinds[rel] = "file"
+            else:
+                raise Refuse("claimed_path_not_a_plain_file_or_folder")
+    finally:
+        os.close(rootfd)
+    return {"kinds": kinds}
+
+
+OPS = {"dependency_files": op_dependency_files, "claimed_paths": op_claimed_paths, "prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
        "grant": op_grant, "unenroll": op_unenroll, "protected": op_protected, "import_checkout": op_import_checkout,
        "deckplay_snapshot_preview": op_deckplay_snapshot_preview, "deckplay_snapshot_checkout": op_deckplay_snapshot_checkout,
        "deckplay_checkout_cleanup": op_deckplay_checkout_cleanup, "archive_receive": op_archive_receive,

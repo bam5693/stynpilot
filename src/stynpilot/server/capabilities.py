@@ -51,6 +51,10 @@ class WorkspaceNameInput(EmptyInput):
     workspace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+class BoardLocalWorkerRequest(EmptyInput):
+    projects: list[str] = Field(min_length=1, max_length=16)
+
+
 class BrowserTestInput(WorkspaceNameInput):
     spec_file: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,120}$")
 

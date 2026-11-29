@@ -15,6 +15,7 @@ same steps, same commits, same destinations, same permission boundaries, nothing
 import hashlib
 import json
 
+from .. import catalog
 from . import repository_auth
 
 ACTION = "batch"
@@ -27,6 +28,11 @@ STEP_ACTIONS = frozenset({"repo_push", "repository_authorize", "repository_revok
                           "repository_resume", repository_auth.SHARE, "lab_enroll", "workspace_access", "enroll",
                           "unenroll", "setup", "deckplay_publish"})
 KEYS = frozenset({"kind", "action", "name", "owner", "device", "expires_at", "operations", "supersedes"})
+# Dev40: catalog software installs may also be grouped, but never mixed with runner steps (an install holds the
+# installer's operation lock for its whole change, with its own backup and rollback). AI-named ("generic") packages
+# stay single requests: their approval page shows a download inspection that a batch page does not repeat.
+INSTALL = "install"
+INSTALL_KEYS = frozenset({"schema", "owner", "device", "steps", "backup", "rollback", "software"})
 _REPOSITORY_STEPS = repository_auth.ACTIONS | {repository_auth.SHARE}
 
 
@@ -55,15 +61,37 @@ def check_shape(payload, owner, device):
     if len(json.dumps(steps, sort_keys=True)) > MAX_MANIFEST:
         raise BatchError("batch_too_large")
     seen = set()
+    families = set()
     for step in steps:
-        if (type(step) is not dict or step.get("kind") != "runner" or step.get("action") not in STEP_ACTIONS
-                or "expires_at" in step or step.get("owner") != owner or step.get("device") != device):
+        if type(step) is not dict or "expires_at" in step or step.get("owner") != owner or step.get("device") != device:
+            raise BatchError("batch_step_not_allowed")
+        if is_install(step):
+            families.add(INSTALL)
+        elif step.get("kind") == "runner" and step.get("action") in STEP_ACTIONS:
+            families.add("runner")
+        else:
             raise BatchError("batch_step_not_allowed")
         digest = manifest_digest(step)
         if digest in seen:
             raise BatchError("batch_duplicate_step")
         seen.add(digest)
+    if len(families) != 1:
+        raise BatchError("batch_mixed_kinds")
     return steps
+
+
+def is_install(step):
+    """A catalog install plan (the exact single-request payload, minus its expiry)."""
+    return (type(step) is dict and set(step) == INSTALL_KEYS and type(step.get("software")) is str
+            and not catalog.is_generic(step["software"]))
+
+
+def installs(steps):
+    return any(is_install(step) for step in steps)
+
+
+def step_action(step):
+    return INSTALL if is_install(step) else step["action"]
 
 
 def step_payload(step, expires_at):
@@ -72,11 +100,12 @@ def step_payload(step, expires_at):
 
 
 def touches_repositories(steps):
-    return any(step["action"] in _REPOSITORY_STEPS for step in steps)
+    return any(step.get("action") in _REPOSITORY_STEPS for step in steps)
 
 
 _STEP_RESULT = ("ok", "stopped", "changed_anything", "action", "repository", "branch", "commit", "workspace",
-                "recipient", "expires", "state", "service_account", "entries", "runner_user", "enabled")
+                "recipient", "expires", "state", "service_account", "entries", "runner_user", "enabled", "software",
+                "rollback_id", "backup_verified", "restored_from_backup")
 
 
 def classify(result):

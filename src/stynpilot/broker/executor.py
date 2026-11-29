@@ -1132,6 +1132,28 @@ class Executor:
     def _batch_admin(self, payload, proof_token, challenge):
         """One passkey approval, then each step in order: re-validated, recorded, run, recorded. Stops at the first
         failure; a re-approval of the same manifest resumes after the last finished step."""
+        steps = payload.get("operations") if type(payload) is dict else None
+        if type(steps) is list and batch.installs(steps):
+            # A batch of catalog installs holds the operation lock for the whole batch, exactly as one install does.
+            try:
+                with statelock.operation(self.dir):
+                    return self._batch_locked(payload, proof_token, challenge)
+            except statelock.Busy:
+                raise ExecutionDenied("a_backup_or_restore_is_running_try_again") from None
+        return self._batch_locked(payload, proof_token, challenge)
+
+    def _install_step(self, single):
+        """One catalog install inside an approved batch: the single-install checks and change, under that step's own
+        request ID (its download folder and rollback ledger entry). ``_install_apt`` raises only before the machine
+        can change; every failure after that point is returned by ``_recover`` with its proven state."""
+        content = self._check_install_payload(single)
+        try:
+            result = self._install_apt(payload_hash(single)[0], content)
+        except ExecutionDenied as stopped:
+            return {"ok": False, "stopped": stopped.code, "changed_anything": False, "software": content["software"]}
+        return {**result, "software": content["software"]}
+
+    def _batch_locked(self, payload, proof_token, challenge):
         try:
             self._check_payload(payload)
             steps = payload["operations"]
@@ -1141,34 +1163,34 @@ class Executor:
             for index, step in enumerate(steps):
                 single = batch.step_payload(step, payload["expires_at"])
                 if stopped is not None:
-                    results.append({"step": index + 1, "action": step["action"], "state": "not_run"})
+                    results.append({"step": index + 1, "action": batch.step_action(step), "state": "not_run"})
                     continue
                 if self.runs.batch_step(manifest, index)["state"] == "done":
-                    results.append({"step": index + 1, "action": step["action"], "state": "already_done"})
+                    results.append({"step": index + 1, "action": batch.step_action(step), "state": "already_done"})
                     continue
                 try:
                     self._check_payload(single)              # the state may have changed since the owner approved
                 except ExecutionDenied as refused:
                     stopped = refused.code
-                    results.append({"step": index + 1, "action": step["action"], "state": "refused", "stopped": refused.code})
+                    results.append({"step": index + 1, "action": batch.step_action(step), "state": "refused", "stopped": refused.code})
                     continue
-                if step["action"] == "repo_push" and managed_activity.held(self.dir):
+                if batch.step_action(step) == "repo_push" and managed_activity.held(self.dir):
                     # known before anything is sent: stop without marking the step started (safe to resume)
                     stopped = "managed_activity_busy"
-                    results.append({"step": index + 1, "action": step["action"], "state": "refused", "stopped": stopped})
+                    results.append({"step": index + 1, "action": batch.step_action(step), "state": "refused", "stopped": stopped})
                     continue
                 self.runs.batch_step_start(manifest, index, rid)
                 try:
-                    result = self._runner_do(single)
+                    result = self._install_step(single) if batch.is_install(step) else self._runner_do(single)
                 except Exception as error:      # after dispatch: never assumed harmless (e.g. a push whose reply was lost)
                     code = getattr(error, "code", None)
-                    result = {"ok": False, "changed_anything": None, "action": step["action"],
+                    result = {"ok": False, "changed_anything": None, "action": batch.step_action(step),
                               "stopped": code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,80}", code)
                               else "unexpected_%s" % type(error).__name__}
                 public = batch.public_result(result)
                 state = batch.classify(result)
                 self.runs.batch_step_finish(manifest, index, state, public)
-                results.append({"step": index + 1, "action": step["action"], "state": state, "result": public})
+                results.append({"step": index + 1, "action": batch.step_action(step), "state": state, "result": public})
                 if state != "done":
                     stopped = public.get("stopped") or "batch_step_outcome_unverified"
                     unverified = unverified or state == "unverified"

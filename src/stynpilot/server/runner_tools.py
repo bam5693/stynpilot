@@ -880,7 +880,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 for rid in replaced:
                     row = store.status(rid, owner=owner, device=device_id, client=proposer.client)
                     single = store.payload(rid)
-                    if row["state"] != "pending" or single.get("kind") != "runner":
+                    if row["state"] != "pending" or not (
+                            single.get("kind") == "runner" if row["kind"] == "runner" else row["kind"] == "install"):
                         raise RequestError("batch_request_not_replaceable")
                     steps.append({key: value for key, value in single.items() if key != "expires_at"})
             expires = now() + timedelta(minutes=20)

@@ -858,3 +858,87 @@ class BrokerSocketTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(jwt is None, "PyJWT/cryptography not installed")
+class InstallBatchTests(unittest.TestCase):
+    """Dev40: several catalog installs, one passkey approval; each install keeps its own checks, backup and rollback.
+    Borrows the fake machine fixture without re-running BrokerTests' own tests."""
+    setUpClass = classmethod(BrokerTests.setUpClass.__func__)
+    generic_plan = BrokerTests.generic_plan
+
+    def setUp(self):
+        BrokerTests.setUp(self)
+        from unittest.mock import patch
+        entries = patch.dict(catalog._ENTRIES, {"ncdu": {"kind": "apt", "title": "ncdu (disk usage)",
+                                                        "packages": ("ncdu",), "note": "fixture"}})
+        entries.start()
+        self.addCleanup(entries.stop)
+
+    def catalog_plan(self, software):
+        from stynpilot.broker import apt
+        validated, _ = catalog.install_plan(software, owner=OWNER, device=DEVICE,
+                                            resolve_apt=lambda names: apt.resolve(names, self.machine))
+        self.machine.commands.clear()
+        return {k: v for k, v in validated.content().items() if k != "expires_at"}
+
+    def batch(self, steps, minutes=20):
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"kind": "runner", "action": "batch", "name": "batch", "owner": OWNER, "device": DEVICE,
+                "expires_at": expires, "operations": steps, "supersedes": []}
+
+    def approve(self, payload, passkey=True):
+        from unittest.mock import patch
+        challenge = self.executor.challenge(payload, "approve")
+        proof = ("proof-" + os.urandom(8).hex(), {"kid": "fixture"} if passkey else None)
+        with patch.object(self.executor, "_prove", return_value=proof), patch.object(self.executor, "_used_passkey"):
+            return challenge["summary"], self.executor.runner_admin(payload, "token", challenge["challenge"])
+
+    def test_two_catalog_installs_are_one_passkey_approval_with_their_own_backups(self):
+        steps = [self.catalog_plan("htop"), self.catalog_plan("ncdu")]
+        payload = self.batch(steps)
+        with self.assertRaises(ExecutionDenied) as refused:
+            self.approve(payload, passkey=False)
+        self.assertEqual(refused.exception.code, "batch_requires_passkey")
+        self.assertEqual(self.machine.installed, {"bash": "5.2"})
+        summary, result = self.approve(self.batch(steps, minutes=21))
+        text = " ".join(summary)
+        self.assertIn("exactly these 2 steps", text)
+        self.assertTrue("htop" in text and "ncdu" in text)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([s["state"] for s in result["steps"]], ["done", "done"])
+        self.assertEqual(self.machine.installed, {"bash": "5.2", "htop": "3.3.0-4build1", "libnl-3-200": "3.7.0",
+                                                  "ncdu": "2.3-1", "libncurses6": "6.4"})
+        for step in result["steps"]:
+            entry = self.executor.ledger.rollbackable(step["result"]["rollback_id"], software=step["result"]["software"],
+                                                      owner=OWNER, device=DEVICE)
+            self.assertEqual(entry["snapshot_verified"], 1)
+        self.assertEqual(len(self.machine.changes()), 2)                 # two separate exact transactions
+
+    def test_failed_install_stops_the_batch_restored_and_the_same_manifest_resumes(self):
+        steps = [self.catalog_plan("htop"), self.catalog_plan("ncdu")]
+        self.machine.fail_install = True
+        _, first = self.approve(self.batch(steps))
+        self.assertFalse(first["ok"])
+        self.assertEqual([s["state"] for s in first["steps"]], ["failed", "not_run"])
+        self.assertTrue(first["steps"][0]["result"]["restored_from_backup"])
+        self.assertTrue(first["resumable"])
+        self.assertEqual(self.machine.installed, {"bash": "5.2"})
+        self.machine.fail_install = False
+        _, again = self.approve(self.batch(steps, minutes=25))
+        self.assertTrue(again["ok"], again)
+        self.assertEqual([s["state"] for s in again["steps"]], ["done", "done"])
+
+    def test_installs_never_mix_with_runner_steps_and_ai_named_packages_stay_single(self):
+        push = {"kind": "runner", "action": "repo_push", "name": "stynpilot", "owner": OWNER, "device": DEVICE,
+                "client": "assistant", "repository": "stynpilot", "branch": "work/x", "commit": "a" * 40,
+                "expected_remote": "0" * 40}
+        generic = {k: v for k, v in self.generic_plan().items() if k != "expires_at"}
+        for steps, code in (([self.catalog_plan("htop"), push], "batch_mixed_kinds"),
+                            ([self.catalog_plan("htop"), generic], "batch_step_not_allowed"),
+                            ([self.catalog_plan("htop"), {**self.catalog_plan("ncdu"), "extra": 1}],
+                             "batch_step_not_allowed")):
+            with self.subTest(code=code), self.assertRaises(ExecutionDenied) as refused:
+                self.executor.challenge(self.batch(steps), "approve")
+            self.assertEqual(refused.exception.code, code)
+        self.assertEqual(self.machine.changes(), [])

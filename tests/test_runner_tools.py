@@ -427,6 +427,32 @@ class RunnerToolTests(unittest.TestCase):
                          "deckplay_publication_provenance_unavailable")
         self.assertFalse(invoke(args, "readonly")["ok"])
 
+    def test_catalog_install_requests_can_be_grouped_into_one_owner_approval(self):
+        from stynpilot.server.clients import Proposer
+        proposer = Proposer("chatgpt-connector", "chatgpt", "chatgpt", OWNER)
+        rids = []
+        for software, package in (("htop", "htop"), ("ncdu", "ncdu")):
+            plan = {"schema": 1, "owner": OWNER, "device": DEVICE, "software": software,
+                    "steps": [{"kind": "apt", "packages": [{"name": package, "version": "1.0"}]}],
+                    "backup": "required-before-mutation", "rollback": "restore-verified-snapshot",
+                    "expires_at": "2026-11-22T18:00:00Z"}
+            receipt, _ = self.store.submit(kind="install", software=software, device=DEVICE, owner=OWNER,
+                                           proposer=proposer, payload=plan, summary=["fixture"],
+                                           expires=self.now[0].timestamp() + 600)
+            rids.append(receipt["request_id"])
+
+        def invoke(arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation="approvals.request-batch", arguments=arguments,
+                                                        version=1), token)
+        self.assertFalse(invoke({"request_ids": rids}, "claude")["ok"])             # only the filer's own requests
+        filed = invoke({"request_ids": rids})
+        self.assertTrue(filed["ok"], filed)
+        payload = self.store.payload(filed["result"]["request_id"])
+        self.assertEqual([step["software"] for step in payload["operations"]], ["htop", "ncdu"])
+        self.assertTrue(all("expires_at" not in step for step in payload["operations"]))
+        for rid in rids:
+            self.assertEqual(self.store.status(rid, owner=OWNER, device=DEVICE)["state"], "superseded")
+
     def test_four_distinct_push_requests_become_one_owner_approval(self):
         """Dev39 review B1, through the public push tool exactly as an assistant uses it."""
         def push(n, token="claude"):

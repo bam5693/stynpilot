@@ -177,7 +177,7 @@ class RequestStore:
             for old in replaced:
                 row = db.execute("SELECT * FROM requests WHERE request_id=?", (old,)).fetchone()
                 if (row is None or row["state"] != "pending" or row["owner"] != owner or row["device"] != device
-                        or row["client"] != proposer.client or row["kind"] != "runner"):
+                        or row["client"] != proposer.client or row["kind"] not in ("runner", "install")):
                     raise RequestError("batch_request_not_replaceable")
                 single = json.loads(row["payload"])
                 single.pop("expires_at", None)

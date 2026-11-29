@@ -85,7 +85,7 @@ def main(src):
     from stynpilot.broker import jobs
 
     if subprocess.run(["id", "owner"], capture_output=True).returncode:
-        sh("useradd", "-m", "-u", "1000", "-s", "/bin/bash", "owner")
+        sh("useradd", "-m", "-s", "/bin/bash", "owner")
     owner = pwd.getpwnam("owner")
     home = Path(owner.pw_dir)
     os.chmod(home, 0o750)

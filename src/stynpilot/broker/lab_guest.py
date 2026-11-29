@@ -1,0 +1,332 @@
+"""Installer-managed KVM lab guests (Dev43 re-review 3): no owner terminal, no owner-home cache, no root shell.
+
+* Tools come from the Ubuntu archive through the ordinary catalog install (``kvm-lab``: qemu-system-x86, qemu-utils,
+  ovmf, genisoimage, ubuntu-cloudimage-keyring), with its signed downloads, backup and rollback.
+* The guest image is fetched by a confined unit (dynamic user, no AF_UNIX, IP egress only to
+  cloud-images.ubuntu.com) and kept ROOT-owned in ``CACHE`` only after root verified the Ubuntu cloud-image
+  signature over SHA256SUMS (gpgv, distribution keyring) and the image digest. It is re-hashed at every launch.
+* A guest job boots a fresh copy-on-write overlay of that image under QEMU/KVM in a transient unit: dynamic user in
+  the ``kvm`` group, only ``/dev/kvm`` as a device, ``PrivateNetwork=yes`` and ``-nic none``, no home folders, the
+  image and two root-built read-only ISOs bound in, bounded memory, tasks and time. Inside the disposable guest the
+  candidate's fixed check runs as root and must print the scenario marker on the serial line.
+"""
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import tarfile
+import threading
+import time
+from pathlib import Path
+
+from .. import dev_lab_guest, dev_lab_policy
+from ..lab_guest_fetch import FILES, IMAGE
+
+CACHE = Path("/var/lib/stynpilot-lab-guest")
+HOST = "cloud-images.ubuntu.com"
+TOOLS = {"emulator": "/usr/bin/qemu-system-x86_64", "image_tool": "/usr/bin/qemu-img",
+         "firmware": "/usr/share/ovmf/OVMF.fd", "firmware_data": "/usr/share/qemu",
+         "iso_tool": "/usr/bin/genisoimage", "verifier": "/usr/bin/gpgv",
+         "keyring": "/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"}
+CATALOG_ENTRY = "kvm-lab"
+MIN_DISK = 22 << 30
+MIN_MEMORY = 6 << 30
+GUEST_MEMORY_MIB = 3072
+FETCH_TIMEOUT = 3600
+_ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';sys.path.insert(0,'/usr/lib/stynpilot/lib');"
+          "from stynpilot.lab_guest_fetch import main;raise SystemExit(main())")
+EXIT = {4: "lab_guest_fetch_egress_not_restricted", 5: "lab_guest_fetch_failed"}
+SCENARIO = "guest_claimed_paths"
+MARKER = dev_lab_policy.SCENARIOS[SCENARIO][2]
+
+
+class GuestError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def addresses(resolve=socket.getaddrinfo):
+    found = set()
+    for _family, _, _, _, address in resolve(HOST, 443, proto=socket.IPPROTO_TCP):
+        ip = ipaddress.ip_address(address[0])
+        if not ip.is_global:
+            raise GuestError("lab_guest_host_address_not_public")
+        found.add("%s/%d" % (ip, ip.max_prefixlen))
+    if not found or len(found) > 32:
+        raise GuestError("lab_guest_host_unresolved")
+    return sorted(found)
+
+
+def fetch_command(unit, allowed):
+    properties = (
+        "DynamicUser=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "PrivateDevices=yes",
+        "PrivateIPC=yes", "NoNewPrivileges=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes", "ProtectProc=invisible", "RestrictNamespaces=yes", "LockPersonality=yes",
+        "RestrictAddressFamilies=AF_INET AF_INET6",                     # no UNIX sockets: no host services at all
+        "TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=8M",       # host /run is gone ...
+        "BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf",       # ... except the resolver file
+        "IPAddressDeny=any", "IPAddressAllow=127.0.0.53/32 " + " ".join(allowed),
+        "RuntimeMaxSec=%ds" % FETCH_TIMEOUT, "TimeoutStopSec=5s", "MemoryMax=512M", "MemorySwapMax=0",
+        "TasksMax=32", "CPUQuota=100%", "LimitCORE=0", "LimitFSIZE=0", "KillMode=control-group",
+        "InaccessiblePaths=-/var/lib/stynpilot-installer -/etc/stynpilot -%s" % CACHE,
+        "Environment=HOME=/tmp LC_ALL=C.UTF-8")
+    cmd = ["/usr/bin/systemd-run", "--pipe", "--wait", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
+    cmd += ["--property=" + p for p in properties]
+    return cmd + ["--", "/usr/bin/python3", "-IB", "-c", _ENTRY]
+
+
+def receive(stream, folder):
+    """Exactly the three fixed regular files, each within its cap; nothing else is ever written."""
+    limits = dict(FILES)
+    seen = set()
+    try:
+        with tarfile.open(fileobj=stream, mode="r|") as archive:
+            for member in archive:
+                if (not member.isreg() or member.name not in limits or member.name in seen
+                        or not 0 < member.size <= limits[member.name]):
+                    raise GuestError("lab_guest_fetch_unexpected")
+                seen.add(member.name)
+                source = archive.extractfile(member)
+                fd = os.open(folder / member.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                with os.fdopen(fd, "wb") as out:
+                    shutil.copyfileobj(source, out, 1 << 20)
+    except (tarfile.TarError, OSError, EOFError):
+        raise GuestError("lab_guest_fetch_unexpected") from None
+    if seen != set(limits):
+        raise GuestError("lab_guest_fetch_incomplete")
+
+
+def _sha256(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _stopped(unit, run):
+    for _ in range(3):
+        run(["/usr/bin/systemctl", "kill", "--signal=SIGKILL", unit + ".service"], capture_output=True, timeout=5)
+        run(["/usr/bin/systemctl", "stop", unit + ".service"], capture_output=True, timeout=10)
+        state = run(["/usr/bin/systemctl", "is-active", unit + ".service"], capture_output=True, text=True,
+                    timeout=5).stdout.strip()
+        if state in ("inactive", "failed", "unknown", ""):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+class GuestCache:
+    """The one root-held, signature-verified guest image; one asynchronous fetch at a time."""
+
+    def __init__(self, cache=CACHE, *, popen=subprocess.Popen, run=subprocess.run, resolve=socket.getaddrinfo,
+                 verify=dev_lab_guest.verify_base_image, statvfs=os.statvfs, tools=TOOLS):
+        self.cache, self.popen, self.run, self.resolve = Path(cache), popen, run, resolve
+        self.verify, self.statvfs, self.tools = verify, statvfs, tools
+        self.lock = threading.Lock()
+        self.job = None
+        self.held = False
+
+    # -- what is there ---------------------------------------------------------------------------------
+    def record(self):
+        try:
+            data = json.loads((self.cache / "current" / "cache.json").read_text())
+        except (OSError, ValueError):
+            return None
+        return data if type(data) is dict and type(data.get("sha256")) is str else None
+
+    def image(self):
+        """The image path after re-hashing it against the record (root-owned, not writable by others)."""
+        record = self.record()
+        base = self.cache / "current"
+        path = base / IMAGE
+        try:
+            for p in (self.cache, base, path):
+                st = os.lstat(p)
+                if st.st_uid != 0 or st.st_mode & 0o022 or os.path.islink(p):
+                    raise GuestError("lab_guest_cache_unsafe")
+        except OSError:
+            raise GuestError("lab_guest_image_missing") from None
+        if record is None or _sha256(path) != record["sha256"]:
+            raise GuestError("lab_guest_image_changed")
+        return path
+
+    def status(self):
+        tools = {name: os.path.exists(path) for name, path in self.tools.items()}
+        record = self.record()
+        try:
+            info = self.statvfs(self.cache.parent)
+            free = info.f_bavail * info.f_frsize
+        except OSError:
+            free = None
+        memory = dev_lab_policy._available_memory()
+        checks = {"tools_installed": all(tools.values()), "image_verified": record is not None,
+                  "kvm_access": dev_lab_policy._kvm(), "disk_headroom": type(free) is int and free >= MIN_DISK,
+                  "memory_headroom": type(memory) is int and memory >= MIN_MEMORY}
+        job = dict(self.job) if self.job else None
+        return {"checks": checks, "tools": tools, "launch_ready": all(checks.values()), "scenario": SCENARIO,
+                "image": {k: record[k] for k in ("sha256", "size", "verified_at")} if record else None,
+                "fetch": job, "held": self.held,
+                "next": (None if all(checks.values()) else
+                         "install catalog entry %r (one approval)" % CATALOG_ENTRY if not checks["tools_installed"]
+                         else "run dev-lab.guest-prepare" if not checks["image_verified"] else "free memory or disk")}
+
+    # -- fetching --------------------------------------------------------------------------------------
+    def start(self):
+        with self.lock:
+            if self.held:
+                raise GuestError("lab_guest_fetch_held_unit_not_proven_stopped")
+            if self.job and self.job["state"] == "running":
+                return dict(self.job)
+            if not all(os.path.exists(self.tools[k]) for k in ("verifier", "keyring")):
+                raise GuestError("lab_guest_tools_missing_install_" + CATALOG_ENTRY)
+            info = self.statvfs(self.cache.parent)
+            if info.f_bavail * info.f_frsize < MIN_DISK:
+                raise GuestError("lab_guest_disk_headroom")
+            self.job = {"id": secrets.token_hex(8), "state": "running", "started": time.time(), "error": None}
+            job = self.job
+        threading.Thread(target=self._fetch, args=(job,), daemon=True, name="stynpilot-lab-guest-fetch").start()
+        return dict(job)
+
+    def _fetch(self, job):
+        unit = "stynpilot-lab-guest-fetch-" + job["id"]
+        self.cache.mkdir(mode=0o755, exist_ok=True)
+        os.chmod(self.cache, 0o755)
+        scratch = self.cache / (".tmp-" + job["id"])
+        state, error, proc = "failed", None, None
+        try:
+            scratch.mkdir(mode=0o700)
+            proc = self.popen(fetch_command(unit, addresses(self.resolve)), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            receive(proc.stdout, scratch)
+            code = proc.wait(timeout=FETCH_TIMEOUT + 60)
+            if code:
+                raise GuestError(EXIT.get(code, "lab_guest_fetch_failed"))
+            try:
+                self.verify(scratch / IMAGE)                   # gpgv over SHA256SUMS, then the image digest
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise GuestError("lab_guest_image_signature_or_digest_invalid") from None
+            digest = _sha256(scratch / IMAGE)
+            record = {"sha256": digest, "size": (scratch / IMAGE).stat().st_size, "verified_at": int(time.time()),
+                      "source": "https://%s/releases/26.04/release/%s" % (HOST, IMAGE)}
+            (scratch / "cache.json").write_text(json.dumps(record, sort_keys=True))
+            for p in scratch.iterdir():
+                os.chmod(p, 0o644)
+            os.chmod(scratch, 0o755)
+            current, old = self.cache / "current", self.cache / ".old"
+            shutil.rmtree(old, ignore_errors=True)
+            if current.exists():
+                os.rename(current, old)
+            os.rename(scratch, current)                       # atomic publication
+            shutil.rmtree(old, ignore_errors=True)
+            state = "done"
+        except GuestError as failure:
+            error = failure.code
+        except (OSError, subprocess.SubprocessError):
+            error = "lab_guest_fetch_failed"
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+            if proc is not None and not _stopped(unit, self.run):
+                self.held = True
+                error = error or "lab_guest_fetch_unit_not_proven_stopped"
+                state = "failed"
+            shutil.rmtree(scratch, ignore_errors=True)
+            with self.lock:
+                job.update(state=state, error=error, ended=time.time())
+
+
+# ---------------------------------------------------------------------------------------------- guest jobs
+SEED_USER_DATA = """#cloud-config
+bootcmd:
+  - [systemctl, stop, --no-block, systemd-networkd-wait-online.service]
+runcmd:
+  - |
+    set -u
+    trap 'systemctl poweroff --no-block' EXIT
+    test "$(cat /sys/class/dmi/id/product_name)" = STYNPILOT-DISPOSABLE || exit 1
+    test "$(ls /sys/class/net)" = lo || exit 1
+    mkdir -p /mnt/stynpilot-lab /root/candidate
+    mount -o ro,nosuid,nodev,noexec /dev/sr1 /mnt/stynpilot-lab || exit 1
+    cd /mnt/stynpilot-lab
+    test "$(cat commit)" = {commit} || exit 1
+    test "$(cat sha256sums)" = '{digest}  source.tar' || exit 1
+    sha256sum --strict -c sha256sums >/dev/ttyS0 || exit 1
+    echo "STYNPILOT_GUEST_CANDIDATE {commit}" >/dev/ttyS0
+    tar -C /root/candidate -xf source.tar || exit 1
+    for tool in setfacl systemd-run python3; do command -v "$tool" >/dev/null || echo "STYNPILOT_GUEST_MISSING $tool" >/dev/ttyS0; done
+    /usr/bin/python3 -I /root/candidate/tools/dev/claimed_paths_check.py /root/candidate/src >/dev/ttyS0 2>&1
+"""
+
+
+def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=subprocess.run):
+    """Root builds the two read-only ISOs from fixed text and the already digest-verified source archive."""
+    dev_lab_policy.scenario_request(commit, SCENARIO)
+    if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise GuestError("lab_source_digest_required")
+    if hashlib.sha256(source).hexdigest() != digest:
+        raise GuestError("lab_source_digest_mismatch")
+    work = folder / "media"
+    shutil.rmtree(work, ignore_errors=True)
+    (work / "seed").mkdir(parents=True, mode=0o700)
+    (work / "payload").mkdir(mode=0o700)
+    (work / "payload" / "source.tar").write_bytes(source)
+    (work / "payload" / "sha256sums").write_text("%s  source.tar\n" % digest)
+    (work / "payload" / "commit").write_text(commit + "\n")
+    (work / "seed" / "meta-data").write_text("instance-id: stynpilot-%s\nlocal-hostname: stynpilot-guest\n" % commit[:12])
+    (work / "seed" / "user-data").write_text(SEED_USER_DATA.format(commit=commit, digest=digest))
+    for volume, name in (("cidata", "seed"), ("SPARTIFACT", "payload")):
+        run([iso_tool, "-quiet", "-output", str(folder / (name + ".iso")), "-volid", volume, "-joliet", "-rock",
+             str(work / name)], env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(folder / (name + ".iso"), 0o644)
+    shutil.rmtree(work)
+    return folder / "seed.iso", folder / "payload.iso"
+
+
+_GUEST_WORKER = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
+                 "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
+                 "from stynpilot.dev_lab_guest_run import main;raise SystemExit(main(*sys.argv[1:]))")
+
+
+def guest_properties(unit, folder, image, seconds):
+    """The transient unit that runs QEMU for one guest job."""
+    state = unit.removesuffix(".service")
+    return {
+        "Slice": "system.slice", "DynamicUser": "yes", "SupplementaryGroups": "kvm",
+        "ExitType": "cgroup", "KillMode": "control-group", "SendSIGKILL": "yes", "Delegate": "no",
+        "TimeoutStartSec": "20s", "TimeoutStopSec": "10s", "RuntimeMaxSec": str(seconds),
+        "CPUQuota": "200%", "MemoryMax": "%dM" % (GUEST_MEMORY_MIB + 1024), "MemorySwapMax": "0", "TasksMax": "64",
+        "ProtectHome": "yes", "ProtectSystem": "strict", "ProtectControlGroups": "yes", "ProtectKernelModules": "yes",
+        "ProtectKernelTunables": "yes", "PrivateNetwork": "yes", "RestrictAddressFamilies": "AF_UNIX",
+        "NoNewPrivileges": "yes", "UMask": "0077", "DevicePolicy": "closed", "DeviceAllow": "/dev/kvm rw",
+        "PrivateTmp": "yes", "StateDirectory": state, "InaccessiblePaths": "-/run/stynpilot -/var/lib/stynpilot-installer",
+        "BindReadOnlyPaths": " ".join((str(image) + ":/run/stynpilot-lab/base.img",
+                                       str(folder / "seed.iso") + ":/run/stynpilot-lab/seed.iso",
+                                       str(folder / "payload.iso") + ":/run/stynpilot-lab/payload.iso",
+                                       str(folder / "dispatch") + ":/run/stynpilot-lab-dispatch")),
+        "StandardOutput": "append:" + str(folder / "result"),
+        "StandardError": "journal", "LimitFSIZE": "20G", "LimitCORE": "0",
+    }
+
+
+def guest_command(row, folder, image, seconds, unit):
+    command = ["/usr/bin/systemd-run", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
+    command.extend("--property=" + key + "=" + value for key, value in guest_properties(unit, folder, image, seconds).items())
+    return command + ["/usr/bin/python3", "-IB", "-c", _GUEST_WORKER, row["commit"], row["scenario"],
+                      str(seconds - 60)]
+
+
+def cleanup_state(unit, base=Path("/var/lib/private")):
+    """Remove the finished guest's state directory (its disk overlay) once the unit is proven idle."""
+    name = unit.removesuffix(".service")
+    for path in (base / name, base.parent / name):
+        if path.is_symlink():
+            path.unlink()
+        elif path.exists():
+            shutil.rmtree(path)
+

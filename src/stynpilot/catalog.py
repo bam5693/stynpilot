@@ -76,6 +76,14 @@ _ENTRIES = {
         "packages": ("python3-venv", "python3-pip"),
         "note": "Isolated Python environments for project tests.",
     },
+    # Dev43 re-review 3: the tools of the installer-managed KVM lab (guest jobs run only through dev-lab.start).
+    "kvm-lab": {
+        "kind": "apt",
+        "title": "KVM development lab tools (QEMU, UEFI firmware, ISO tool, Ubuntu cloud-image key)",
+        "packages": ("qemu-system-x86", "qemu-utils", "ovmf", "genisoimage", "ubuntu-cloudimage-keyring"),
+        "note": "Lets StyNpilot boot disposable, network-less test computers for confinement checks. Nothing runs "
+                "until a lab job is started; no service is added.",
+    },
     "sqlite3": {
         "kind": "apt",
         "title": "SQLite command-line tool",

@@ -922,7 +922,10 @@ class RunnerToolTests(unittest.TestCase):
         self.assertFalse(self.call("dev_lab_status", self.d(), "stranger")["ok"])
         self.assertFalse(self.call("dev_lab_status", {"device_id": "dtdev_OTHER"})["ok"])
         self.lab_probe.assert_called_once_with()
-        self.assertEqual(self.broker.calls, [])
+        # Dev43 re-review 3: one read-only question to the installer about its own guest lab, nothing else.
+        self.assertEqual(self.broker.calls, [("lab_guest_status", {"client": "stynpilot-status"})])
+        self.assertIn("installer_guest_lab", out["result"])
+        self.assertEqual(out["result"]["guest_scenarios_ready"], [])
 
     def test_lab_tools_require_propose_and_derive_client_from_authenticated_session(self):
         arguments = self.d(repository="bam5693/stynpilot", commit="a"*40, artifact_sha256="b"*64)

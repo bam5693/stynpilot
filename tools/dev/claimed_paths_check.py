@@ -51,7 +51,31 @@ def sh(*argv):
     return subprocess.run(argv, check=True, capture_output=True, text=True).stdout
 
 
+def _without_cryptography():
+    """The job runner imports the release module, which needs ``cryptography`` only to check release signatures. A
+    disposable guest image may not ship it; this check never verifies a signature, so inert stand-ins are enough."""
+    try:
+        import cryptography  # noqa: F401
+        return False
+    except ImportError:
+        pass
+    import types
+    names = ("cryptography", "cryptography.exceptions", "cryptography.hazmat", "cryptography.hazmat.primitives",
+             "cryptography.hazmat.primitives.asymmetric", "cryptography.hazmat.primitives.asymmetric.ed25519",
+             "cryptography.hazmat.primitives.asymmetric.ec", "cryptography.hazmat.primitives.serialization",
+             "cryptography.hazmat.primitives.hashes")
+    for name in names:
+        module = types.ModuleType(name)
+        module.__getattr__ = lambda attr: type(attr, (Exception,), {})
+        sys.modules[name] = module
+    for name in names[1:]:
+        parent, _, child = name.rpartition(".")
+        setattr(sys.modules[parent], child, sys.modules[name])
+    return True
+
+
 def main(src):
+    stubbed = _without_cryptography()
     lib = Path("/usr/lib/stynpilot/lib")
     shutil.rmtree(lib, ignore_errors=True)
     lib.mkdir(parents=True)
@@ -102,7 +126,7 @@ def main(src):
     listener.listen(1)
     os.chown(relay, owner.pw_uid, owner.pw_gid)
 
-    evidence = {"systemd": sh("systemctl", "--version").splitlines()[0]}
+    evidence = {"systemd": sh("systemctl", "--version").splitlines()[0], "cryptography_stubbed": stubbed}
     coding = {"seconds": 120, "memory_mb": 512, "tasks": 64, "writes": True, "coding": (str(relay), str(tool / "opencode"))}
 
     # 1. A delegated coding job: only the claimed paths are writable.

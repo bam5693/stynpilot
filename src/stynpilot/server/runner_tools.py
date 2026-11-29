@@ -107,7 +107,22 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     @server.tool(name="dev_lab_status", title="Inspect development lab prerequisites", annotations=READ_ONLY,
                  description="Report the local KVM cache, access and headroom preflight. The separate offline job tools use the passkey-enrolled installer profile.")
     def dev_lab_status(device_id: str) -> dict:
-        return run("dev_lab_status", device_id, lambda owner: lab_preflight(), write=False)
+        def work(owner):
+            result = dict(lab_preflight())
+            # Dev43 re-review 3: the installer's own KVM guest lab (root-held tools and verified image; no owner
+            # home cache, no terminal). Its readiness is what guest scenarios need.
+            try:
+                guest = broker.runner("lab_guest_status", {"client": "stynpilot-status"})
+            except Exception as error:                 # noqa: BLE001
+                guest = {"launch_ready": False, "error": getattr(error, "code", "lab_guest_status_unavailable")}
+            result["installer_guest_lab"] = guest
+            result["guest_scenarios_ready"] = ["guest_claimed_paths"] if guest.get("launch_ready") is True else []
+            return result
+        return run("dev_lab_status", device_id, work, write=False)
+
+    def dev_lab_guest_prepare(device_id):
+        """GREEN (enrolled lab client): fetch and verify the fixed Ubuntu guest image into the root-held cache."""
+        return lab_call("dev-lab.guest-prepare", device_id, "lab_guest_prepare")
 
     from ..broker.lab import POLICY as lab_policy
 
@@ -1260,6 +1275,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.LabEnrollmentInput, request_dev_lab_enrollment),
         # Dev40: the whole offline KVM lab and local-AI cycle through the two stable tools (no reconnect needed).
         capabilities.Operation("dev-lab.status", 1, "GREEN", "health.read", capabilities.EmptyInput, dev_lab_status),
+        capabilities.Operation("dev-lab.guest-prepare", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               dev_lab_guest_prepare),
         capabilities.Operation("dev-lab.prepare", 1, "GREEN", "workspace.propose",
                                capabilities.LabPrepareInput, dev_lab_prepare),
         capabilities.Operation("dev-lab.start", 1, "GREEN", "workspace.propose",

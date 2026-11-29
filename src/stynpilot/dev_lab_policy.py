@@ -25,6 +25,8 @@ SCENARIOS = MappingProxyType({
     "guest_restore": ("guest", "restore", "STYNPILOT_APPROVED_RESTORE_OK"),
     "guest_restore_faults": ("guest", "fault-cases", "STYNPILOT_RESTORE_FAULT_CASES_OK"),
     "guest_power_recovery": ("guest", "power-case", "STYNPILOT_POWER_RECOVERY_OK"),
+    # Dev43 re-review 3: installer-managed KVM guest running the candidate's claimed-path confinement check.
+    "guest_claimed_paths": ("guest", "claimed-paths", "STYNPILOT_CLAIMED_PATHS_OK"),
 })
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CACHE_FILES = MappingProxyType({

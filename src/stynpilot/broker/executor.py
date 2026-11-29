@@ -1644,6 +1644,8 @@ class Executor:
         if self.lab is None or self.passkeys is None:
             raise ExecutionDenied("lab_unavailable")
         methods = {
+            "lab_guest_status": (self.lab.guest_status, ("client",)),
+            "lab_guest_prepare": (self.lab.guest_prepare, ("client",)),
             "lab_enrollment": (self.lab.enrollment, ("client", "repository")),
             "lab_prepare": (self._lab_prepare, ("client", "repository", "commit", "version")),
             "lab_checkout": (self._lab_checkout, ("client", "repository", "commit", "bundle_sha256")),

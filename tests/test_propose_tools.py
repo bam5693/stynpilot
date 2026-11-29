@@ -393,7 +393,7 @@ class ProposeToolTests(unittest.TestCase):
 
     def test_catalog_listing_is_read_only_and_needs_no_propose(self):
         listing = self.call("commander_software_catalog", {}, "readonly")
-        self.assertEqual({item["id"] for item in listing["software"]}, {"forgejo", "htop", "nodejs", "postgresql", "build-essential", "python3-venv", "sqlite3"})
+        self.assertEqual({item["id"] for item in listing["software"]}, {"forgejo", "htop", "nodejs", "postgresql", "build-essential", "python3-venv", "sqlite3", "kvm-lab"})
 
 
 if __name__ == "__main__":

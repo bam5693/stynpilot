@@ -19,7 +19,8 @@ POLICY = "offline-normal-v1"
 JOB_SECONDS = 660
 RETAIN = 16
 CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
-CALLS = frozenset(("lab_enrollment", "lab_prepare", "lab_start", "lab_jobs", "lab_job_status", "lab_job_output", "lab_cancel", "lab_checkout", "lab_fetch", "lab_push_ready", "lab_credential_ready"))
+GUEST_SECONDS = 1800
+CALLS = frozenset(("lab_guest_status", "lab_guest_prepare", "lab_enrollment", "lab_prepare", "lab_start", "lab_jobs", "lab_job_status", "lab_job_output", "lab_cancel", "lab_checkout", "lab_fetch", "lab_push_ready", "lab_credential_ready"))
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 _WORKER = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
            "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
@@ -85,6 +86,18 @@ class SystemdLab:
         if self.control(command, 24).returncode:
             raise LabError("lab_start_failed")
 
+    def start_guest(self, row, folder, image):
+        """Dev43 re-review 3: the QEMU/KVM guest job unit (see broker.lab_guest)."""
+        from . import lab_guest
+        name = self.unit_name(row["id"])
+        command = lab_guest.guest_command(row, folder, image, GUEST_SECONDS, name)
+        if self.control(command, 24).returncode:
+            raise LabError("lab_start_failed")
+
+    def cleanup(self, job):
+        from . import lab_guest
+        lab_guest.cleanup_state(self.unit_name(job))
+
     def _properties(self, job):
         unit = self.unit_name(job)
         request = ["/usr/bin/systemctl", "show", "--all", "--no-pager",
@@ -123,6 +136,11 @@ class SystemdLab:
             raise LabError("lab_quiescence_unverified")
 
 
+def _guest_errors():
+    from .lab_guest import GuestError
+    return (GuestError,)
+
+
 def _read(path, limit=32768):
     return json.loads(vault._read_private(path, limit))
 
@@ -135,12 +153,32 @@ class LabJobs:
     """All calls are serialized by the installer's exclusive restore admission lock."""
 
     def __init__(self, state, authority, *, owner, device, backend=None, clock=time.time,
-                 memory=dev_lab_policy._available_memory):
+                 memory=dev_lab_policy._available_memory, guest=None):
         self.state = Path(state)
         self.root = vault._private_folder(self.state / "dev-lab")
         self.authority, self.owner, self.device = authority, owner, device
         self.backend, self.clock, self.memory = backend or SystemdLab(), clock, memory
         self.grants = self.root / "grants.json"
+        self.guest = guest                         # broker.lab_guest.GuestCache, or None (guest jobs unavailable)
+
+    # -- Dev43 re-review 3: the installer's own KVM guest lab -----------------------------------------
+    def guest_status(self, client):
+        self._scope(client)
+        if self.guest is None:
+            return {"launch_ready": False, "reason": "lab_guest_unavailable"}
+        return self.guest.status()
+
+    def guest_prepare(self, client):
+        """GREEN for an enrolled lab client: fetch and verify the fixed guest image into the root-held cache."""
+        from .lab_guest import GuestError
+        if not self.enrollment(client, REPOSITORY)["enrolled"]:
+            raise LabError("lab_enrollment_required")
+        if self.guest is None:
+            raise LabError("lab_guest_unavailable")
+        try:
+            return self.guest.start()
+        except GuestError as error:
+            raise LabError(error.code) from None
 
     def _scope(self, client):
         if type(client) is not str or not CLIENT.fullmatch(client):
@@ -194,8 +232,18 @@ class LabJobs:
         if not self.enrollment(client, repository)["enrolled"]:
             raise LabError("lab_enrollment_required")
         dev_lab_policy.scenario_request(commit, scenario)
-        if scenario != PROFILE:
+        guest = scenario != PROFILE
+        if guest and (scenario != "guest_claimed_paths" or self.guest is None):
             raise LabError("lab_scenario_not_implemented")
+        image = None
+        if guest:
+            from .lab_guest import GuestError, MIN_MEMORY
+            if self.guest.status()["checks"]["tools_installed"] is not True:
+                raise LabError("lab_guest_tools_missing_install_kvm_lab")
+            try:
+                image = self.guest.image()               # re-hashed against its verified record now
+            except GuestError as error:
+                raise LabError(error.code) from None
         if not self.backend.ready():
             raise LabError("lab_executor_unavailable")
         self.reconcile()
@@ -203,8 +251,8 @@ class LabJobs:
             raise LabError("managed_activity_busy")
         available = self.memory()
         disk = os.statvfs(self.root)
-        if (available is None or available < (3 << 30) or disk.f_bavail * disk.f_frsize < (512 << 20)
-                or disk.f_favail < 1024):
+        if (available is None or available < ((MIN_MEMORY if guest else 3 << 30))
+                or disk.f_bavail * disk.f_frsize < ((22 << 30) if guest else (512 << 20)) or disk.f_favail < 1024):
             raise LabError("lab_insufficient_headroom")
         started = self.clock()
         source = self.authority.lab_artifact(commit, artifact_sha256)
@@ -219,7 +267,8 @@ class LabJobs:
         # staging is collected on the next reconciliation without launching it.
         vault._private_folder(folder)
         row = {"id": job, "scope": scope, "repository": repository, "commit": commit, "scenario": scenario,
-               "artifact_sha256": artifact_sha256, "started": started, "deadline": started + JOB_SECONDS,
+               "artifact_sha256": artifact_sha256, "started": started,
+               "deadline": started + (GUEST_SECONDS if guest else JOB_SECONDS),
                "state": "starting", "exit_code": None}
         _write(folder / "job.json", row)
         managed_activity.claim(self.state, "dev_lab", job)
@@ -229,8 +278,13 @@ class LabJobs:
             vault._write_atomic(folder, "source.tar", source, mode=0o644)
             vault._write_atomic(folder, "result", b"")
             vault._write_atomic(folder, "dispatch", b"")
-            self.backend.start(row, folder)
-        except (OSError, LabError, subprocess.SubprocessError, vault.VaultError):
+            if guest:
+                from . import lab_guest
+                lab_guest.media(source, commit, artifact_sha256, folder)
+                self.backend.start_guest(row, folder, image)
+            else:
+                self.backend.start(row, folder)
+        except (OSError, LabError, subprocess.SubprocessError, vault.VaultError) + _guest_errors():
             self._request_stop(row, "start_failed")
             self.reconcile()
             raise LabError("lab_start_failed") from None
@@ -286,8 +340,11 @@ class LabJobs:
                 row.update(state=result["state"], exit_code=result.get("exit_code"))
             row["ended"] = self.clock()
             _write(folder / "job.json", row)
-        for name in ("source.tar", "result"):
+        for name in ("source.tar", "result", "seed.iso", "payload.iso"):
             (folder / name).unlink(missing_ok=True)
+        cleanup = getattr(self.backend, "cleanup", None)
+        if cleanup is not None and row.get("scenario", PROFILE) != PROFILE:
+            cleanup(current)                         # the guest's disk overlay, only after proven quiescence
         vault._fsync_dir(folder)
         managed_activity.finish(self.state, "dev_lab", current)
         if startup:

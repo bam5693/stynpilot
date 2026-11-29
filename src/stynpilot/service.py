@@ -739,7 +739,9 @@ def build_installer(config, *, jwks, jwks_loader=None, run_command=apt.real_run,
         from . import inference_fence, managed_activity
         if executor.authority is not None and executor.lab is None:
             from .broker.lab import LabJobs
-            executor.lab = LabJobs(config.state_dir, executor.authority, owner=config.owner, device=config.device)
+            from .broker.lab_guest import GuestCache
+            executor.lab = LabJobs(config.state_dir, executor.authority, owner=config.owner, device=config.device,
+                                   guest=GuestCache())
         try:
             inference_fence.provision(config.owner_uid, allow_create=not managed_activity.held(config.state_dir))
         except (OSError, KeyError, managed_activity.ActivityError):

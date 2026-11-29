@@ -57,3 +57,8 @@ launcher and cache identity, make preparation strictly cache-only, isolate
 candidate builds and tests, and run in a bounded managed cgroup with private
 results and durable recovery exclusion. The current interactive launcher is
 not itself a remote execution trust boundary.
+
+
+## Installer-managed KVM guest lab (Dev43)
+
+The owner no longer needs a terminal or a cache in the home folder for guest checks. Install the catalog entry `kvm-lab` with one approval, then run `dev-lab.guest-prepare` from an enrolled AI client. That fetches and verifies the Ubuntu 26.04 cloud image into the root-held `/var/lib/stynpilot-lab-guest`. Finally, start `dev-lab.start` with scenario `guest_claimed_paths` for an exact, verified commit. The guest boots without a network card under QEMU/KVM in a confined transient unit and runs the candidate's claimed-path confinement check as root inside the disposable guest. The evidence is the bounded, redacted serial log. `dev_lab_status` reports `installer_guest_lab` and `guest_scenarios_ready`. Other guest scenarios remain disabled.

@@ -1226,6 +1226,34 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("approvals.request-batch", device_id, work, write=True)
 
+    def request_software_profile(device_id, mode, days, client):
+        def work(owner):
+            proposer = ctx.proposer
+            if client and mode != "revoke":
+                raise RequestError("software_profile_invalid")
+            target = client or proposer.client
+            state = broker.runner("software_profile_status", {"client": target})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "software_profile", "name": "ubuntu-software", "owner": owner,
+                       "device": device_id, "client": target, "mode": mode, "days": days,
+                       "revision": state["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="ubuntu-software", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"], expires=expires.timestamp())
+            return receipt(result)
+        return run("software.request-profile", device_id, work, write=True)
+
+    def software_profile_query(device_id, name, call):
+        def work(_):
+            if ctx.client is None:
+                raise ClientDenied("client_not_enrolled_or_revoked")
+            return broker.runner(call, {"client": ctx.client})
+        return run(name, device_id, work, write=False)
+
+    def install_routine_software(device_id, packages):
+        return run("software.install-routine", device_id, lambda _: broker.runner(
+            "software_install_routine", {"client": ctx.client, "packages": packages}), write=True)
+
     # Treat these as public API contracts. New operations extend discovery
     # without changing either tool signature or exposing the registered MCP tool table.
     board_fns = None
@@ -1332,6 +1360,14 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayCredentialRequest, request_deckplay_credential),
         capabilities.Operation("approvals.request-batch", 1, "YELLOW", "workspace.propose",
                                capabilities.BatchRequest, request_batch),
+        capabilities.Operation("software.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.SoftwareProfileRequest, request_software_profile),
+        capabilities.Operation("software.profile-status", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               lambda device_id: software_profile_query(device_id, "software.profile-status", "software_profile_status")),
+        capabilities.Operation("software.profile-history", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               lambda device_id: software_profile_query(device_id, "software.profile-history", "software_profile_history")),
+        capabilities.Operation("software.install-routine", 1, "GREEN", "workspace.propose",
+                               capabilities.RoutineSoftwareInstall, install_routine_software),
         capabilities.Operation("deckplay.request-publish", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayPublishRequest, request_deckplay_publish),
         capabilities.Operation("deckplay.request-github-credential", 1, "YELLOW", "workspace.propose",

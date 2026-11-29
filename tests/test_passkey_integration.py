@@ -8,6 +8,8 @@ import sys
 import time
 import unittest
 import urllib.parse
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 try:
@@ -79,6 +81,75 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
 
     def challenge(self, payload, decision="approve"):
         return self.executor.challenge(payload, decision)["challenge"]
+
+    def software_admin(self, mode, days=0):
+        client = "chatgpt-connector"
+        revision = self.executor.software_profiles.status(client)["revision"]
+        payload = {"kind": "runner", "action": "software_profile", "name": "ubuntu-software", "owner": OWNER,
+                   "device": DEVICE, "client": client, "mode": mode, "days": days, "revision": revision,
+                   "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        challenge = self.challenge(payload)
+        approval = proof_for(self.phone, payload, challenge)
+        self.assertTrue(self.executor.runner_admin(payload, approval, challenge)["ok"])
+        return request_id(payload)[0]
+
+    def test_routine_install_uses_the_same_durable_grant_for_unknown_packages_and_dependencies(self):
+        from stynpilot.broker.executor import Runs
+        from stynpilot.broker.software_profiles import Profiles
+
+        client = "chatgpt-connector"
+        self.machine.available.update({"hello": "2.1", "libextra1": "1.0", "tiny-utils": "1.2"})
+        self.machine.deps["hello"] = ["libextra1"]
+        self.denied("software_profile_inactive_or_changed", self.executor.install_routine, client, ["hello"])
+        approval = self.software_admin("grant", 1)
+        first = self.executor.install_routine(client, ["hello"])
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(first["backup_verified"])
+        self.executor.software_profiles = Profiles(Runs(self.executor.runs.path))
+        second = self.executor.install_routine(client, ["tiny-utils"])
+        self.assertTrue(second["ok"], second)
+        ledger = self.executor.software_profiles.history(client)["transactions"]
+        self.assertEqual([row["grant_approval_id"] for row in ledger], [approval, approval])
+        self.assertEqual([package["name"] for package in ledger[1]["packages"]], ["hello", "libextra1"])
+        self.assertTrue(all(len(package["sha256"]) == 64 for package in ledger[1]["packages"]))
+        self.assertFalse(self.executor.software_profiles.status("other-client")["active"])
+        self.software_admin("revoke")
+        self.denied("software_profile_inactive_or_changed", self.executor.install_routine, client, ["htop"])
+
+    def test_suspension_during_preflight_fences_off_the_package_manager(self):
+        client = "chatgpt-connector"
+        self.software_admin("grant", 1)
+        original = self.executor._backup
+
+        def suspend_after_backup(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.software_admin("suspend")
+            return result
+
+        with patch.object(self.executor, "_backup", side_effect=suspend_after_backup):
+            self.denied("software_profile_inactive_or_changed", self.executor.install_routine, client, ["htop"])
+        self.assertEqual(self.machine.changes(), [])
+        self.assertTrue(self.executor.software_profiles.status(client)["suspended"])
+        self.software_admin("resume")
+        self.assertTrue(self.executor.install_routine(client, ["htop"])["ok"])
+
+    def test_profile_leaves_services_scripts_and_protected_packages_for_owner_review(self):
+        self.software_admin("grant", 1)
+        client = "chatgpt-connector"
+        self.machine.deb_scripts["htop"] = "#!/bin/sh\nexit 0\n"
+        self.denied("software_requires_owner_review", self.executor.install_routine, client, ["htop"])
+        self.machine.deb_scripts.clear()
+        self.machine.deb_files["htop"] = "-rw-r--r-- root/root 10 2026-01-01 00:00 ./etc/apt/apt.conf.d/99-virt.conf\n"
+        self.denied("software_requires_owner_review", self.executor.install_routine, client, ["htop"])
+        _, rid = self.file()
+        view = self.flow.page(rid)
+        self.assertEqual(view["choices"], ["deny"])
+        self.assertIsNone(view["passkey"])
+        self.assertIn("/etc/apt/apt.conf.d/99-virt.conf", " ".join(view["summary"]))
+        response = self.client.get("/approve/" + rid)
+        self.assertIn("href='apt:htop'", response.text)
+        self.assertNotIn("Approve with fingerprint", response.text)
+        self.assertEqual(self.machine.changes(), [])
 
     # -- the gate -------------------------------------------------------------------------------------------
     def test_a_passkey_approves_an_install_once(self):

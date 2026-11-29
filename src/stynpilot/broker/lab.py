@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import tarfile
 import time
 from pathlib import Path
 
@@ -168,6 +169,17 @@ class LabJobs:
             return {"launch_ready": False, "reason": "lab_guest_unavailable"}
         return self.guest.status()
 
+    def guest_confinement_passed(self):
+        """A clean, quiescent KVM run must match the exact confinement code in this installation."""
+        try:
+            expected = dev_lab_source.CLAIMED_PATHS_FINGERPRINT.read_text(encoding="ascii").strip()
+            receipt = _read(self.root / "guest-confinement.json", 4096)
+            return (dev_lab_source.SHA256.fullmatch(expected) is not None and receipt["source_fingerprint"] == expected
+                    and receipt["scenario"] == "guest_claimed_paths" and receipt["state"] == "passed"
+                    and receipt["exit_code"] == 0)
+        except (OSError, KeyError, ValueError, vault.VaultError):
+            return False
+
     def guest_prepare(self, client):
         """GREEN for an enrolled lab client: fetch and verify the fixed guest image into the root-held cache."""
         from .lab_guest import GuestError
@@ -258,6 +270,12 @@ class LabJobs:
         source = self.authority.lab_artifact(commit, artifact_sha256)
         if not 0 < len(source) <= dev_lab_source.MAX_ARCHIVE:
             raise LabError("lab_source_archive_invalid")
+        source_fingerprint = None
+        if guest:
+            try:
+                source_fingerprint = dev_lab_source.qualification_archive_digest(source)
+            except (tarfile.TarError, dev_lab_policy.LabError) as error:
+                raise LabError("lab_guest_source_fingerprint_invalid") from error
         rows = sorted(self._rows(), key=lambda row: row["started"])
         while len(rows) >= RETAIN:
             shutil.rmtree(self._folder(rows.pop(0)["id"]))
@@ -270,6 +288,8 @@ class LabJobs:
                "artifact_sha256": artifact_sha256, "started": started,
                "deadline": started + (GUEST_SECONDS if guest else JOB_SECONDS),
                "state": "starting", "exit_code": None}
+        if guest:
+            row["source_fingerprint"] = source_fingerprint
         _write(folder / "job.json", row)
         managed_activity.claim(self.state, "dev_lab", job)
         try:
@@ -346,6 +366,12 @@ class LabJobs:
         if cleanup is not None and row.get("scenario", PROFILE) != PROFILE:
             cleanup(current)                         # the guest's disk overlay, only after proven quiescence
         vault._fsync_dir(folder)
+        if (row.get("source_fingerprint") and row["scenario"] == "guest_claimed_paths"
+                and row["state"] == "passed" and row["exit_code"] == 0):
+            expected = dev_lab_source.CLAIMED_PATHS_FINGERPRINT
+            if expected.is_file() and expected.read_text(encoding="ascii").strip() == row["source_fingerprint"]:
+                _write(self.root / "guest-confinement.json", {key: row[key] for key in (
+                    "id", "commit", "scenario", "state", "exit_code", "artifact_sha256", "source_fingerprint", "ended")})
         managed_activity.finish(self.state, "dev_lab", current)
         if startup:
             self._prune_staging()

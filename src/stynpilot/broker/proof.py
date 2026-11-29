@@ -77,6 +77,9 @@ def render_summary(payload):
     if payload.get("kind") == "runner" and payload.get("action") == "batch":
         from .batch import summary as batch_summary
         return batch_summary(payload, render_summary)
+    if payload.get("kind") == "runner" and payload.get("action") == "software_profile":
+        from .software_profiles import summary
+        return summary(payload)
     if payload.get("kind") == "release":
         i = payload.get("intent") or {}
         lines = ["Publish and install a new StyNpilot release, version %s, in ONE approval." % str(i.get("version")),
@@ -328,9 +331,15 @@ def render_summary(payload):
                 "Packages that install added are removed (their settings files are kept); packages it "
                 "upgraded go back to their saved earlier versions. Application data and other changes are not restored.",
                 "Expires %s UTC." % str(payload.get("expires_at")).replace("T", " ").rstrip("Z")]
-    lines = ["Install %s on device ending ...%s." % (payload.get("software"), str(payload.get("device"))[-4:])]
+    from .. import catalog
+    software = payload.get("software")
     generic = str(payload.get("software", "")).startswith("apt-")
     asked = {n for step in payload.get("steps", []) for n in step.get("requested", [])}
+    lines = ["Install %s on device ending ...%s." % (catalog.describe(software, sorted(asked)), str(payload.get("device"))[-4:])]
+    if not generic:
+        lines.append(catalog.entry(software)["note"])
+    if payload.get("purpose"):
+        lines.append("Reason provided by the requesting assistant. " + payload["purpose"])
     for step in payload.get("steps", []):
         for package in step.get("packages", []):
             role = ""

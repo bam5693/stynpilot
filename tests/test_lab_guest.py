@@ -11,15 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from stynpilot import dev_lab_guest_run, dev_lab_policy, lab_guest_fetch, managed_activity, root_restore, vault
+from stynpilot import dev_lab_guest_run, dev_lab_policy, dev_lab_source, lab_guest_fetch, managed_activity, root_restore, vault
 from stynpilot.broker import lab, lab_guest
 from stynpilot.broker.executor import Executor
 from stynpilot.broker.release_authority import Authority
 from stynpilot.broker.service import BrokerService
 
 COMMIT = "b" * 40
-SOURCE = b"synthetic git archive for the guest"
-DIGEST = hashlib.sha256(SOURCE).hexdigest()
 DEVICE = "dtdev_SYNTHETIC900"
 
 
@@ -36,6 +34,10 @@ def stream(files):
                 archive.addfile(info, io.BytesIO(data))
     raw.seek(0)
     return raw
+
+
+SOURCE = stream([(dev_lab_source.CLAIMED_PATHS_CHECK, b"synthetic confinement check", "file")]).read()
+DIGEST = hashlib.sha256(SOURCE).hexdigest()
 
 
 GOOD = [("SHA256SUMS", b"sums", "f"), ("SHA256SUMS.gpg", b"sig", "f"), (lab_guest.IMAGE, b"qcow2 image", "f")]
@@ -201,7 +203,8 @@ class MediaAndUnitTests(unittest.TestCase):
             made.append(sorted(p.name for p in staged.iterdir()))
             if staged.name == "seed":
                 made.append((staged / "user-data").read_text())
-        seed, payload = lab_guest.media(SOURCE, COMMIT, DIGEST, folder, run=run)
+        seed, payload = lab_guest.media(SOURCE, COMMIT, DIGEST, folder, run=run,
+                                        fetch_archive=lambda name, folder, max_bytes: b"fake acl archive")
         self.assertEqual((seed.name, payload.name), ("seed.iso", "payload.iso"))
         user_data = made[2]
         self.assertIn("test \"$(cat commit)\" = %s" % COMMIT, user_data)
@@ -209,7 +212,8 @@ class MediaAndUnitTests(unittest.TestCase):
         self.assertIn("STYNPILOT-DISPOSABLE", user_data)
         self.assertIn("test \"$(ls /sys/class/net)\" = lo", user_data)
         self.assertIn("tools/dev/claimed_paths_check.py", user_data)
-        self.assertEqual(made[4], ["commit", "sha256sums", "source.tar"])
+        self.assertIn("/usr/bin/dpkg --install ./acl.deb", user_data)
+        self.assertEqual(made[4], ["acl.deb", "commit", "sha256sums", "source.tar"])
         self.assertFalse((folder / "media").exists())
         with self.assertRaisesRegex(lab_guest.GuestError, "digest_mismatch"):
             lab_guest.media(b"other", COMMIT, DIGEST, folder, run=run)

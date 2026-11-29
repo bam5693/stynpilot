@@ -138,6 +138,16 @@ class LabEnrollmentInput(EmptyInput):
     repository: str = Field(pattern=r"^bam5693/stynpilot$", min_length=17, max_length=17)
 
 
+class SoftwareProfileRequest(EmptyInput):
+    mode: Literal["grant", "revoke", "suspend", "resume"]
+    days: int = Field(default=0, ge=0, le=30)
+    client: str = Field(default="", pattern=r"^(?:[A-Za-z0-9._:-]{1,128})?$")
+
+
+class RoutineSoftwareInstall(EmptyInput):
+    packages: list[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9+.-]{0,127}$")]] = Field(min_length=1, max_length=3)
+
+
 class ArchiveCaptureInput(EmptyInput):
     repository: str = Field(pattern=r"^[a-z][a-z0-9-]{0,47}$", min_length=1, max_length=48)
     refs: dict[Annotated[str, Field(max_length=1024)], Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]] = Field(

@@ -160,37 +160,90 @@ _FORBIDDEN_PATHS = ("boot/", "lib/modules/", "usr/lib/modules/", "etc/sudoers", 
                     "usr/lib/apt/", "lib/security/", "usr/lib/x86_64-linux-gnu/security/", "etc/shadow", "etc/passwd",
                     "etc/gshadow", "etc/group", "etc/crypttab", "etc/fstab")
 _UNIT = re.compile(r"(?:usr/)?lib/systemd/system/([^/]+\.(?:service|socket|timer))$")
+ENFORCEMENT_PATHS = ("/etc/stynpilot", "/usr/lib/stynpilot", "/usr/libexec/stynpilot", "/usr/bin/stynpilot",
+                     "/usr/share/stynpilot", "/var/lib/stynpilot", "/run/stynpilot",
+                     "/usr/lib/systemd/system/stynpilot-", "/usr/lib/systemd/user/stynpilot-",
+                     "/usr/share/polkit-1/actions/org.stynpilot")
 
 
 def inspect_listing(text):
     """(refusal_code or None, [plain notes]) from ``dpkg-deb -c`` output for ONE package. Fails closed:
     empty or unparseable listings are refused (``package_contents_unreadable``)."""
-    notes, units, setuid, entries = [], set(), set(), 0
+    code, notes, protected = listing_impact(text)
+    if protected:
+        return "package_touches_login_or_boot_files", []
+    return code, notes
+
+
+def listing_impact(text):
+    """Return parse failure, observations and protected paths for one verified archive."""
+    notes, units, setuid, protected, entries = [], set(), set(), set(), 0
     for line in (text or "").splitlines():
         if not line.strip():
             continue
         m = _LISTING.match(line.strip())
         if not m:
-            return "package_contents_unreadable", []
+            return "package_contents_unreadable", [], []
         entries += 1
         path = m.group("path").lstrip("./")
         mode = m.group("mode")
         if mode[0] != "d":
+            if ("/" + path).startswith(ENFORCEMENT_PATHS):
+                return "package_touches_stynpilot_enforcement", [], []
             for forbidden in _FORBIDDEN_PATHS:
                 if path.startswith(forbidden):
-                    return "package_touches_login_or_boot_files", []
+                    protected.add("/" + path)
         if mode[0] == "-" and (mode[3] in "sS" or mode[6] in "sS"):
             setuid.add("/" + path)
         unit = _UNIT.search(path)
         if unit:
             units.add(unit.group(1))
     if not entries:
-        return "package_contents_unreadable", []
+        return "package_contents_unreadable", [], []
     if units:
         notes.append("Ships background service files: %s." % ", ".join(sorted(units)[:8]))
     if setuid:
         notes.append("Installs program(s) that run with extra privileges (setuid/setgid): %s." % ", ".join(sorted(setuid)[:8]))
-    return None, notes
+    return None, notes, sorted(protected)
+
+
+def affected_component(path):
+    if path.startswith(("/etc/apt/apt.conf.d/", "/etc/apt/apt.conf")):
+        return "APT configuration can register commands that run as root in later package transactions."
+    if path.startswith(("/etc/apt/", "/usr/lib/apt/")):
+        return "APT configuration or executables can change which packages and signing authorities the system trusts."
+    if path.startswith(("/boot/", "/lib/modules/", "/usr/lib/modules/")):
+        return "These files are used by the host boot process or kernel."
+    return "This file can change host authentication, privileges, storage or runtime configuration."
+
+
+_ROUTINE_FILE = re.compile(
+    r"(?:usr/bin/[^/]+|usr/lib/[^/]+-linux-gnu/lib[^/]+\.so(?:\.[0-9.]+)?|"
+    r"usr/share/(?:doc|man|locale)/[^/].*)\Z"
+)
+
+
+def routine_listing(text):
+    """Conservative automatic-install envelope for verified vendor archives."""
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        item = _LISTING.fullmatch(line.strip())
+        if not item:
+            return False
+        path = item["path"].removeprefix("./")
+        mode = item["mode"]
+        if any(part == ".." for part in path.split("/")) or any(ord(c) < 32 for c in path):
+            return False
+        if mode[0] == "d":
+            if not path.startswith("usr/") and path:
+                return False
+            continue
+        if not _ROUTINE_FILE.fullmatch(path) or mode[3] in "sS" or mode[6] in "sS":
+            return False
+        if mode[0] != "-" and not (mode[0] == "l" and path.startswith(("usr/share/doc/", "usr/share/man/"))):
+            return False
+    return bool(text.strip())
 
 
 _PRIV_CHMOD = re.compile(r"chmod\s+(?:-\S+\s+)*(?:[ugoa]*\+[rwxXt]*s|[0-7]?[2467][0-7]{3})\b|dpkg-statoverride\s+--add\S*\s+\S+\s+\S+\s+[2467][0-7]{3}")

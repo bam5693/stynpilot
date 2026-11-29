@@ -18,9 +18,11 @@ Safety building blocks used by the executor:
 from __future__ import annotations
 
 import os
+import hashlib
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C",
        "DEBIAN_FRONTEND": "noninteractive", "APT_LISTCHANGES_FRONTEND": "none"}
@@ -249,6 +251,24 @@ def deb_script(path, which="postinst", run=real_run):
     return out if code == 0 else ""
 
 
+def deb_has_install_actions(path, run=real_run):
+    """Treat anything beyond inert Debian control metadata as a separate owner decision."""
+    code, out = run(["dpkg-deb", "-I", str(path)])
+    if code or not out.startswith(" new Debian package,"):
+        return True
+    entries = []
+    for line in out.splitlines()[2:]:
+        if line.startswith(" Package:"):
+            break
+        match = re.fullmatch(r"\s+\d+ bytes,\s+(?:\d+ lines\s+)?(\*\s+)?([a-z0-9]+)(?:\s+.*)?", line)
+        if not match or match[1]:
+            return True
+        entries.append(match[2])
+    else:
+        return True
+    return "control" not in entries or bool(set(entries) - {"control", "md5sums"})
+
+
 def sha256_of_version(name, version, run=real_run):
     """The set of SHA256 values the package indexes list for this exact version (one value if unambiguous)."""
     code, out = run(["apt-cache", "show", "--", "%s=%s" % (name, version)])
@@ -262,7 +282,7 @@ def origins_trusted(origins):
     return bool(origins) and all(o.startswith("Ubuntu:") for o in origins)
 
 
-def origin_is_ubuntu(name, version, run=real_run):
+def origin_is_ubuntu(name, version, run=real_run, *, canonical=False):
     """True if this exact version is offered by a source whose signed Release says Origin/Label Ubuntu."""
     code, global_policy = run(["apt-cache", "policy"])
     if code != 0:
@@ -292,11 +312,42 @@ def origin_is_ubuntu(name, version, run=real_run):
             m = _SOURCE_LINE.match(line)
             if m:
                 release = releases.get((m.group(2), m.group(3)), {})
-                if release.get("o") == "Ubuntu" and release.get("l") == "Ubuntu":
+                if (release.get("o") == "Ubuntu" and release.get("l") == "Ubuntu"
+                        and (not canonical or ubuntu_archive_uri(m.group(2)))):
                     offered_by_ubuntu = True
                 else:
                     return False            # ambiguous: another source offers this very version
     return offered_by_ubuntu
+
+
+def ubuntu_archive_uri(uri):
+    source = urlsplit(uri)
+    host = source.hostname or ""
+    official = host in {"archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com"} or host.endswith(".archive.ubuntu.com")
+    expected_path = "/ubuntu-ports" if host == "ports.ubuntu.com" else "/ubuntu"
+    return (source.scheme in ("http", "https") and official and source.netloc == host
+            and source.path.rstrip("/") == expected_path and not (source.query or source.fragment))
+
+
+def fetch_verified_archive(name, folder, *, max_bytes, run=real_run, fetch=subprocess.run):
+    """Fetch one signed Ubuntu archive without invoking dpkg or using the installed package state."""
+    meta = package_info([name], run).get(name, {})
+    version = meta.get("version", "")
+    pin, = _pins([(name, version)])
+    if (untrusted_sources() or insecure_config(run) or not origin_is_ubuntu(name, version, run, canonical=True)):
+        raise RuntimeError("package_not_from_the_ubuntu_archive")
+    hashes = sha256_of_version(name, version, run)
+    if len(hashes) != 1:
+        raise RuntimeError("package_source_ambiguous")
+    fetch(["/usr/bin/apt-get", "-q", *SAFE_OPTS, "download", "--", pin], cwd=folder, env=ENV, check=True,
+          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+    files = list(Path(folder).glob(name + "_*.deb"))
+    if len(files) != 1 or not 0 < files[0].stat().st_size <= max_bytes:
+        raise RuntimeError("package_archive_size_or_count_invalid")
+    contents = files[0].read_bytes()
+    if {hashlib.sha256(contents).hexdigest()} != hashes:
+        raise RuntimeError("downloaded_file_does_not_match_the_signed_index")
+    return contents
 
 
 def download(packages, cache, run=real_run):

@@ -26,7 +26,8 @@ import time
 from pathlib import Path
 
 from .. import dev_lab_guest, dev_lab_policy
-from ..lab_guest_fetch import FILES, IMAGE
+from ..lab_guest_fetch import BASE, FILES, IMAGE
+from . import apt
 
 CACHE = Path("/var/lib/stynpilot-lab-guest")
 HOST = "cloud-images.ubuntu.com"
@@ -172,7 +173,7 @@ class GuestCache:
                 "image": {k: record[k] for k in ("sha256", "size", "verified_at")} if record else None,
                 "fetch": job, "held": self.held,
                 "next": (None if all(checks.values()) else
-                         "install catalog entry %r (one approval)" % CATALOG_ENTRY if not checks["tools_installed"]
+                         "open the software review for catalog entry %r" % CATALOG_ENTRY if not checks["tools_installed"]
                          else "run dev-lab.guest-prepare" if not checks["image_verified"] else "free memory or disk")}
 
     # -- fetching --------------------------------------------------------------------------------------
@@ -202,7 +203,19 @@ class GuestCache:
             scratch.mkdir(mode=0o700)
             proc = self.popen(fetch_command(unit, addresses(self.resolve)), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            receive(proc.stdout, scratch)
+            try:
+                receive(proc.stdout, scratch)
+            except GuestError as refused:
+                # A failed worker can close stdout before the tar starts. Preserve the
+                # worker's bounded diagnostic instead of misreporting a malformed tar.
+                if not any(scratch.iterdir()):
+                    try:
+                        worker_code = proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        raise refused from None
+                    if worker_code in EXIT:
+                        raise GuestError(EXIT[worker_code]) from None
+                raise
             code = proc.wait(timeout=FETCH_TIMEOUT + 60)
             if code:
                 raise GuestError(EXIT.get(code, "lab_guest_fetch_failed"))
@@ -212,7 +225,7 @@ class GuestCache:
                 raise GuestError("lab_guest_image_signature_or_digest_invalid") from None
             digest = _sha256(scratch / IMAGE)
             record = {"sha256": digest, "size": (scratch / IMAGE).stat().st_size, "verified_at": int(time.time()),
-                      "source": "https://%s/releases/26.04/release/%s" % (HOST, IMAGE)}
+                      "source": BASE + IMAGE}
             (scratch / "cache.json").write_text(json.dumps(record, sort_keys=True))
             for p in scratch.iterdir():
                 os.chmod(p, 0o644)
@@ -254,16 +267,22 @@ runcmd:
     mount -o ro,nosuid,nodev,noexec /dev/sr1 /mnt/stynpilot-lab || exit 1
     cd /mnt/stynpilot-lab
     test "$(cat commit)" = {commit} || exit 1
-    test "$(cat sha256sums)" = '{digest}  source.tar' || exit 1
+    test "$(sed -n '1p' sha256sums)" = '{digest}  source.tar' || exit 1
+    test "$(sed -n '2p' sha256sums)" = '{acl_digest}  acl.deb' || exit 1
+    test "$(wc -l < sha256sums)" -eq 2 || exit 1
     sha256sum --strict -c sha256sums >/dev/ttyS0 || exit 1
+    /usr/bin/dpkg --install ./acl.deb >/dev/ttyS0 2>&1 || exit 1
     echo "STYNPILOT_GUEST_CANDIDATE {commit}" >/dev/ttyS0
     tar -C /root/candidate -xf source.tar || exit 1
-    for tool in setfacl systemd-run python3; do command -v "$tool" >/dev/null || echo "STYNPILOT_GUEST_MISSING $tool" >/dev/ttyS0; done
+    for tool in setfacl systemd-run python3; do
+      command -v "$tool" >/dev/null || {{ echo "STYNPILOT_GUEST_MISSING $tool" >/dev/ttyS0; exit 1; }}
+    done
     /usr/bin/python3 -I /root/candidate/tools/dev/claimed_paths_check.py /root/candidate/src >/dev/ttyS0 2>&1
 """
 
 
-def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=subprocess.run):
+def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=subprocess.run,
+          fetch_archive=apt.fetch_verified_archive):
     """Root builds the two read-only ISOs from fixed text and the already digest-verified source archive."""
     dev_lab_policy.scenario_request(commit, SCENARIO)
     if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -274,11 +293,19 @@ def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=sub
     shutil.rmtree(work, ignore_errors=True)
     (work / "seed").mkdir(parents=True, mode=0o700)
     (work / "payload").mkdir(mode=0o700)
+    try:
+        prereq = work / "downloads"
+        prereq.mkdir(mode=0o700)
+        acl = fetch_archive("acl", prereq, max_bytes=1 << 20)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise GuestError("lab_guest_acl_archive_unverified") from None
     (work / "payload" / "source.tar").write_bytes(source)
-    (work / "payload" / "sha256sums").write_text("%s  source.tar\n" % digest)
+    (work / "payload" / "acl.deb").write_bytes(acl)
+    acl_digest = hashlib.sha256(acl).hexdigest()
+    (work / "payload" / "sha256sums").write_text("%s  source.tar\n%s  acl.deb\n" % (digest, acl_digest))
     (work / "payload" / "commit").write_text(commit + "\n")
     (work / "seed" / "meta-data").write_text("instance-id: stynpilot-%s\nlocal-hostname: stynpilot-guest\n" % commit[:12])
-    (work / "seed" / "user-data").write_text(SEED_USER_DATA.format(commit=commit, digest=digest))
+    (work / "seed" / "user-data").write_text(SEED_USER_DATA.format(commit=commit, digest=digest, acl_digest=acl_digest))
     for volume, name in (("cidata", "seed"), ("SPARTIFACT", "payload")):
         run([iso_tool, "-quiet", "-output", str(folder / (name + ".iso")), "-volid", volume, "-joliet", "-rock",
              str(work / name)], env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=True,

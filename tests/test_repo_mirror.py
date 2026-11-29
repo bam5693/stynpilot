@@ -402,8 +402,10 @@ class InstallerDev43Tests(InstallerToolAndCodingTests):
         for bad in ({**payload, "can_assign": True}, {**payload, "worker": "chatgpt-connector"},
                     {**payload, "client_kind": "chatgpt"}, {**payload, "client_name": "other"}):
             self.assertFalse(self.approve(bad)["ok"], bad)
-        self.assertEqual(self.approve(payload, passkey=False)["error"], "board_enrollment_requires_passkey")
-        answer = self.approve(payload)
+        self.assertEqual(self.approve(payload)["error"], "local_coding_requires_guest_confinement")
+        with patch.object(self.service.executor, "_require_guest_confinement"):
+            self.assertEqual(self.approve(payload, passkey=False)["error"], "board_enrollment_requires_passkey")
+            answer = self.approve(payload)
         self.assertTrue(answer["result"]["ok"], answer)
         self.assertIn("never assign", " ".join(answer["summary"]))
 

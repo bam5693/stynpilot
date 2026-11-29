@@ -154,6 +154,9 @@ class BrokerService:
                     return {"ok": False, "error": "invalid_request"}
                 return {"ok": True, "status": self.executor.status(rid)}
             if op == "challenge":
+                payload = message.get("payload")
+                if isinstance(payload, dict) and payload.get("kind") == "runner" and payload.get("action") == "software_profile":
+                    return {"ok": True, "challenge": self.executor.challenge(payload, message.get("decision"))}
                 if not self._busy.acquire(blocking=False):
                     return {"ok": False, "error": "busy"}          # no new decisions while a change is running
                 try:
@@ -204,6 +207,13 @@ class BrokerService:
                         "vault_drill": lambda: vault.drill(manual=True)}[op]
                 return {"ok": True, "result": call()}
             if op == "runner":
+                if message.get("call") == "software_install_routine":
+                    if not self._busy.acquire(blocking=False):
+                        return {"ok": False, "error": "busy"}
+                    try:
+                        return {"ok": True, "result": self.executor.runner_call(message["call"], message.get("args"))}
+                    finally:
+                        self._busy.release()
                 if self._lab_boot_pending and message.get("call") in ("lab_start", "lab_prepare", "archive_capture_start"):
                     return {"ok": False, "error": "lab_restart_reconciling"}
                 return {"ok": True, "result": self.executor.runner_call(message.get("call"), message.get("args"))}
@@ -227,6 +237,10 @@ class BrokerService:
                     self._busy.release()
                 return {"ok": True, "result": result}
             if op in ("install", "rollback", "upgrade", "release", "deny", "runner_admin", "passkey_admin", "backup_admin"):
+                payload = message.get("payload")
+                if op in ("runner_admin", "deny") and isinstance(payload, dict) and payload.get("kind") == "runner" and payload.get("action") == "software_profile":
+                    method = self.executor.runner_admin if op == "runner_admin" else self.executor.deny
+                    return {"ok": True, "result": method(payload, message.get("proof"), message.get("challenge"))}
                 if not self._busy.acquire(blocking=False):
                     return {"ok": False, "error": "busy"}          # one change at a time
                 try:
@@ -515,7 +529,7 @@ class BrokerClient:
 
     def runner(self, call, args=None):
         """GREEN runner operations on the owner-only socket (no approval): status, self-test, run, jobs, output, cancel."""
-        timeout = 5 if call == "inference_validate" else 45 if call in LAB_CALLS else 120
+        timeout = {"inference_validate": 5, "software_install_routine": 300}.get(call, 45 if call in LAB_CALLS else 120)
         return self._ask({"op": "runner", "call": call, "args": args or {}}, timeout)["result"]
 
     def passkey_admin(self, payload, proof, challenge):

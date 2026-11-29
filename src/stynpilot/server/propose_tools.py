@@ -169,7 +169,7 @@ def register(server, *, router, clients, store, bearer, ledger=None, resolve_apt
                               "StyNpilot independently resolves signed Ubuntu versions and dependencies, refuses "
                               "kernels, boot, login, firewall and other core packages, and builds the exact plan; "
                               "the owner reviews and approves it separately on his phone. You cannot approve anything."))
-    def request_install(device_id: str, software: str = "", packages: list[str] | None = None) -> dict:
+    def request_install(device_id: str, software: str = "", packages: list[str] | None = None, purpose: str = "") -> dict:
         try:
             proposer, owner = guarded(device_id)
             if bool(software) == bool(packages):
@@ -177,11 +177,11 @@ def register(server, *, router, clients, store, bearer, ledger=None, resolve_apt
             info = None
             if packages:
                 plan, summary, info = catalog.generic_install_plan(
-                    packages, owner=owner, device=device_id, analyze=analyze_apt, installed=installed_apt, now=now())
+                    packages, owner=owner, device=device_id, analyze=analyze_apt, installed=installed_apt, now=now(), purpose=purpose)
                 software = info["software"]
             else:
                 plan, summary = catalog.install_plan(software, owner=owner, device=device_id,
-                                                     resolve_apt=resolve_apt, now=now())
+                                                     resolve_apt=resolve_apt, installed=installed_apt, now=now())
             expires = datetime.strptime(plan.content()["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
                 tzinfo=timezone.utc).timestamp()
             result, _ = store.submit(kind="install", software=software, device=device_id, owner=owner,

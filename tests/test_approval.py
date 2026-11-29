@@ -73,7 +73,9 @@ class ApprovalTests(unittest.TestCase):
     def test_page_shows_the_root_written_summary_with_the_backup_limits(self):
         payload, rid = self.file()
         shown = self.flow.page(rid)
-        self.assertEqual(shown["summary"], render_summary(payload))             # from the root, not the AI request
+        summary = render_summary(payload)
+        self.assertEqual(shown["summary"][:len(summary)], summary)             # from the root, not the AI request
+        self.assertIn("no background services or privileged programs found", " ".join(shown["summary"]))
         text = " ".join(shown["summary"])
         self.assertIn("htop", text)
         self.assertIn("not a full system snapshot", text)

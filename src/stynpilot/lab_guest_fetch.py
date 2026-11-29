@@ -15,7 +15,7 @@ import urllib.request
 
 from .npm_fetch_worker import egress_blocked
 
-BASE = "https://cloud-images.ubuntu.com/releases/26.04/release/"
+BASE = "https://cloud-images.ubuntu.com/releases/resolute/release/"
 IMAGE = "ubuntu-26.04-server-cloudimg-amd64.img"
 FILES = (("SHA256SUMS", 1 << 20), ("SHA256SUMS.gpg", 64 << 10), (IMAGE, 2 << 30))
 

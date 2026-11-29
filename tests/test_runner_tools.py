@@ -428,7 +428,7 @@ class RunnerToolTests(unittest.TestCase):
         from stynpilot.server.clients import Proposer
         proposer = Proposer("chatgpt-connector", "chatgpt", "chatgpt", OWNER)
         rids = []
-        for software, package in (("htop", "htop"), ("ncdu", "ncdu")):
+        for software, package in (("htop", "htop"), ("sqlite3", "sqlite3")):
             plan = {"schema": 1, "owner": OWNER, "device": DEVICE, "software": software,
                     "steps": [{"kind": "apt", "packages": [{"name": package, "version": "1.0"}]}],
                     "backup": "required-before-mutation", "rollback": "restore-verified-snapshot",
@@ -445,7 +445,7 @@ class RunnerToolTests(unittest.TestCase):
         filed = invoke({"request_ids": rids})
         self.assertTrue(filed["ok"], filed)
         payload = self.store.payload(filed["result"]["request_id"])
-        self.assertEqual([step["software"] for step in payload["operations"]], ["htop", "ncdu"])
+        self.assertEqual([step["software"] for step in payload["operations"]], ["htop", "sqlite3"])
         self.assertTrue(all("expires_at" not in step for step in payload["operations"]))
         for rid in rids:
             self.assertEqual(self.store.status(rid, owner=OWNER, device=DEVICE)["state"], "superseded")

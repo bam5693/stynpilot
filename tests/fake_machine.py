@@ -105,7 +105,12 @@ class FakeMachine:
                 out += "".join("%s: %s\n" % kv for kv in fields.items()) + "Description: %s tool\n long text\n\n" % name
             return (0 if out else 100), out
         if tool == "dpkg-deb" and argv[1] == "-I":
-            text = self.deb_scripts.get(Path(argv[2]).name.split("_")[0], "")
+            name = Path(argv[2]).name.split("_")[0]
+            text = self.deb_scripts.get(name, "")
+            if len(argv) == 3:
+                actions = "     10 bytes,     2 lines   *  postinst            #!/bin/sh\n" if text else ""
+                return 0, (" new Debian package, version 2.0.\n size 240 bytes: control archive=60 bytes.\n"
+                           "     19 bytes,     1 lines      control\n" + actions + " Package: " + name + "\n")
             return (0, text) if text else (1, "")
         if tool == "dpkg-deb":
             stem = Path(argv[-1]).name.split("_")[0]

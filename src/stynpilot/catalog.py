@@ -81,8 +81,7 @@ _ENTRIES = {
         "kind": "apt",
         "title": "KVM development lab tools (QEMU, UEFI firmware, ISO tool, Ubuntu cloud-image key)",
         "packages": ("qemu-system-x86", "qemu-utils", "ovmf", "genisoimage", "ubuntu-cloudimage-keyring"),
-        "note": "Lets StyNpilot boot disposable, network-less test computers for confinement checks. Nothing runs "
-                "until a lab job is started; no service is added.",
+        "note": "Lets StyNpilot boot disposable, network-isolated guests for confinement checks.",
     },
     "sqlite3": {
         "kind": "apt",
@@ -151,7 +150,7 @@ def _expiry(now):
     return (now + PLAN_LIFETIME).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def install_plan(software, *, owner, device, resolve_apt, now=None):
+def install_plan(software, *, owner, device, resolve_apt, installed=None, now=None):
     """Return (ValidatedPlan, plain-English summary lines). Raises CatalogError or PlanError."""
     item = entry(software)
     if item["kind"] == "legacy":
@@ -165,10 +164,18 @@ def install_plan(software, *, owner, device, resolve_apt, now=None):
         packages = resolve_apt(list(item["packages"]))
     except Exception:
         raise CatalogError("package_not_available") from None
-    if (type(packages) is not list or not packages
-            or not all(type(p) is dict and set(p) == {"name", "version"} for p in packages)
-            or not set(item["packages"]) <= {p["name"] for p in packages}):
+    if type(packages) is not list or not all(type(p) is dict and set(p) == {"name", "version"} for p in packages):
         raise CatalogError("package_not_available")
+    already = set(item["packages"]) - {p["name"] for p in packages}
+    if already:
+        try:
+            have = installed(sorted(already))
+        except Exception:
+            raise CatalogError("package_not_available") from None
+        if any(not have.get(name) for name in already):
+            raise CatalogError("package_not_available")
+    if not packages:
+        raise CatalogError("already_installed")
     raw = {"schema": 1, "owner": owner, "device": device, "software": software,
            "steps": [{"kind": "apt", "packages": packages}],
            "backup": BACKUP, "rollback": ROLLBACK, "expires_at": _expiry(now)}
@@ -176,12 +183,14 @@ def install_plan(software, *, owner, device, resolve_apt, now=None):
     summary = ["Install %s from the Ubuntu archive." % item["title"]]
     summary += ["Package %s, exact version %s%s." % (p["name"], p["version"],
                 "" if p["name"] in item["packages"] else " (needed by it)") for p in packages]
+    if already:
+        summary.append("Already installed, unchanged: %s." % ", ".join(sorted(already)))
     summary += ["A backup is taken before anything changes; rollback restores it.",
                 "Expires %s UTC if not approved." % raw["expires_at"].replace("T", " ").rstrip("Z")]
     return validated, summary
 
 
-def generic_install_plan(packages, *, owner, device, analyze, installed, now=None):
+def generic_install_plan(packages, *, owner, device, analyze, installed, now=None, purpose=None):
     """Plan for 1..3 AI-named Ubuntu packages. Returns (ValidatedPlan, summary lines, info).
 
     ``analyze(names) -> {installs, upgrades, removals, origins, meta}`` simulates the install (no change).
@@ -221,6 +230,8 @@ def generic_install_plan(packages, *, owner, device, analyze, installed, now=Non
     raw = {"schema": 1, "owner": owner, "device": device, "software": slug,
            "steps": [{"kind": "apt", "packages": packages_out, "requested": requested}],
            "backup": BACKUP, "rollback": ROLLBACK, "expires_at": _expiry(now)}
+    if purpose:
+        raw["purpose"] = purpose
     validated = validate_plan(raw, expected_owner=owner, expected_device=device, now=now)
     summary = ["Install %s from the Ubuntu archive (named by the assistant, checked by StyNpilot)." % ", ".join(requested)]
     summary += ["Package %s, exact version %s%s." % (p["name"], p["version"],

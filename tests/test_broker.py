@@ -173,7 +173,9 @@ class BrokerTests(unittest.TestCase):
         payload = self.generic_plan()
         bad = "-rw-r--r-- root/root 10 2026-01-01 00:00 ./etc/sudoers.d/ncdu\n"
         self.machine.deb_files["ncdu"] = bad
-        self.denied("blocked_package:package_touches_login_or_boot_files", self.executor.challenge, payload, "approve")
+        review = self.executor.challenge(payload, "approve")
+        self.assertTrue(review["owner_action_required"])
+        self.assertIn("ncdu 2.3-1 ships /etc/sudoers.d/ncdu.", " ".join(review["summary"]))
         self.machine.deb_files.pop("ncdu")
         challenge, token = self.approval(payload)                       # safe at preview time...
         self.machine.deb_files["ncdu"] = bad                            # ...different by install time
@@ -363,14 +365,16 @@ class BrokerTests(unittest.TestCase):
     # --- G4 blocker 4: exact transaction and trusted Ubuntu origin ---------------------------------
     def test_third_party_origin_or_insecure_source_stops_before_any_change(self):
         payload = self.plan()
+        challenge, token = self.approval(payload)
         self.machine.origin["htop"] = "Evil"
-        result = self.install(payload)
+        result = self.executor.install(payload, token, challenge)
         self.assertEqual((result["ok"], result["stopped"], result["changed_anything"]),
                          (False, "package_not_from_the_ubuntu_archive", False))
         self.setUp()
         payload = self.plan()
+        challenge, token = self.approval(payload)
         (self.root / "etc/apt/sources.list.d/evil.list").write_text("deb [trusted=yes] http://ppa.example.test/evil noble main\n")
-        result = self.install(payload)
+        result = self.executor.install(payload, token, challenge)
         self.assertEqual((result["stopped"], result["changed_anything"]), ("untrusted_package_source_configured", False))
         self.assertEqual(self.machine.changes(), [])
 
@@ -403,8 +407,9 @@ class BrokerTests(unittest.TestCase):
 
     def test_duplicate_version_in_a_third_party_source_is_ambiguous_and_refused(self):
         payload = self.plan()
+        challenge, token = self.approval(payload)
         self.machine.also_offered_by["htop"] = "Evil"
-        result = self.install(payload)
+        result = self.executor.install(payload, token, challenge)
         self.assertEqual((result["stopped"], result["changed_anything"]), ("package_not_from_the_ubuntu_archive", False))
         self.assertEqual(self.machine.changes(), [])
 
@@ -421,8 +426,9 @@ class BrokerTests(unittest.TestCase):
             with self.subTest(label):
                 self.setUp()
                 payload = self.plan()
+                challenge, token = self.approval(payload)
                 getattr(self.machine, attr).add("htop")
-                result = self.install(payload)
+                result = self.executor.install(payload, token, challenge)
                 self.assertEqual((result["stopped"], result["changed_anything"]), (code, False))
                 self.assertEqual(self.machine.changes(), [])
 
@@ -437,8 +443,9 @@ class BrokerTests(unittest.TestCase):
             with self.subTest(label):
                 self.setUp()
                 payload = self.plan()
+                challenge, token = self.approval(payload)
                 change(self)
-                result = self.install(payload)
+                result = self.executor.install(payload, token, challenge)
                 self.assertEqual((result["stopped"], result["changed_anything"]),
                                  ("untrusted_package_source_configured", False))
                 self.assertEqual(self.machine.changes(), [])

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -15,7 +16,45 @@ MAX_ARCHIVE = 64 << 20
 MAX_FILE = 16 << 20
 MAX_ENTRIES = 8192
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
+CLAIMED_PATHS_CHECK = "tools/dev/claimed_paths_check.py"
+CLAIMED_PATHS_FINGERPRINT = Path("/usr/share/stynpilot/claimed-paths-source.sha256")
 _OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+
+
+def _qualification_file(name):
+    return name == CLAIMED_PATHS_CHECK or name.startswith("src/stynpilot/") and name.endswith((".py", ".mjs"))
+
+
+def _file_set_digest(files):
+    digest = hashlib.sha256()
+    for name, data in sorted(files.items()):
+        digest.update(name.encode("utf-8") + b"\x00" + data)
+    return digest.hexdigest()
+
+
+def qualification_build_digest(root):
+    """Fingerprint the packaged code and the exact confinement check shipped by this build."""
+    candidates = [root / CLAIMED_PATHS_CHECK, *(root / "src/stynpilot").rglob("*")]
+    return _file_set_digest({p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).digest()
+                             for p in candidates if p.is_file() and _qualification_file(p.relative_to(root).as_posix())})
+
+
+def qualification_archive_digest(archive):
+    """Compare the authority's existing verified source archive with the installed build fingerprint."""
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as source:
+        for index, member in enumerate(source):
+            if index >= MAX_ENTRIES:
+                raise LabError("lab_source_member_limit")
+            if not _qualification_file(member.name):
+                continue
+            if member.name in files or not member.isfile() or not 0 <= member.size <= MAX_FILE:
+                raise LabError("lab_source_member_invalid")
+            with source.extractfile(member) as contents:
+                files[member.name] = hashlib.sha256(contents.read()).digest()
+    if CLAIMED_PATHS_CHECK not in files:
+        raise LabError("lab_guest_check_missing")
+    return _file_set_digest(files)
 
 
 def stage(archive, scratch, commit, digest):

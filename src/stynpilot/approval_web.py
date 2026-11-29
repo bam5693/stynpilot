@@ -242,6 +242,15 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
         hint = "Either choice asks you to sign in again to confirm."
         if view.get("passkey_required"):
             approve, hint = "", "Approval requires an enrolled passkey. You can sign in to deny this request."
+        if view.get("owner_action_required"):
+            intro = intro.replace("<h1>Approve or deny</h1>", "<h1>Owner action required</h1>", 1)
+            packages = view.get("native_packages")
+            if packages and all(re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,127}", name) for name in packages):
+                link = "apt:" + urllib.parse.quote(",".join(packages), safe=",.+-")
+                intro += ("<p><a href='%s'>Open the native package manager</a> on the target computer. "
+                          "If this link has no handler, open the package manager and search for the listed packages.</p>"
+                          % html.escape(link, quote=True))
+            approve, hint = "", "Sign in to close this request after reviewing it."
         auth0 = ("<form method=post action=/approve/choose>"
                  "<input type=hidden name=view value='%s'><input type=hidden name=csrf value='%s'>%s"
                  "<button class=deny name=decision value=deny>Deny</button></form><p>%s</p>"

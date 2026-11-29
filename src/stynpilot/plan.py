@@ -54,10 +54,10 @@ _LOCAL_NETS = tuple(ipaddress.ip_network(x) for x in (
     "100.64.0.0/10",                                   # Tailscale
     "127.0.0.0/8", "::1/128", "fc00::/7",              # loopback, IPv6 private
 ))
-_PLAN_FIELDS = {"schema", "owner", "device", "steps", "backup", "rollback", "expires_at", "software"}
+_PLAN_FIELDS = {"schema", "owner", "device", "steps", "backup", "rollback", "expires_at", "software", "purpose"}
 # "software" (the catalog id) is optional for this validator, but the root executor
 # requires it: it is hashed with the plan, so the recorded software name is the approved one.
-_REQUIRED_PLAN_FIELDS = _PLAN_FIELDS - {"software"}
+_REQUIRED_PLAN_FIELDS = _PLAN_FIELDS - {"software", "purpose"}
 _STEP_FIELDS = {"kind", "packages", "requested", "app", "image", "bind_ip", "host_port", "container_port", "data_subdir"}
 _CONTAINER_FIELDS = {"kind", "app", "image", "bind_ip", "host_port", "container_port", "data_subdir"}
 
@@ -148,6 +148,10 @@ def validate_plan(raw: Mapping[str, Any], *, expected_owner: str, expected_devic
     plan = _only(raw, _PLAN_FIELDS, _REQUIRED_PLAN_FIELDS, "plan")
     if "software" in plan:
         _match(plan["software"], _SLUG, "software (catalog id)")
+    if "purpose" in plan:
+        purpose = plan["purpose"]
+        if type(purpose) is not str or not 1 <= len(purpose) <= 240 or not purpose.isprintable() or purpose != purpose.strip():
+            raise PlanError("invalid package purpose")
     if type(plan["schema"]) is not int or plan["schema"] != SCHEMA:
         raise PlanError("unsupported plan schema")
     for trusted in (expected_owner, expected_device):

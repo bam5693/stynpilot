@@ -106,6 +106,7 @@ class Runs:
             db.execute("""CREATE TABLE IF NOT EXISTS challenges (
                 challenge TEXT PRIMARY KEY, request_id TEXT NOT NULL, decision TEXT NOT NULL,
                 expires REAL NOT NULL, used REAL)""")
+            db.execute("CREATE TABLE IF NOT EXISTS package_reviews (challenge TEXT PRIMARY KEY, files TEXT NOT NULL)")
 
     @contextmanager
     def _tx(self):
@@ -123,14 +124,25 @@ class Runs:
             finally:
                 db.close()
 
-    def issue(self, request_id, decision):
+    def issue(self, request_id, decision, *, files=None):
         challenge = secrets.token_hex(32)
         with self._tx() as db:
             if db.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone():
                 raise ExecutionDenied("already_decided_or_used")
             db.execute("INSERT INTO challenges VALUES (?,?,?,?,NULL)",
                        (challenge, request_id, decision, self.clock() + CHALLENGE_LIFETIME))
+            if files is not None:
+                db.execute("DELETE FROM package_reviews WHERE challenge IN (SELECT challenge FROM challenges WHERE expires<=?)",
+                           (self.clock(),))
+                db.execute("INSERT INTO package_reviews VALUES (?,?)", (challenge, json.dumps(files, sort_keys=True)))
         return challenge
+
+    def package_review(self, challenge):
+        with self._tx() as db:
+            row = db.execute("SELECT files FROM package_reviews WHERE challenge=?", (challenge,)).fetchone()
+            if row is None:
+                raise ExecutionDenied("package_review_expired_reopen_request")
+            return json.loads(row[0])
 
     def consume(self, *, challenge, request_id, decision, proof, kind, restore_payload=None):
         """Atomically: the challenge is ours, fresh, unused and matches; record the run. Else refuse."""
@@ -252,6 +264,8 @@ class Executor:
         self.owner, self.device, self.verifier, self.run = owner, device, verifier, run
         self.sources_root, self.file_root = sources_root, Path(file_root)
         self.runs = Runs(self.dir / "runs.sqlite3")
+        from .software_profiles import Profiles
+        self.software_profiles = Profiles(self.runs)
         with self.runs._tx() as db:
             queued = db.execute("SELECT request_id,result FROM runs WHERE kind=? AND state='restore_queued'",
                                 (root_restore.KIND,)).fetchall()
@@ -416,16 +430,18 @@ class Executor:
             raise ExecutionDenied("invalid_decision")
         self._check_payload(payload)
         rid, _ = payload_hash(payload)
-        challenge = self.runs.issue(rid, decision)
         if payload.get("kind") == "upgrade":
             try:
                 summary = self.upgrader.summary(payload)
             except UpgradeRefused as refused:
                 raise ExecutionDenied(refused.code) from None
+            challenge = self.runs.issue(rid, decision)
             return {"request_id": rid, "decision": decision, "challenge": challenge,
                     "nonce": decision_nonce(decision, rid, rid, challenge),
                     "summary": summary, "summary_sha256": summary_hash(summary), "expires_in": CHALLENGE_LIFETIME}
         summary = render_summary(payload)
+        files = None
+        native_packages = []
         if payload.get("kind") == "runner" and payload.get("action") == batch.ACTION:
             manifest = batch.manifest_digest(payload["operations"])
             finished = [str(i + 1) for i in range(len(payload["operations"]))
@@ -434,28 +450,53 @@ class Executor:
                 remaining = len(payload["operations"]) - len(finished)
                 summary = summary + ["Resuming: step(s) %s already finished and will NOT run again; this approval runs "
                                      "the remaining %d step(s)." % (", ".join(finished), remaining)]
-        if payload.get("kind") in ("runner", "passkey", "release", "backup"):
-            return {"request_id": rid, "decision": decision, "challenge": challenge,
-                    "nonce": decision_nonce(decision, rid, rid, challenge),
-                    "summary": summary, "summary_sha256": summary_hash(summary), "expires_in": CHALLENGE_LIFETIME}
-        if payload.get("kind") != "rollback" and catalog.is_generic(payload.get("software")):
+            if batch.installs(payload["operations"]):
+                files = {}
+                for index, step in enumerate(payload["operations"]):
+                    if self.runs.batch_step(manifest, index)["state"] == "done":
+                        continue
+                    single = batch.step_payload(step, payload["expires_at"])
+                    notes, protected, hashes = self.package_impact(single)
+                    if protected:
+                        raise ExecutionDenied("batch_step_requires_native_owner_review")
+                    files[str(index)] = hashes
+                    summary += ["Step %d. %s" % (index + 1, line) for line in notes]
+        if payload.get("kind") not in ("runner", "passkey", "release", "backup", "rollback"):
             try:
-                found = self.package_notes(payload)
+                found, protected, files = self.package_impact(payload)
             except ExecutionDenied:
                 raise
             except Exception:
                 raise ExecutionDenied("package_contents_unreadable") from None
             summary += (["What these packages would install (checked by StyNpilot before you decide):"]
                         + (["  - " + n for n in found] if found else ["  - no background services or privileged programs found."]))
+            if protected:
+                if catalog.is_generic(payload["software"]):
+                    native_packages = payload["steps"][0]["requested"]
+                else:
+                    native_packages = list(catalog.entry(payload["software"])["packages"])
+                summary += ["Use the computer's native package manager as its owner to review and install this package set.",
+                            "Requested packages are %s. Confirm their current sources and changes in the package manager."
+                            % ", ".join(native_packages),
+                            "Root package scripts and host configuration changes can have effects beyond package removal. "
+                            "Recovery may require a verified system backup."]
+                summary += ["%s %s ships %s. %s" % (name, version, path, impact.affected_component(path))
+                            for name, version, path in protected[:24]]
+                if len(protected) > 24:
+                    summary.append("%d more protected files were found." % (len(protected) - 24))
+        challenge = self.runs.issue(rid, decision, files=files if decision == "approve" else None)
         return {"request_id": rid, "decision": decision, "challenge": challenge,
-                "nonce": decision_nonce(decision, rid, rid, challenge),
-                "summary": summary, "summary_sha256": summary_hash(summary), "expires_in": CHALLENGE_LIFETIME}
+                "nonce": decision_nonce(decision, rid, rid, challenge), "summary": summary,
+                "owner_action_required": bool(native_packages), "native_packages": native_packages,
+                "summary_sha256": summary_hash(summary), "expires_in": CHALLENGE_LIFETIME}
 
     def _check_payload(self, payload):
         if type(payload) is not dict:
             raise ExecutionDenied("plan_invalid_or_expired")
         if payload.get("kind") == "passkey":                  # pure bookkeeping: must keep working (revocation!) in any state
             return self._check_passkey_payload(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == "software_profile":
+            return self._check_software_profile(payload)
         self._settle_upgrades()
         if any(self.upgrader.is_job(r) for r in self.runs.running()):
             raise ExecutionDenied("an_upgrade_is_still_running")
@@ -510,6 +551,8 @@ class Executor:
             fingerprint, passkey = self._prove(rid, proof_token, challenge, decision,
                                               credential_sha256=credential_sha256)
         if decision == "approve" and payload.get("kind") == "runner" and passkey is None:
+            if payload.get("action") == "software_profile":
+                raise ExecutionDenied("software_profile_requires_passkey")
             if payload.get("action") == "settle_inference":
                 raise ExecutionDenied("inference_settlement_requires_passkey")
             if payload.get("action") == "lab_enroll":
@@ -1180,6 +1223,8 @@ class Executor:
 
     def runner_admin(self, payload, proof_token, challenge):
         """Execute owner-approved runner changes through the single proof gate."""
+        if type(payload) is dict and payload.get("action") == "software_profile":
+            return self._software_profile_admin(payload, proof_token, challenge)
         if type(payload) is dict and payload.get("action") in gitlab_service.SECRET_ACTIONS:
             raise ExecutionDenied("repository_credential_requires_phone")
         fence = nullcontext()
@@ -1259,15 +1304,18 @@ class Executor:
                 raise ExecutionDenied("a_backup_or_restore_is_running_try_again") from None
         return self._batch_locked(payload, proof_token, challenge)
 
-    def _install_step(self, single):
+    def _install_step(self, single, reviewed_hashes):
         """One catalog install inside an approved batch: the single-install checks and change, under that step's own
         request ID (its download folder and rollback ledger entry). ``_install_apt`` raises only before the machine
         can change; every failure after that point is returned by ``_recover`` with its proven state."""
         content = self._check_install_payload(single)
+        rid = payload_hash(single)[0]
         try:
-            result = self._install_apt(payload_hash(single)[0], content)
+            result = self._install_apt(rid, content, reviewed_hashes=reviewed_hashes)
         except ExecutionDenied as stopped:
             return {"ok": False, "stopped": stopped.code, "changed_anything": False, "software": content["software"]}
+        finally:
+            shutil.rmtree(self.dir / "downloads" / rid, ignore_errors=True)
         return {**result, "software": content["software"]}
 
     def _batch_locked(self, payload, proof_token, challenge):
@@ -1275,6 +1323,7 @@ class Executor:
             self._check_payload(payload)
             steps = payload["operations"]
             self._no_other_change(repository_action=batch.touches_repositories(steps))
+            files = self.runs.package_review(challenge) if batch.installs(steps) else {}
             rid = self._decide(payload, proof_token, challenge, "approve", "runner")
             manifest, results, stopped, unverified = batch.manifest_digest(steps), [], None, False
             for index, step in enumerate(steps):
@@ -1298,7 +1347,7 @@ class Executor:
                     continue
                 self.runs.batch_step_start(manifest, index, rid)
                 try:
-                    result = self._install_step(single) if batch.is_install(step) else self._runner_do(single)
+                    result = self._install_step(single, files[str(index)]) if batch.is_install(step) else self._runner_do(single)
                 except Exception as error:      # after dispatch: never assumed harmless (e.g. a push whose reply was lost)
                     code = getattr(error, "code", None)
                     result = {"ok": False, "changed_anything": None, "action": batch.step_action(step),
@@ -1482,6 +1531,20 @@ class Executor:
         """GREEN runner operations (owner-only socket, no approval): refused while an upgrade runs."""
         if type(call) is not str or type(args) is not dict:
             raise ExecutionDenied("runner_call_invalid")
+        if call in ("software_install_routine", "software_profile_status", "software_profile_history"):
+            from .software_profiles import CLIENT
+            client = args.get("client")
+            keys = {"client", "packages"} if call == "software_install_routine" else {"client"}
+            if set(args) != keys or type(client) is not str or not CLIENT.fullmatch(client):
+                raise ExecutionDenied("software_profile_invalid")
+            if call == "software_install_routine":
+                try:
+                    return self.install_routine(client, args["packages"])
+                except statelock.Busy as error:
+                    raise ExecutionDenied(error.code) from None
+            if call == "software_profile_history":
+                return self.software_profiles.history(client)
+            return self.software_profiles.status(client)
         if call in lab.CALLS:
             return self._lab_call(call, args)
         if call in archive_jobs.CALLS:
@@ -1557,6 +1620,10 @@ class Executor:
 
     _BOARD_KEYS = frozenset({"client", "client_kind", "client_name", "projects", "can_assign"})
 
+    def _require_guest_confinement(self):
+        if self.lab is None or not self.lab.guest_confinement_passed():
+            raise ExecutionDenied("local_coding_requires_guest_confinement")
+
     def _check_board_payload(self, payload):
         """Owner-approved task-board identity (Dev40 #6). The installer only proves the owner's passkey decision for
         exactly this identity and project list; the owner service applies it to its own board after approval."""
@@ -1581,6 +1648,8 @@ class Executor:
             raise ExecutionDenied("board_enrollment_invalid")
         if self.passkeys is None:
             raise ExecutionDenied("board_enrollment_unavailable")
+        if worker:
+            self._require_guest_confinement()
         try:
             expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         except (TypeError, ValueError):
@@ -1812,6 +1881,7 @@ class Executor:
                     raise ExecutionDenied("runner_call_invalid")
                 if job_id is not None and type(job_id) is not str:
                     raise ExecutionDenied("runner_call_invalid")
+                self._require_guest_confinement()
                 extras = {k: v for k, v in (("writable", writable), ("job_id", job_id)) if v is not None}
                 started = jobs.run(path, recipe, extra, relay_id=relay_id, **extras)
             else:
@@ -2253,6 +2323,71 @@ class Executor:
             old.unlink()
 
     # -- install ------------------------------------------------------------------------------
+    def _check_software_profile(self, payload):
+        from . import software_profiles
+        if self.passkeys is None:
+            raise ExecutionDenied("software_profile_requires_passkey")
+        try:
+            software_profiles.check(payload, self.owner, self.device, self.runs.clock())
+        except software_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        if self.software_profiles.status(payload["client"])["revision"] != payload["revision"]:
+            raise ExecutionDenied("software_profile_changed")
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("already_decided_or_used")
+        return payload
+
+    def _software_profile_admin(self, payload, proof, challenge):
+        from .software_profiles import ProfileError
+        self._check_software_profile(payload)
+        rid = self._decide(payload, proof, challenge, "approve", "runner")
+        try:
+            result = self.software_profiles.apply(payload, rid)
+        except ProfileError as denied:
+            result = {"ok": False, "stopped": denied.code, "changed_anything": False}
+        result["client"] = payload["client"]
+        self._record_result(rid, "done" if result["ok"] else "failed", result)
+        return result
+
+    def install_routine(self, client, packages):
+        """Resolve and install within an active root-held grant, or return to the owner review route."""
+        from . import software_profiles
+        state = self.software_profiles.status(client)
+        if not state["active"]:
+            raise ExecutionDenied("software_profile_inactive_or_changed")
+        with statelock.operation(self.dir):
+            self._no_other_change()
+            now = datetime.fromtimestamp(self.runs.clock(), timezone.utc)
+            try:
+                plan, _, _ = catalog.generic_install_plan(
+                    packages, owner=self.owner, device=self.device,
+                    analyze=lambda names: apt.analyze(names, self.run),
+                    installed=lambda names: apt.installed_versions(names, self.run), now=now)
+                content = self._check_install_payload(plan.content(), now)
+            except catalog.CatalogError as denied:
+                if denied.code == "already_installed":
+                    return {"ok": True, "already_installed": True}
+                raise ExecutionDenied(denied.code) from None
+            except PlanError:
+                raise ExecutionDenied("plan_invalid_or_expired") from None
+            rid = secrets.token_hex(32)
+
+            def dispatch(hashes):
+                self.software_profiles.dispatch(client, state["revision"], rid, content, hashes)
+
+            try:
+                result = self._install_apt(rid, content, routine=dispatch)
+            except software_profiles.ProfileError as denied:
+                raise ExecutionDenied(denied.code) from None
+            finally:
+                shutil.rmtree(self.dir / "downloads" / rid, ignore_errors=True)
+            result["request_id"] = rid
+            result["software"] = content["software"]
+            state = ("needs_owner_intervention" if result.get("needs_owner_intervention")
+                     else "done" if result.get("ok") else "failed")
+            self._record_result(rid, state, result)
+            return result
+
     def _check_install_payload(self, payload, now=None):
         try:
             plan = validate_plan(payload, expected_owner=self.owner, expected_device=self.device,
@@ -2276,13 +2411,16 @@ class Executor:
             entry = catalog.entry(content.get("software"))
         except catalog.CatalogError:
             raise ExecutionDenied("software_not_in_plan_or_catalog") from None
-        if entry["kind"] != "apt" or not set(entry["packages"]) <= set(wanted):
+        if entry["kind"] != "apt":
             raise ExecutionDenied("plan_does_not_match_catalog_entry")
         # The root installer derives the allowed package set ITSELF: the catalog's packages plus
         # exactly the dependencies apt resolves for them now. Extra packages, even real Ubuntu ones,
         # are refused before anyone is asked to approve.
         try:
             allowed = {p["name"]: p["version"] for p in apt.resolve(list(entry["packages"]), self.run)}
+            already = set(entry["packages"]) - allowed.keys()
+            if already and not all(apt.installed_versions(sorted(already), self.run).values()):
+                raise ExecutionDenied("plan_does_not_match_catalog_entry")
         except (RuntimeError, ValueError):
             raise ExecutionDenied("catalog_resolution_failed") from None
         if wanted != allowed:
@@ -2391,11 +2529,13 @@ class Executor:
         content = self._check_install_payload(payload, now)
         rid = self._decide(payload, proof_token, challenge, "approve", "install")
         try:
-            result = self._install_apt(rid, content)
+            result = self._install_apt(rid, content, reviewed_hashes=self.runs.package_review(challenge))
         except ExecutionDenied as stopped:
             result = {"ok": False, "stopped": stopped.code, "changed_anything": False}
         except Exception as error:
             result = {"ok": False, "stopped": "unexpected_%s" % type(error).__name__, "changed_anything": False}
+        finally:
+            shutil.rmtree(self.dir / "downloads" / rid, ignore_errors=True)
         state = ("needs_owner_intervention" if result.get("needs_owner_intervention")
                  else "done" if result.get("ok") else "failed")
         self._record_result(rid, state, result)
@@ -2416,12 +2556,12 @@ class Executor:
                     pass
             raise
 
-    def _fetch_verified(self, pins, cache):
+    def _fetch_verified(self, pins, cache, *, canonical=False):
         """Source checks, then download the exact files and prove each is the one the signed index lists."""
         if apt.untrusted_sources(self.sources_root) or apt.insecure_config(self.run):
             raise ExecutionDenied("untrusted_package_source_configured")
         for name, version in pins:
-            if not apt.origin_is_ubuntu(name, version, self.run):
+            if not apt.origin_is_ubuntu(name, version, self.run, canonical=canonical):
                 raise ExecutionDenied("package_not_from_the_ubuntu_archive")
         hashes = {}
         for name, version in pins:
@@ -2435,38 +2575,45 @@ class Executor:
             files = sorted(cache.glob("%s_*.deb" % name))
             if len(files) != 1 or _sha256(files[0]) != hashes[name]:
                 raise ExecutionDenied("downloaded_file_does_not_match_the_signed_index")
+        return hashes
 
-    def _inspect_downloads(self, pins, cache):
-        """Notes about what the downloaded packages ship. Refuses (fail closed) on anything unreadable or dangerous."""
-        notes = []
+    def _inspect_downloads(self, pins, cache, *, routine=False):
+        """Describe verified archives and identify changes reserved for the machine owner."""
+        notes, protected = [], []
         for name, version in pins:
             files = sorted(cache.glob("%s_*.deb" % name))
             if len(files) != 1:
                 raise ExecutionDenied("package_contents_unreadable")
-            code, found = impact.inspect_listing(apt.deb_listing(files[0], self.run))
+            listing = apt.deb_listing(files[0], self.run)
+            code, found, paths = impact.listing_impact(listing)
             if code:
                 raise ExecutionDenied("blocked_package:" + code)
+            protected.extend((name, version, path) for path in paths)
+            if routine and (paths or found or not impact.routine_listing(listing)
+                            or apt.deb_has_install_actions(files[0], self.run)):
+                raise ExecutionDenied("software_requires_owner_review")
             notes += ["%s: %s" % (name, n) for n in found]
             try:
                 notes += ["%s: %s" % (name, n) for n in impact.inspect_scripts(
                     apt.deb_script(files[0], "preinst", self.run), apt.deb_script(files[0], "postinst", self.run))]
             except Exception:
                 pass                                                     # notes only; the listing check above is the gate
-        return notes
+        return notes, protected
 
-    def package_notes(self, content):
+    def package_impact(self, content):
         """Findings the owner must see BEFORE approving an assistant-named install: downloads the exact files into a
         private folder, verifies them against the signed index and inspects them. Nothing is installed."""
         wanted = {p["name"]: p["version"] for step in content["steps"] for p in step["packages"]}
         pins = sorted(wanted.items())
         cache = self.dir / "preview" / secrets.token_hex(8)
         try:
-            self._fetch_verified(pins, cache)
-            return self._inspect_downloads(pins, cache)
+            hashes = self._fetch_verified(pins, cache)
+            notes, protected = self._inspect_downloads(pins, cache)
+            return notes, protected, hashes
         finally:
             shutil.rmtree(cache, ignore_errors=True)
 
-    def _install_apt(self, rid, content):
+    def _install_apt(self, rid, content, *, routine=None, reviewed_hashes=None):
         wanted = {p["name"]: p["version"] for step in content["steps"] for p in step["packages"]}
         pins = sorted(wanted.items())
         before = apt.state(self.run)
@@ -2474,9 +2621,19 @@ class Executor:
         upgraded = sorted(n for n in wanted if n in before and before[n] != wanted[n])
         expected = {n: v for n, v in wanted.items() if before.get(n) != v}
         cache = self.dir / "downloads" / rid
-        self._fetch_verified(pins, cache)
-        if catalog.is_generic(content.get("software")):               # what the downloaded files would put on disk
-            self._inspect_downloads(pins, cache)
+        if routine is not None:
+            from .software_profiles import MAX_SIZE_KB
+            meta = apt.package_info(sorted(wanted), self.run)
+            sizes = [meta.get(name, {}).get("installed_size_kb") for name in wanted]
+            if (upgraded or any(meta.get(name, {}).get("version") != version for name, version in pins)
+                    or any(type(size) is not int or size <= 0 for size in sizes) or sum(sizes) > MAX_SIZE_KB):
+                raise ExecutionDenied("software_requires_owner_review")
+        hashes = self._fetch_verified(pins, cache, canonical=routine is not None)
+        if routine is None and hashes != reviewed_hashes:
+            raise ExecutionDenied("package_artifacts_changed_since_review")
+        _, protected = self._inspect_downloads(pins, cache, routine=routine is not None)
+        if protected:
+            raise ExecutionDenied("blocked_package:package_touches_login_or_boot_files")
         try:
             would, removals, chosen = apt.simulate_install(apt._pins(pins), self.run, cache=cache, no_download=True,
                                                            with_origins=True)
@@ -2491,6 +2648,12 @@ class Executor:
 
         rollback_id = secrets.token_hex(16)
         manifest = self._backup(rollback_id, before, manual_before, upgraded, wanted)
+        if routine is not None:
+            try:
+                routine(hashes)
+            except Exception:
+                shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
+                raise
         # From here on the machine may change. Any failure, including in our own bookkeeping, must
         # either restore from the backup or leave a durable "owner must check" record.
         try:

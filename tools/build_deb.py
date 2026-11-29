@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from stynpilot import __version__, debfile          # noqa: E402
+from stynpilot import __version__, debfile, dev_lab_source          # noqa: E402
 
 DEPENDS = ["python3 (>= 3.11)", "python3-cryptography", "python3-jwt", "python3-starlette", "python3-uvicorn",
            "python3-httpx", "python3-pydantic", "python3-pydantic-settings", "python3-sse-starlette",
@@ -81,6 +81,8 @@ def stage(dest, cache):
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / source, out)
         out.chmod(mode)
+    fingerprint = dest / dev_lab_source.CLAIMED_PATHS_FINGERPRINT.relative_to("/")
+    fingerprint.write_text(dev_lab_source.qualification_build_digest(ROOT) + "\n", encoding="ascii")
 
 
 def build(out_dir=None, cache=None):

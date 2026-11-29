@@ -106,11 +106,14 @@ class ApprovalFlow:
         for challenge in (approve, deny):                       # the text must be exactly what the root produced
             if summary_hash(list(challenge.get("summary", []))) != challenge.get("summary_sha256"):
                 raise ApprovalError("summary_altered_in_transit")
-        if approve["summary"] != deny["summary"]:
+        native_review = bool(approve.get("owner_action_required"))
+        if approve["summary"] != deny["summary"] or native_review != bool(deny.get("owner_action_required")):
+            raise ApprovalError("summary_altered_in_transit")
+        if native_review and approve.get("native_packages") != deny.get("native_packages"):
             raise ApprovalError("summary_altered_in_transit")
         view, csrf = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         adds = payload.get("kind") == "passkey" and payload.get("action") in ("enroll", "activate")
-        passkey = None if adds else self._passkey_options(approve, deny)      # adding a passkey is Auth0-only
+        passkey = None if adds or native_review else self._passkey_options(approve, deny)
         required = {"restore_root": "root_restore_requires_passkey",
                     "settle_inference": "inference_settlement_requires_passkey",
                     "lab_enroll": "lab_enrollment_requires_passkey",
@@ -133,6 +136,8 @@ class ApprovalFlow:
             required = "board_enrollment_requires_passkey"
         if payload.get("action") == "tool_install":
             required = "tool_install_requires_passkey"
+        if payload.get("action") == "software_profile":
+            required = "software_profile_requires_passkey"
         if payload.get("action") == "mirror_destination":
             required = "repository_credential_requires_passkey"
         if payload.get("action") in ("local_ai_contain", "local_ai_contain_rollback"):
@@ -142,14 +147,16 @@ class ApprovalFlow:
             if len(self._views) >= MAX_VIEWS:
                 raise ApprovalError("too_many_open_approval_pages")
             self._views[view] = {"request_id": request_id, "csrf": csrf, "passkey_required": required,
-                                 "challenges": {"approve": approve, "deny": deny},
+                                 "challenges": {"deny": deny} if native_review else {"approve": approve, "deny": deny},
                                  "used": False, "attempts": 0, "expires": self.clock() + VIEW_LIFETIME}
-        return {"passkey_required": bool(required), "repository_credential": payload.get("action") in gitlab_service.SECRET_ACTIONS,
+        return {"passkey_required": bool(required), "owner_action_required": native_review,
+                "native_packages": approve.get("native_packages", []),
+                "repository_credential": payload.get("action") in gitlab_service.SECRET_ACTIONS,
                 "credential_provider": {gitlab_service.INSTALL: "gitlab", "mirror_destination": "forgejo"}.get(
                     payload.get("action"), "github"),
                 "passkey": passkey, "status_url": "/approve/status/" + request_id, "view": view, "csrf": csrf, "request_id": request_id, "kind": payload.get("kind", "install"),
                 "summary": list(approve["summary"]), "summary_sha256": approve["summary_sha256"],
-                "fingerprint": request_id[:12], "choices": ["approve", "deny"],
+                "fingerprint": request_id[:12], "choices": ["deny"] if native_review else ["approve", "deny"],
                 "expires_in": VIEW_LIFETIME}
 
     def _passkey_options(self, approve, deny):
@@ -186,6 +193,8 @@ class ApprovalFlow:
                 raise ApprovalError("csrf_check_failed")
             if item["used"]:
                 raise ApprovalError("already_chosen")
+            if decision not in item["challenges"]:
+                raise ApprovalError("owner_native_install_required")
             if item["attempts"] >= self.MAX_PASSKEY_TRIES:
                 raise ApprovalError("too_many_tries_open_the_request_again")
             item["attempts"] += 1
@@ -226,6 +235,8 @@ class ApprovalFlow:
                 raise ApprovalError("csrf_check_failed")
             if item["used"]:
                 raise ApprovalError("already_chosen")
+            if decision not in item["challenges"]:
+                raise ApprovalError("owner_native_install_required")
             if decision == "approve" and item.get("passkey_required"):
                 raise ApprovalError(item["passkey_required"])
             item["used"] = True

@@ -308,11 +308,12 @@ class Executor:
                 continue                      # a spent release approval waiting to be resumed: not damage, never "attention"
             if root_vault is not None and self._recover_root_rotation(root_vault, rid, kind):
                 continue
+            rollback_id = (self.runs.status(rid).get("result") or {}).get("rollback_id")
             if not os.path.lexists(self.dir / "attention" / ("%s.json" % rid)):
-                rollback_id = (self.runs.status(rid).get("result") or {}).get("rollback_id")
                 self._attention(rid, rollback_id, "interrupted_by_restart_or_crash", None)
             self.runs.finish(rid, "needs_owner_intervention", {"ok": False, "stopped": "interrupted_by_restart_or_crash",
-                                                               "needs_owner_intervention": True})
+                                                               "needs_owner_intervention": True,
+                                                               **({"rollback_id": rollback_id} if rollback_id else {})})
 
         if root_vault is not None:
             self.attach_vault(root_vault)
@@ -2704,12 +2705,15 @@ class Executor:
             except RuntimeError:
                 now = None  # Restore can still inspect the exact affected package set separately.
             if now is not None:
-                outside = self._diff(before, now).keys() - manifest["before"].keys()
+                changes = self._diff(before, now)
+                outside = changes.keys() - manifest["before"].keys()
                 if outside:
                     detail = "unattributed_package_changes: %s" % ", ".join(sorted(outside))
-            restored = self._restore(manifest)
-            left = self._diff(before, apt.state(self.run))
-            if not left and (not restored or not apt.audit_clean(self.run)):
+                    left = changes
+            if detail is None:
+                restored = self._restore(manifest)
+                left = self._diff(before, apt.state(self.run))
+            if detail is None and not left and (not restored or not apt.audit_clean(self.run)):
                 # Package versions match but a settings file or an auto/manual mark did not come back.
                 detail = "settings_or_marks_not_restored"
                 left = None
@@ -2720,6 +2724,7 @@ class Executor:
         detail = detail or "not_restored: %s" % ", ".join(sorted(left or []))
         self._attention(rid, rollback_id, reason, detail)
         return {"ok": False, "stopped": reason, "changed_anything": True, "restored_from_backup": False,
+                "rollback_id": rollback_id,
                 "not_restored": sorted(left or []), "needs_owner_intervention": True, "limits": LIMITS}
 
     @staticmethod

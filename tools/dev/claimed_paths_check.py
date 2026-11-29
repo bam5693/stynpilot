@@ -79,7 +79,7 @@ def main(src):
     lib = Path("/usr/lib/stynpilot/lib")
     shutil.rmtree(lib, ignore_errors=True)
     lib.mkdir(parents=True)
-    shutil.copytree(Path(src) / "stynpilot", lib / "stynpilot", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(Path(src) / "stynpilot", lib / "stynpilot", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     sys.path.insert(0, str(lib))
     from stynpilot import runner
     from stynpilot.broker import jobs

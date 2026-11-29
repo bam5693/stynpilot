@@ -471,7 +471,8 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual((result["ok"], result["stopped"], result["restored_from_backup"]),
                          (False, "transaction_differed_from_plan", False))
         self.assertTrue(result["needs_owner_intervention"])
-        self.assertEqual(self.machine.installed, {"bash": "5.2", "sneaky": "1.0"})
+        self.assertEqual(self.machine.installed["sneaky"], "1.0")
+        self.assertFalse(any(command[1] == "remove" for command in self.machine.changes()))
 
     def test_an_unrelated_package_changed_during_the_install_is_reported_not_claimed_restored(self):
         payload = self.plan()
@@ -479,9 +480,9 @@ class BrokerTests(unittest.TestCase):
         result = self.install(payload)
         self.assertEqual((result["ok"], result["stopped"]), (False, "transaction_differed_from_plan"))
         self.assertIs(result["restored_from_backup"], False)
-        self.assertEqual(result["not_restored"], ["bash"])
+        self.assertEqual(result["not_restored"], ["bash", "htop", "libnl-3-200"])
         self.assertIs(result["changed_anything"], True)
-        self.assertNotIn("htop", self.machine.installed)                    # what we did add is removed again
+        self.assertIn("htop", self.machine.installed)                     # no attribution while native state drifted
 
     def test_failed_install_is_restored_from_the_backup(self):
         payload = self.plan()

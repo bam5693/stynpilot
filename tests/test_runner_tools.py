@@ -521,6 +521,18 @@ class RunnerToolTests(unittest.TestCase):
                          "capability_arguments_invalid")
         self.assertFalse(invoke("repository.request-mirror-sync", {"destinations": ["pi"]}, "readonly")["ok"])
 
+    def test_dependency_fetch_is_green_and_passes_only_names(self):
+        def invoke(operation, arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        ops = {op["name"]: op for op in self.call("stynpilot_capabilities", self.d(), "readonly")["result"]["operations"]}
+        for name in ("deps.fetch-npm", "deps.fetch-status", "deps.fetch-cancel"):
+            self.assertEqual(ops[name]["permission"], "GREEN")
+        self.assertTrue(invoke("deps.fetch-npm", {"workspace": "app"})["ok"])
+        self.assertIn(("deps_fetch_npm", {"workspace": "app", "client": "chatgpt-connector"}), self.broker.calls)
+        for bad in ({"workspace": "../x"}, {"workspace": "app", "registry": "https://evil.example/"}):
+            self.assertEqual(invoke("deps.fetch-npm", bad)["error"], "capability_arguments_invalid")
+        self.assertFalse(invoke("deps.fetch-npm", {"workspace": "app"}, "readonly")["ok"])
+
     def test_four_distinct_push_requests_become_one_owner_approval(self):
         """Dev39 review B1, through the public push tool exactly as an assistant uses it."""
         def push(n, token="claude"):

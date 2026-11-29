@@ -261,6 +261,7 @@ class Executor:
         for sub in ("snapshots", "downloads", "attention", "attention-resolved"):
             (self.dir / sub).mkdir(exist_ok=True, mode=0o700)
         self.owner_uid = owner_uid
+        self.npm_plans = None                      # Dev43 dependency plans (created on first use)
         self.inference_settlement_fence = None
         self.upgrader = Upgrader(self, keys=release_keys, fetch=fetch_release, launch=launch_worker,
                                  options=upgrade_options)
@@ -1663,6 +1664,25 @@ class Executor:
         def visible(path):
             return (name_of(path) != "deckplay-hq"
                     or (jobs.workspace_allowed(path, client) and self._private_floor_ready()))
+        if call in ("deps_fetch_npm", "deps_fetch_status", "deps_fetch_cancel"):
+            from . import npm_plans
+            if self.npm_plans is None:
+                self.npm_plans = npm_plans.Plans()
+            try:
+                if call == "deps_fetch_npm":
+                    if set(args) != {"workspace", "client"}:
+                        raise ExecutionDenied("npm_fetch_invalid")
+                    path = self._workspace_path(args["workspace"])
+                    if not any(row["path"] == path for row in jobs.workspaces()) or not visible(path):
+                        raise ExecutionDenied("workspace_not_authorized")
+                    files, npmrc = jobs.dependency_files(path)
+                    return self.npm_plans.start(os.path.basename(path), client, files, npmrc)
+                if set(args) != {"job_id", "client"} or type(args["job_id"]) is not str:
+                    raise ExecutionDenied("npm_fetch_invalid")
+                return (self.npm_plans.status if call == "deps_fetch_status" else self.npm_plans.cancel)(
+                    args["job_id"], client)
+            except npm_plans.PlanRefused as error:
+                raise ExecutionDenied(error.code) from None
         if call == "workspace_access_revision":
             if set(args) != {"workspace"} or args["workspace"] != "deckplay-hq" or self.passkeys is None:
                 raise ExecutionDenied("workspace_access_invalid")

@@ -1060,6 +1060,18 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.LabJobInput, local_ai_status),
         capabilities.Operation("local-ai.cancel", 1, "GREEN", "workspace.propose",
                                capabilities.LabJobInput, local_ai_cancel),
+        capabilities.Operation("deps.fetch-npm", 1, "GREEN", "workspace.propose", capabilities.WorkspaceNameInput,
+                               lambda device_id, workspace: run("deps.fetch-npm", device_id, lambda owner: broker.runner(
+                                   "deps_fetch_npm", {"workspace": workspace, "client": ctx.proposer.client}),
+                                   write=True)),
+        capabilities.Operation("deps.fetch-status", 1, "GREEN", "workspace.propose", capabilities.LabJobInput,
+                               lambda device_id, job_id: run("deps.fetch-status", device_id, lambda owner: broker.runner(
+                                   "deps_fetch_status", {"job_id": job_id, "client": ctx.proposer.client}),
+                                   write=False)),
+        capabilities.Operation("deps.fetch-cancel", 1, "GREEN", "workspace.propose", capabilities.LabJobInput,
+                               lambda device_id, job_id: run("deps.fetch-cancel", device_id, lambda owner: broker.runner(
+                                   "deps_fetch_cancel", {"job_id": job_id, "client": ctx.proposer.client}),
+                                   write=True)),
         capabilities.Operation("local-ai.request-containment", 1, "YELLOW", "workspace.propose",
                                capabilities.LocalAIContainmentInput, request_local_ai_containment),
         capabilities.Operation("repository.archive-capture", 1, "GREEN", "workspace.propose",

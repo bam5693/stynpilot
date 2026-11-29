@@ -450,6 +450,20 @@ class JobRunner:
         limits = {"seconds": recipe.seconds, "memory_mb": recipe.memory_mb, "tasks": recipe.tasks, "writes": recipe.writes}
         if recipe.tmp_mb != runner.TMP_MB:
             limits["tmp_mb"] = recipe.tmp_mb
+        if recipe.npm_cache:
+            # Admission: re-snapshot the files NOW and bind only the plan published for exactly these bytes.
+            from . import npm_plans
+            if not getattr(self.backend, "enforces_limits", False):
+                raise JobError("npm_cache_needs_the_systemd_sandbox")
+            files, npmrc = self.dependency_files(real)
+            try:
+                npm_plans.validated(files, npmrc)
+            except npm_plans.PlanRefused as error:
+                raise JobError(error.code) from None
+            plan = npm_plans.Plans().published(npm_plans.plan_id(os.path.basename(real), files))
+            if plan is None:
+                raise JobError("npm_plan_missing_run_deps_fetch_for_these_exact_files")
+            limits["npm_cache"] = str(plan)
         return self._start(real, recipe_id, argv, limits, recipe.seconds)
 
     @staticmethod

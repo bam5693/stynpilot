@@ -1714,14 +1714,23 @@ class Executor:
         if call == "workspaces":
             return {"workspaces": [{"name": name_of(w["path"]), "enrolled_at": w["enrolled_at"]}
                                    for w in jobs.workspaces() if visible(w["path"])]}
-        if call == "run":
+        if call in ("run", "coding_run"):
             recipe, extra = args.get("recipe"), args.get("args", [])
             if type(recipe) is not str or type(extra) is not list or not all(type(a) is str for a in extra):
                 raise ExecutionDenied("runner_call_invalid")
             path = self._workspace_path(args.get("workspace"))
             if not visible(path):
                 raise ExecutionDenied("workspace_not_authorized")
-            started = jobs.run(path, recipe, extra)
+            relay_id = None
+            if call == "coding_run":
+                # Owner-side coordinator only: the job id of the inference claim it holds IS the relay id.
+                relay_id = args.get("relay_id")
+                try:
+                    if managed_activity.current(self.dir) != {"kind": "inference", "job_id": relay_id}:
+                        raise ExecutionDenied("coding_worker_needs_the_inference_claim")
+                except managed_activity.ActivityError as error:
+                    raise ExecutionDenied(error.code) from None
+            started = jobs.run(path, recipe, extra) if relay_id is None else jobs.run(path, recipe, extra, relay_id=relay_id)
             return {"job_id": started["job_id"], "argv": started["argv"], "limits": started["limits"]}
         if call == "jobs":
             ws = args.get("workspace")

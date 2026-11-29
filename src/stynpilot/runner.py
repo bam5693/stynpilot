@@ -109,6 +109,7 @@ class Recipe:
     writes: bool = True               # may the command write inside the workspace (ProtectSystem + ReadWritePaths)
     public_network: bool = False      # Dev41: dependency fetches only; public internet, never local/private addresses
     tmp_mb: int = 256                 # size of the private memory-backed /tmp (counts against memory_mb)
+    coding_worker: bool = False       # Dev41: started ONLY by the owner-side coordinator, with the relay bound in
 
 
 _GIT = ("/usr/bin/git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -117,6 +118,10 @@ _PGTEST = ("/usr/bin/python3", "-IB", "-c",
            "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
            "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
            "from stynpilot.pgtest import main;raise SystemExit(main())")
+_OPENCODE = ("/usr/bin/python3", "-IB", "-c",
+             "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
+             "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
+             "from stynpilot.opencode_worker import main;raise SystemExit(main())")
 _GIT_WORKER = ("/usr/bin/python3", "-IB", "-c",
                "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
                "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
@@ -142,6 +147,9 @@ RECIPES = {r.id: r for r in (
            seconds=900, memory_mb=2048, tmp_mb=768),
     Recipe("postgres-pytest", "pytest with a throwaway PostgreSQL", _PGTEST + ("pytest",), max_extra=0,
            seconds=900, memory_mb=2048, tmp_mb=768),
+    # Dev41 local AI coding worker: OpenCode on the pinned local model, through the owner's inference relay only.
+    Recipe("opencode-run", "OpenCode coding task (local model)", _OPENCODE, max_extra=1, positional="relpath",
+           seconds=1800, memory_mb=2048, tasks=256, coding_worker=True),
     Recipe("cargo-test", "cargo test", ("/usr/bin/cargo", "test", "--offline"), flags=frozenset({"-q", "--release"}), positional="word"),
     Recipe("ruff-check", "ruff check", ("/usr/bin/ruff", "check", "--no-cache"), flags=frozenset({"--statistics"}),
            positional="relpath", seconds=300, writes=False),
@@ -238,7 +246,7 @@ PRIVATE_NETS = ("localhost", "link-local", "multicast", "0.0.0.0/8", "10.0.0.0/8
 DNS_STUB = "127.0.0.53/32"
 
 
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, public_only=False, tmp_mb=TMP_MB):
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, public_only=False, tmp_mb=TMP_MB, binds=()):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -283,6 +291,13 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=200%",
         "KillMode=control-group", "TimeoutStopSec=5",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
+    for source, target, read_only in binds:
+        # Only the two fixed coding-worker mounts, onto fixed names inside the job's own /run.
+        if (target not in ("/run/stynpilot-inference.sock", "/run/stynpilot-opencode") or type(source) is not str
+                or not os.path.isabs(source) or not _PATH_CHARS.fullmatch(source) or ".." in source.split("/")
+                or read_only is not (target == "/run/stynpilot-opencode")):
+            raise RunnerError("bind_invalid")
+        props.append(("BindReadOnlyPaths=%s:%s" if read_only else "BindPaths=%s:%s") % (source, target))
     if public_only and not network:
         raise RunnerError("public_only_requires_network")
     if public_only:

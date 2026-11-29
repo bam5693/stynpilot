@@ -17,6 +17,9 @@ import json
 import os
 import re
 import threading
+from pathlib import Path
+import time
+import secrets
 from datetime import datetime, timedelta, timezone
 
 from mcp.types import ToolAnnotations
@@ -45,7 +48,7 @@ def _error(code):
 
 def register(server, *, router, clients, store, bearer, broker, projects_dir, approval_url=None, clock=None, limiter=None,
              vault=None, lab_probe=None, inference_readiness_probe=None, inference_worker_lease=None, archive_store=None,
-             task_board=None):
+             task_board=None, relay_dir=None, coding_poll=2.0):
     gate = ProposeGate(router=router, clients=clients)
     limiter = limiter or RateLimit(per_minute=120)
     now = clock or (lambda: datetime.now(timezone.utc))
@@ -348,6 +351,74 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return (current_owner, device_id, proposer.client) == caller
 
         return inference.submit(caller, prompt, authorize=still_authorized)
+
+    relay_root = Path(relay_dir) if relay_dir else Path(os.path.dirname(projects)) / ".local/state/stynpilot/relay"
+    coding_lock = threading.Lock()
+
+    def start_coding(owner, device_id, workspace, task_file):
+        """Dev41 OpenCode worker: one coding job at a time, under the installer's inference claim, through a relay
+        that serves only this job and only the pinned local model; the claim is released when the job ends."""
+        from .. import inference_relay
+        caller = inference_caller(owner, device_id)
+        readiness = readiness_probe()
+        if readiness.get("resource_checks_passed") is not True:
+            raise local_ai.LocalAIError("local_ai_containment_required")
+        if readiness.get("model_pin_verified") is not True:
+            raise local_ai.LocalAIError("local_ai_model_pin_mismatch")
+        if not coding_lock.acquire(blocking=False):
+            raise local_ai.LocalAIError("local_ai_busy")
+        header = bearer()
+        relay_id = secrets.token_hex(16)
+        relay = None
+        try:
+            activity_call("inference_claim", relay_id)
+            relay_root.mkdir(mode=0o711, parents=True, exist_ok=True)
+            os.chmod(relay_root, 0o711)
+
+            def allowed():
+                try:
+                    proposer, current_owner = gate.check(header, device_id)
+                    if (current_owner, device_id, proposer.client) != caller:
+                        return False
+                    activity_call("inference_validate", relay_id)
+                    return True
+                except Exception:                      # noqa: BLE001 - any doubt stops forwarding
+                    return False
+            relay = inference_relay.Relay(relay_root / (relay_id + ".sock"), allowed=allowed).start()
+            started = broker.runner("coding_run", {"workspace": workspace, "recipe": "opencode-run", "args": [task_file],
+                                                   "client": caller[2], "relay_id": relay_id})
+        except BaseException:
+            if relay is not None:
+                relay.stop()
+            try:
+                activity_call("inference_finish", relay_id)
+            except Exception:                          # noqa: BLE001 - the installer keeps the claim; fail closed
+                pass
+            coding_lock.release()
+            raise
+
+        def watch():
+            try:
+                while True:
+                    try:
+                        state = broker.runner("job_status", {"job_id": started["job_id"], "client": caller[2]})["state"]
+                    except Exception:                  # noqa: BLE001
+                        state = "running"
+                    if state != "running":
+                        break
+                    time.sleep(coding_poll)
+            finally:
+                relay.stop()
+                for _ in range(30):
+                    try:
+                        activity_call("inference_finish", relay_id)
+                        break
+                    except Exception:                  # noqa: BLE001 - Ollama may still be finishing; retry, else stay held
+                        time.sleep(coding_poll)
+                coding_lock.release()
+        threading.Thread(target=watch, daemon=True, name="stynpilot-coding-watch").start()
+        return {"job_id": started["job_id"], "model": local_ai.MODEL, "worker": "opencode",
+                "tools": "edit files in this workspace only; shell and web denied; no network"}
 
     def read_inference(owner, device_id, job_id):
         result = inference.status(inference_caller(owner, device_id), job_id)
@@ -1059,6 +1130,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.LabJobInput, local_ai_status),
         capabilities.Operation("local-ai.cancel", 1, "GREEN", "workspace.propose",
                                capabilities.LabJobInput, local_ai_cancel),
+        capabilities.Operation("local-ai.code", 1, "GREEN", "workspace.propose", capabilities.LocalAICodeInput,
+                               lambda device_id, workspace, task_file: run(
+                                   "local-ai.code", device_id,
+                                   lambda owner: start_coding(owner, device_id, workspace, task_file), write=True)),
         capabilities.Operation("local-ai.request-containment", 1, "YELLOW", "workspace.propose",
                                capabilities.LocalAIContainmentInput, request_local_ai_containment),
         capabilities.Operation("repository.archive-capture", 1, "GREEN", "workspace.propose",

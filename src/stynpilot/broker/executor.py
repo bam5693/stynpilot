@@ -1063,10 +1063,6 @@ class Executor:
                 self.runs.batch_step_start(manifest, index, rid)
                 try:
                     result = self._runner_do(single)
-                except repository_auth.AuthorizationError as error:
-                    # refused before the store's single atomic write: proven no change for these steps only
-                    result = {"ok": False, "stopped": error.code, "action": step["action"],
-                              "changed_anything": False if step["action"] in batch.NO_EFFECT_REFUSAL_STEPS else None}
                 except Exception as error:      # after dispatch: never assumed harmless (e.g. a push whose reply was lost)
                     code = getattr(error, "code", None)
                     result = {"ok": False, "changed_anything": None, "action": step["action"],

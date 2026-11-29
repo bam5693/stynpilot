@@ -79,13 +79,12 @@ _STEP_RESULT = ("ok", "stopped", "changed_anything", "action", "repository", "br
                 "recipient", "expires", "state", "service_account", "entries", "runner_user", "enabled")
 
 
-# Steps whose installer store refuses with AuthorizationError only BEFORE its single final atomic write: such a refusal
-# proves nothing changed, so the step may be approved again. Every other failure after a step started is unverified.
-NO_EFFECT_REFUSAL_STEPS = repository_auth.ACTIONS | {repository_auth.SHARE}
-
-
 def classify(result):
-    """done | failed (proven: nothing changed) | unverified (anything else, including malformed results)."""
+    """done | failed (proven: nothing changed) | unverified (anything else, including malformed results).
+
+    No action type or exception type is ever taken as proof that nothing changed (Dev39 review B2a): only a refusal
+    before the step is marked started (re-validation, busy computer) or an explicit well-formed
+    ``ok: false, changed_anything: false`` result from the step itself lets the same manifest run that step again."""
     if type(result) is not dict or type(result.get("ok")) is not bool:
         return "unverified"
     if result["ok"] is True:

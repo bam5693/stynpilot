@@ -752,13 +752,13 @@ class PasskeyAdministration(unittest.TestCase, Enrolling):
         def flaky(*args):
             calls.append(args[1])
             if args[1] == "local-worker" and calls.count("local-worker") == 1:
-                raise auth.AuthorizationError("repository_authorization_busy")
+                return {"ok": False, "stopped": "repository_authorization_busy", "changed_anything": False}
             return real(*args)
         with patch.object(repos, "share", side_effect=flaky):
             first = self.approve_batch(phone, self.batch_of(steps))
             self.assertFalse(first["ok"])
             self.assertEqual(first["stopped"], "repository_authorization_busy")
-            self.assertTrue(first["resumable"])
+            self.assertTrue(first["resumable"])          # the step itself reported, well-formed, that nothing changed
             self.assertEqual([row["state"] for row in first["steps"]], ["done", "failed", "not_run"])
             self.assertEqual(calls, ["claude-connector", "local-worker"])
             resume = self.batch_of(steps, 15)
@@ -791,8 +791,8 @@ class PasskeyAdministration(unittest.TestCase, Enrolling):
         result = self.executor.runner_admin(batch, proof_for(phone, batch, challenge), challenge)
         self.assertFalse(result["ok"])
         self.assertEqual(result["stopped"], "repository_grant_unavailable")
-        self.assertEqual([row["state"] for row in result["steps"]], ["failed", "not_run"])
-        self.assertEqual(result["completed"], 0)
+        self.assertEqual([row["state"] for row in result["steps"]], ["unverified", "not_run"])
+        self.assertEqual((result["completed"], result["resumable"]), (0, False))
         self.assertEqual(repos.shares_of("chatgpt-connector"), {"shares": []})
 
     def push_fixture(self):
@@ -872,12 +872,44 @@ class PasskeyAdministration(unittest.TestCase, Enrolling):
                 self.assertEqual(result["steps"][0]["state"], "unverified", result)
                 self.assertFalse(result["resumable"])
                 self.denied("batch_step_outcome_unverified", self.executor.challenge, self.batch_of(these, 15), "approve")
-        # a deterministic refusal before the store's one atomic write IS proven no-effect and resumes
+        # Dev39 review B2a: no exception type is proof of no effect once a step has started, not even a store refusal
         from stynpilot.broker import repository_auth as auth
         with patch.object(repos, "share", side_effect=auth.AuthorizationError("repository_authorization_busy")):
             first = self.approve_batch(phone, self.batch_of(steps))
-        self.assertEqual((first["steps"][0]["state"], first["resumable"]), ("failed", True))
-        self.assertTrue(self.approve_batch(phone, self.batch_of(steps, 15))["ok"])
+        self.assertEqual((first["steps"][0]["state"], first["resumable"]), ("unverified", False))
+        self.denied("batch_step_outcome_unverified", self.executor.challenge, self.batch_of(steps, 15), "approve")
+
+    def test_a_revoke_that_persisted_before_share_cleanup_failed_is_unverified(self):
+        """Dev39 review B2a: the grant is durably removed, then share cleanup raises. Never 'retryable'."""
+        phone = self.enroll(self.pk)
+        repos, payload = self.share_fixture()
+        profile = repos.describe("fixture")
+        revoke = {"kind": "runner", "action": "repository_revoke", "name": "repository-access", "owner": OWNER,
+                  "device": DEVICE, "client": "chatgpt-connector", "repository": "fixture", "operations": [], "days": 0,
+                  **profile}
+        later = self.share_steps(payload, ["claude-connector"])[0]
+        steps = [revoke, later]
+        source = {"provider": "gitlab", "url": profile["origin"]}
+        self.assertTrue(repos.archive_read("chatgpt-connector", "fixture", profile["authorization_profile"], source)["allowed"])
+        shares = self.tmp / "repo-state" / "repository-authorization" / "archive-shares.json"
+        shares.write_text(json.dumps({"shares": {"ab" * 32: {"claude-connector": {"sharer": "claude-connector"}}}}))
+        shares.chmod(0o600)                                    # untrusted share state: cleanup will raise
+        result = self.approve_batch(phone, self.batch_of(steps))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stopped"], "repository_state_untrusted")
+        self.assertEqual([row["state"] for row in result["steps"]], ["unverified", "not_run"])
+        self.assertEqual((result["resumable"], result["needs_owner_intervention"]), (False, True))
+        # the revocation really happened and is not undone or weakened
+        self.assertFalse(repos.archive_read("chatgpt-connector", "fixture", profile["authorization_profile"],
+                                            source)["allowed"])
+        grants = json.loads((self.tmp / "repo-state" / "repository-authorization" / "grants.json").read_text())["grants"]
+        self.assertFalse([g for g in grants.values() if g["client"] == "chatgpt-connector"])
+        # the same manifest never runs the revoke again, even after the share file is repaired and a NEW grant exists
+        shares.write_text(json.dumps({"shares": {}}))
+        repos.apply("repository_authorize", "chatgpt-connector", "fixture", ["read"], 2, "9" * 64)
+        self.denied("batch_step_outcome_unverified", self.executor.challenge, self.batch_of(steps, 15), "approve")
+        grants = json.loads((self.tmp / "repo-state" / "repository-authorization" / "grants.json").read_text())["grants"]
+        self.assertIn("9" * 64, grants)                        # the fresh grant was not removed by any replay
 
     def test_a_busy_computer_stops_a_push_before_it_starts(self):
         from unittest.mock import patch

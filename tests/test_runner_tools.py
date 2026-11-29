@@ -398,9 +398,6 @@ class RunnerToolTests(unittest.TestCase):
         receipt, _ = self.store.submit(kind="runner", software="deckplay-checkout-x", device=DEVICE, owner=OWNER,
                                        proposer=Proposer("chatgpt-connector", "chatgpt", "chatgpt", OWNER), payload=checkout,
                                        summary=["fixture"], expires=self.now[0].timestamp() + 600)
-        self.broker.runner = (lambda original: lambda call, args=None: (
-            {"purpose": "publisher", "configured": True, "generation": "9" * 64}
-            if call == "gitlab_service_status" else original(call, args)))(self.broker.runner)
 
         def invoke(arguments, token="chatgpt"):
             return self.call("stynpilot_invoke", self.d(operation="deckplay.request-publish", arguments=arguments,
@@ -414,9 +411,9 @@ class RunnerToolTests(unittest.TestCase):
         self.assertTrue(filed["ok"], filed)
         self.assertFalse(filed["result"]["approved_by_ai"])
         payload = self.store.payload(filed["result"]["request_id"])
-        self.assertEqual({k: payload[k] for k in ("action", "client", "plan_sha256", "branch", "generation", "anchor_ref")},
+        self.assertEqual({k: payload[k] for k in ("action", "client", "plan_sha256", "branch", "destination", "anchor_ref")},
                          {"action": "deckplay_publish", "client": "chatgpt-connector", "plan_sha256": digest,
-                          "branch": "test/stynpilot-staging-fix", "generation": "9" * 64,
+                          "branch": "test/stynpilot-staging-fix", "destination": "github",
                           "anchor_ref": "refs/heads/test/staging-reporting"})
         self.assertEqual(payload["plan"], plan)                       # from the stored request, not the caller
         self.assertIn(("challenge", {"action": "deckplay_publish", "decision": "approve"}), self.broker.calls)

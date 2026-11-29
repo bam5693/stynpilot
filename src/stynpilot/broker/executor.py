@@ -71,7 +71,7 @@ PUBLISH = "deckplay_publish"
 CONTAIN, UNCONTAIN = "local_ai_contain", "local_ai_contain_rollback"
 _CONTAIN_NAME = "stynpilot-local-ollama"
 _PUBLISH_KEYS = frozenset({"client", "checkout_request", "plan", "plan_sha256", "branch", "work_commit", "work_tree",
-                           "expected_remote", "anchor_ref", "generation"})
+                           "expected_remote", "anchor_ref", "destination"})
 _PUBLISH_BRANCH = re.compile(r"(?:work|test)/stynpilot-[a-z0-9][a-z0-9_-]{0,47}\Z")
 _OID = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -873,9 +873,21 @@ class Executor:
                     or sorted(set(allowed)) != allowed):
                 raise ExecutionDenied("workspace_access_invalid")
         if action == "repo_credential":
-            if name != "stynpilot":
+            if name == "deckplay-hq":
+                # The canonical DeckPlay GitHub repository: a client allowed in the reviewed DeckPlay workspace.
+                if (payload["repository"] != "bam5693/Deckplay-hq" or self.passkeys is None
+                        or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])):
+                    raise ExecutionDenied("git_workspace_not_bound")
+                try:
+                    self._checkout_clients(payload["client"], self.jobs.workspace_authority())
+                except JobError as error:
+                    raise ExecutionDenied(error.code) from None
+                if not any(row["path"] == self._workspace_path(name) for row in self.jobs.workspaces()):
+                    raise ExecutionDenied("workspace_not_enrolled")
+            elif name != "stynpilot":
                 raise ExecutionDenied("git_workspace_not_bound")
-            self._git_credential_ready(payload["client"], payload["repository"])
+            else:
+                self._git_credential_ready(payload["client"], payload["repository"])
         if action == "repo_push":
             if name != "stynpilot":
                 raise ExecutionDenied("git_workspace_not_bound")
@@ -982,9 +994,11 @@ class Executor:
         return payload
 
     def _check_publish_payload(self, payload):
-        """One exact reviewed DeckPlay workspace commit -> one new/fast-forwarded work/ or test/ branch on GitLab."""
+        """One exact reviewed DeckPlay workspace commit -> one new/fast-forwarded work/ or test/ branch on the canonical
+        GitHub repository. (GitLab and the Pi only ever receive DeckPlay as mirrors of GitHub, never a second history.)"""
         from .. import deckplay_snapshot, repo_archive
-        if self.repositories is None or self.passkeys is None:
+        from .repo_push import Transport
+        if self.passkeys is None or self.jobs is None:
             raise ExecutionDenied("deckplay_publication_unavailable")
         if (set(payload) != self._RUNNER_KEYS | _PUBLISH_KEYS or payload["owner"] != self.owner
                 or payload["device"] != self.device or payload["name"] != "deckplay-hq"):
@@ -996,11 +1010,12 @@ class Executor:
                 or payload["work_commit"] == payload["expected_remote"]
                 or type(anchor) is not str or not anchor.startswith("refs/heads/") or not repo_archive._ref_name(anchor)
                 or anchor == "refs/heads/" + branch
-                or type(payload["generation"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", payload["generation"])
                 or type(payload["checkout_request"]) is not str
                 or not re.fullmatch(r"[0-9a-f]{64}", payload["checkout_request"])
                 or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])):
             raise ExecutionDenied("deckplay_publication_invalid")
+        if payload["destination"] != "github":
+            raise ExecutionDenied("deckplay_canonical_repository_is_github")
         try:
             deckplay_snapshot.validate_plan(payload["plan"], payload["plan_sha256"])
         except repo_archive.ArchiveError as error:
@@ -1021,12 +1036,8 @@ class Executor:
         self._checkout_clients(payload["client"], authority)          # the client must be allowed in this workspace
         if not any(row["path"] == self._workspace_path("deckplay-hq") for row in self.jobs.workspaces()):
             raise ExecutionDenied("workspace_not_enrolled")
-        try:
-            slot = self.repositories.service_status("publisher")
-        except repository_auth.AuthorizationError as error:
-            raise ExecutionDenied(error.code) from None
-        if not slot["configured"] or slot["generation"] != payload["generation"]:
-            raise ExecutionDenied("repository_service_credential_changed")
+        if not Transport(self.dir).ready("deckplay-hq"):
+            raise ExecutionDenied("deckplay_github_credential_required")
         try:
             expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         except (TypeError, ValueError):
@@ -1174,15 +1185,11 @@ class Executor:
         if staged["tree"] != payload["work_tree"] or staged["parent"] != payload["plan"]["source_commit"]:
             raise JobError("deckplay_publication_provenance_changed")       # before anything leaves the computer
         try:
-            token = self.repositories.publisher_credential(payload["generation"])
-        except repository_auth.AuthorizationError as error:
-            raise JobError(error.code) from None
-        try:
             Transport(self.dir).publish_deckplay(staged["bundle"], branch, staged["commit"], expected, staged["tree"],
-                                                 staged["parent"], payload["anchor_ref"], token)
+                                                 staged["parent"], payload["anchor_ref"], destination="github")
         except repo_git.WorkspaceError as error:
             raise JobError(error.code) from None
-        return {"ok": True, "action": PUBLISH, "repository": "deckplay-gitlab", "branch": branch,
+        return {"ok": True, "action": PUBLISH, "repository": "deckplay-github", "branch": branch,
                 "commit": staged["commit"], "state": "published"}
 
     _STEP_FAILURES = (JobError, runner_policy.RunnerError, managed_activity.ActivityError, lab.LabError,
@@ -1290,7 +1297,7 @@ class Executor:
                 result = {"ok": False, "stopped": getattr(error, "code", "repository_credential_write_unverified")}
             self._record_result(rid, "done" if result["ok"] else "failed", result)
             return result
-        target = Transport(self.dir).credential
+        target = Transport(self.dir).credential_for(payload["name"])
         try:
             vault._write_atomic(target.parent, target.name, credential.encode("ascii"), mode=0o600)
         except (OSError, vault.VaultError):

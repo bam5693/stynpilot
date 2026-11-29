@@ -845,13 +845,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             if (checkout.get("action") != "deckplay_checkout" or checkout.get("owner") != owner
                     or checkout.get("device") != device_id):
                 raise RequestError("deckplay_publication_provenance_unavailable")
-            slot = broker.runner("gitlab_service_status", {"purpose": "publisher"})
             expires = now() + timedelta(minutes=30)
             payload = {"kind": "runner", "action": "deckplay_publish", "name": "deckplay-hq", "owner": owner,
                        "device": device_id, "client": proposer.client, "checkout_request": checkout_request_id,
                        "plan": checkout["plan"], "plan_sha256": checkout["plan_sha256"], "branch": branch,
                        "work_commit": work_commit, "work_tree": work_tree, "expected_remote": expected_remote,
-                       "anchor_ref": anchor_ref, "generation": slot.get("generation"),
+                       "anchor_ref": anchor_ref, "destination": "github",
                        "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
             checked = broker.challenge(payload, "approve")          # the installer validates everything first
             result, _ = store.submit(kind="runner", software="deckplay-publish-" + branch.replace("/", "-"),
@@ -876,6 +875,21 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                      expires=expires.timestamp())
             return receipt(result)
         return run("local-ai.request-containment", device_id, work, write=True)
+
+    def request_deckplay_github_credential(device_id):
+        """YELLOW: the owner types a fine-grained token for ONLY bam5693/Deckplay-hq on the phone page."""
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(hours=1)
+            payload = {"kind": "runner", "action": "repo_credential", "name": "deckplay-hq", "owner": owner,
+                       "device": device_id, "client": proposer.client, "repository": "bam5693/Deckplay-hq",
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="deckplay-github-credential", device=device_id,
+                                     owner=owner, proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("deckplay.request-github-credential", device_id, work, write=True)
 
     def request_batch(device_id, request_ids, resume_request_id):
         """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
@@ -960,6 +974,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.BatchRequest, request_batch),
         capabilities.Operation("deckplay.request-publish", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayPublishRequest, request_deckplay_publish),
+        capabilities.Operation("deckplay.request-github-credential", 1, "YELLOW", "workspace.propose",
+                               capabilities.EmptyInput, request_deckplay_github_credential),
         *((capabilities.Operation("repository.request-archive-share", 1, "YELLOW", "workspace.propose",
                                   capabilities.ArchiveShareRequest, request_archive_share),
            capabilities.Operation("repository.archive-shares", 1, "GREEN", "workspace.propose",

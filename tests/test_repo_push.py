@@ -184,20 +184,47 @@ class PushTests(unittest.TestCase):
             return SimpleNamespace(returncode=0)
 
         args = ("test/stynpilot-demo", "e" * 40, repo_push.ZERO, "d" * 40, "a" * 40, "refs/heads/main")
-        Transport(self.root, run).publish_deckplay(b"staged", *args, token)
+        Transport(self.root, run).publish_deckplay(b"staged", *args, token, destination="gitlab")
         self.assertTrue(seen["name"].startswith("--property=LoadCredential=gitlab:"))
         self.assertEqual((seen["mode"], seen["body"].strip(), seen["input"]), (0o600, token, b"staged"))
-        self.assertEqual(seen["argv"][-7:], ["deckplay", *args])
+        self.assertEqual(seen["argv"][-8:], ["deckplay", "gitlab", *args])
         self.assertNotIn(token, repr(seen["argv"]))
         self.assertFalse(seen["path"].exists())                       # removed after the push
         def fails(argv, **kwargs):
             seen["path"] = Path(next(a for a in argv if "LoadCredential" in a).split(":", 1)[1])
             return SimpleNamespace(returncode=1)
         with self.assertRaisesRegex(repo_git.WorkspaceError, "git_push_refused_or_unverified"):
-            Transport(self.root, fails).publish_deckplay(b"staged", *args, token)
+            Transport(self.root, fails).publish_deckplay(b"staged", *args, token, destination="gitlab")
         self.assertFalse(seen["path"].exists())                       # and after a refusal
         with self.assertRaises(repo_git.WorkspaceError):
-            Transport(self.root, run).publish_deckplay(b"staged", "main", *args[1:], token)
+            Transport(self.root, run).publish_deckplay(b"staged", "main", *args[1:], token, destination="gitlab")
+
+    def test_deckplay_publication_to_github_uses_only_the_separate_deckplay_credential(self):
+        seen = {}
+
+        def run(argv, **kwargs):
+            seen["argv"] = argv
+            return SimpleNamespace(returncode=0)
+        args = ("test/stynpilot-demo", "e" * 40, repo_push.ZERO, "d" * 40, "a" * 40, "refs/heads/main")
+        with self.assertRaisesRegex(repo_git.WorkspaceError, "git_push_credential_unavailable"):
+            Transport(self.root, run).publish_deckplay(b"staged", *args)          # no DeckPlay token configured
+        (self.root / "repository-github-token").write_bytes(b"github_pat_" + b"S" * 30)   # StyNpilot's own: never used
+        (self.root / "repository-github-token").chmod(0o600)
+        with self.assertRaisesRegex(repo_git.WorkspaceError, "git_push_credential_unavailable"):
+            Transport(self.root, run).publish_deckplay(b"staged", *args)
+        path = self.root / "repository-github-deckplay-token"
+        path.write_bytes(b"github_pat_" + b"D" * 30 + b"\n")
+        path.chmod(0o600)
+        Transport(self.root, run).publish_deckplay(b"staged", *args)
+        self.assertIn("--property=LoadCredential=github-deckplay:" + str(path), seen["argv"])
+        self.assertEqual(seen["argv"][-8:], ["deckplay", "github", *args])
+        with self.assertRaises(repo_git.WorkspaceError):
+            Transport(self.root, run).publish_deckplay(b"staged", *args, destination="pi")
+
+    def test_deckplay_remote_only_accepts_a_bound_publication(self):
+        with self.assertRaisesRegex(repo_git.WorkspaceError, "deckplay_publication_binding_invalid"):
+            repo_push.push_bundle(b"x", "work/demo", self.base, repo_push.ZERO, "github_pat_" + "A" * 30,
+                                  remote=repo_git.DECKPLAY_ORIGIN)
 
     def test_protected_credential_goes_to_separate_unit_only(self):
         credential = self.root / "repository-github-token"

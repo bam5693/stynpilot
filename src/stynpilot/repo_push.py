@@ -50,12 +50,15 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
     repo_git.validate_push(branch, commit, expected)
     if not 0 < len(bundle) <= repo_git.BUNDLE_LIMIT:
         raise repo_git.WorkspaceError("git_push_bundle_invalid")
-    if remote == repo_git.ORIGIN and not re.fullmatch(r"[A-Za-z0-9_]{20,255}", token):
+    github = remote in (repo_git.ORIGIN, repo_git.DECKPLAY_ORIGIN)
+    if github and not re.fullmatch(r"[A-Za-z0-9_]{20,255}", token):
         raise repo_git.WorkspaceError("git_push_credential_unavailable")
     ref = "refs/heads/" + branch
+    if remote in (gitlab_service.ORIGIN, repo_git.DECKPLAY_ORIGIN) and not isinstance(deckplay, DeckPlayPublication):
+        raise repo_git.WorkspaceError("deckplay_publication_binding_invalid")      # DeckPlay only ever as a publication
+    if remote == repo_git.ORIGIN and deckplay is not None:
+        raise repo_git.WorkspaceError("deckplay_publication_binding_invalid")
     if remote == gitlab_service.ORIGIN:
-        if not isinstance(deckplay, DeckPlayPublication):
-            raise repo_git.WorkspaceError("deckplay_publication_binding_invalid")
         gitlab_service.digest(token)
     if deckplay is not None:
         deckplay.validate(branch, ref)
@@ -95,8 +98,8 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
         # repository. It has no workspace hooks, config, files or credentials.
         if git("rev-parse", "--verify", ref + "^{commit}").strip() != commit.encode("ascii"):
             raise repo_git.WorkspaceError("git_push_commit_mismatch")
-        if remote in (repo_git.ORIGIN, gitlab_service.ORIGIN):
-            username = "x-access-token" if remote == repo_git.ORIGIN else "oauth2"
+        if remote in (repo_git.ORIGIN, repo_git.DECKPLAY_ORIGIN, gitlab_service.ORIGIN):
+            username = "x-access-token" if github else "oauth2"
             auth = base64.b64encode((username + ":" + token).encode("ascii")).decode("ascii")
             auth_config = folder / "auth.conf"
             fd = os.open(auth_config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -135,11 +138,14 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
 def main():
     try:
         if sys.argv[1:2] == ["deckplay"]:
-            # Owner-approved DeckPlay publication: GitLab project only, exact reviewed tree/parent/anchor (DeckPlayPublication).
-            branch, commit, expected, tree, parent, anchor = sys.argv[2:]
-            token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "gitlab").read_text("ascii").strip()
+            # Owner-approved DeckPlay publication: exact reviewed tree/parent/anchor (DeckPlayPublication), to the
+            # canonical GitHub repository or (other projects, mirroring) the GitLab project. Fixed remote per word.
+            destination, branch, commit, expected, tree, parent, anchor = sys.argv[2:]
+            remote, name = {"github": (repo_git.DECKPLAY_ORIGIN, "github-deckplay"),
+                            "gitlab": (gitlab_service.ORIGIN, "gitlab")}[destination]
+            token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / name).read_text("ascii").strip()
             push_bundle(sys.stdin.buffer.read(repo_git.BUNDLE_LIMIT + 1), branch, commit, expected, token,
-                        remote=gitlab_service.ORIGIN, deckplay=DeckPlayPublication(tree, parent, anchor))
+                        remote=remote, deckplay=DeckPlayPublication(tree, parent, anchor))
             return 0
         branch, commit, expected = sys.argv[1:]
         token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "github").read_text("ascii").strip()

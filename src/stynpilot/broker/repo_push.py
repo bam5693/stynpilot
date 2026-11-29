@@ -30,11 +30,17 @@ def credential_digest(token):
 class Transport:
     def __init__(self, state, run=subprocess.run):
         self.credential = Path(state) / "repository-github-token"
+        # Dev40: DeckPlay's canonical repository is GitHub; its fine-grained token (this one repository only) is a
+        # separate file, so neither repository's credential can ever push to the other.
+        self.deckplay_credential = Path(state) / "repository-github-deckplay-token"
         self.run = run
 
-    def ready(self):
+    def credential_for(self, name):
+        return {"stynpilot": self.credential, "deckplay-hq": self.deckplay_credential}[name]
+
+    def ready(self, name="stynpilot"):
         try:
-            data = vault._read_private(self.credential, 256)
+            data = vault._read_private(self.credential_for(name), 256)
             return re.fullmatch(rb"[A-Za-z0-9_]{20,255}\n?", data) is not None
         except (OSError, vault.VaultError):
             return False
@@ -45,18 +51,29 @@ class Transport:
             raise repo_git.WorkspaceError("git_push_credential_unavailable")
         self._sandboxed(bundle, "github", self.credential, [branch, commit, expected])
 
-    def publish_deckplay(self, bundle, branch, commit, expected, tree, parent, anchor_ref, token):
-        """The owner-approved DeckPlay publication, in the same sandbox: GitLab project only, one non-force fast-forward
-        of an exact reviewed tree on its original parent (checked again inside by repo_push.DeckPlayPublication).
-        The token exists on disk only as a root-private file for the life of this one push."""
+    def publish_deckplay(self, bundle, branch, commit, expected, tree, parent, anchor_ref, token=None, *,
+                         destination="github"):
+        """The owner-approved DeckPlay publication, in the same sandbox: one non-force fast-forward of an exact reviewed
+        tree on its original parent (checked again inside by repo_push.DeckPlayPublication). ``github`` (canonical)
+        uses the separate DeckPlay GitHub credential; ``gitlab`` (kept for other projects and mirroring) passes a
+        live-validated token that exists on disk only as a root-private file for the life of this one push."""
         from . import gitlab_service
         repo_git.validate_push(branch, commit, expected)
+        if destination == "github":
+            if token is not None or not self.ready("deckplay-hq"):
+                raise repo_git.WorkspaceError("git_push_credential_unavailable")
+            self._sandboxed(bundle, "github-deckplay", self.deckplay_credential,
+                            ["deckplay", "github", branch, commit, expected, tree, parent, anchor_ref])
+            return
+        if destination != "gitlab":
+            raise repo_git.WorkspaceError("deckplay_publication_binding_invalid")
         gitlab_service.digest(token)
         state = self.credential.parent
         name = "deckplay-publish-" + secrets.token_hex(12)
         vault._write_atomic(state, name, token.encode("ascii") + b"\n")
         try:
-            self._sandboxed(bundle, "gitlab", state / name, ["deckplay", branch, commit, expected, tree, parent, anchor_ref])
+            self._sandboxed(bundle, "gitlab", state / name,
+                            ["deckplay", "gitlab", branch, commit, expected, tree, parent, anchor_ref])
         finally:
             try:
                 (state / name).unlink()

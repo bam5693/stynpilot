@@ -837,6 +837,29 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.runner("repository_archive_unshare", {"client": client, "archive": match[0], "recipient": peer})
         return run("repository.archive-unshare", device_id, work, write=True)
 
+    def request_deckplay_publish(device_id, checkout_request_id, branch, work_commit, work_tree, expected_remote, anchor_ref):
+        """YELLOW: one exact reviewed DeckPlay workspace commit to one work/ or test/ branch on the GitLab project."""
+        def work(owner):
+            proposer = ctx.proposer
+            checkout = store.payload(checkout_request_id) or {}
+            if (checkout.get("action") != "deckplay_checkout" or checkout.get("owner") != owner
+                    or checkout.get("device") != device_id):
+                raise RequestError("deckplay_publication_provenance_unavailable")
+            slot = broker.runner("gitlab_service_status", {"purpose": "publisher"})
+            expires = now() + timedelta(minutes=30)
+            payload = {"kind": "runner", "action": "deckplay_publish", "name": "deckplay-hq", "owner": owner,
+                       "device": device_id, "client": proposer.client, "checkout_request": checkout_request_id,
+                       "plan": checkout["plan"], "plan_sha256": checkout["plan_sha256"], "branch": branch,
+                       "work_commit": work_commit, "work_tree": work_tree, "expected_remote": expected_remote,
+                       "anchor_ref": anchor_ref, "generation": slot.get("generation"),
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")          # the installer validates everything first
+            result, _ = store.submit(kind="runner", software="deckplay-publish-" + branch.replace("/", "-"),
+                                     device=device_id, owner=owner, proposer=proposer, payload=payload,
+                                     summary=checked["summary"], expires=expires.timestamp())
+            return receipt(result)
+        return run("deckplay.request-publish", device_id, work, write=True)
+
     def request_batch(device_id, request_ids, resume_request_id):
         """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
         from ..broker import batch as batching
@@ -896,6 +919,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayCredentialRequest, request_deckplay_credential),
         capabilities.Operation("approvals.request-batch", 1, "YELLOW", "workspace.propose",
                                capabilities.BatchRequest, request_batch),
+        capabilities.Operation("deckplay.request-publish", 1, "YELLOW", "workspace.propose",
+                               capabilities.DeckPlayPublishRequest, request_deckplay_publish),
         *((capabilities.Operation("repository.request-archive-share", 1, "YELLOW", "workspace.propose",
                                   capabilities.ArchiveShareRequest, request_archive_share),
            capabilities.Operation("repository.archive-shares", 1, "GREEN", "workspace.propose",

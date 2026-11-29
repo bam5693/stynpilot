@@ -320,6 +320,34 @@ class JobRunner:
             except HelperError as error:
                 raise JobError(error.code) from None
 
+    def deckplay_publication(self, workspace, client, plan, plan_sha256, snapshot_commit, branch, work_commit, work_tree,
+                             expected_remote, work_bundle):
+        """Owner-uid helper, no network, under workspace exclusion: the reviewed publication bundle on original ancestry."""
+        import base64
+        self.require_ready()
+        real = self._workspace_ok(workspace)
+        if os.path.basename(real) != repo_git.DECKPLAY_WORKSPACE:
+            raise JobError("git_workspace_not_bound")
+        request = {"op": "deckplay_publication_stage", "home": self.home, "client": client, "plan": plan,
+                   "plan_sha256": plan_sha256, "snapshot_commit": snapshot_commit, "branch": branch,
+                   "work_commit": work_commit, "work_tree": work_tree, "expected_remote": expected_remote}
+        with self._ws_lock:
+            with self._lock:
+                if self._db.execute("select 1 from jobs where workspace=? and state='running'", (real,)).fetchone():
+                    raise JobError("workspace_git_busy")
+            try:
+                done = self.helper.call(request, timeout=90, data=work_bundle)
+            except HelperError as error:
+                raise JobError(error.code) from None
+        try:
+            bundle = base64.b64decode(done["bundle"], validate=True)
+        except (KeyError, TypeError, ValueError):
+            raise JobError("deckplay_publication_bundle_invalid") from None
+        if not 0 < len(bundle) <= repo_git.BUNDLE_LIMIT or any(
+                type(done.get(k)) is not str or not re.fullmatch(r"[0-9a-f]{40}", done[k]) for k in ("commit", "tree", "parent")):
+            raise JobError("deckplay_publication_bundle_invalid")
+        return {"commit": done["commit"], "tree": done["tree"], "parent": done["parent"], "bundle": bundle}
+
     def _dispatch_deckplay_checkout(self, request, plan_sha256):
         job = secrets.token_hex(16)
         kind = "deckplay_checkout"

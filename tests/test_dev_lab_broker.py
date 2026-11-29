@@ -124,6 +124,107 @@ class LabBrokerTests(unittest.TestCase):
         self.assertFalse(self.service.handle(request)["ok"])
         jobs.deckplay_snapshot.assert_called_once()
 
+    def _approved_checkout(self):
+        from stynpilot import deckplay_snapshot, repo_git
+        plan = {"archive_id": "a" * 32, "source": {"provider": "github", "url": repo_git.DECKPLAY_ORIGIN},
+                "source_bundle_sha256": "b" * 64, "ref": "refs/heads/main", "source_commit": COMMIT,
+                "workspace": "deckplay-hq", "policy": deckplay_snapshot.POLICY, "source_tree": "c" * 40,
+                "entry_count": 1, "scanned_bytes": 8,
+                "blocked": dict.fromkeys(("protected", "nonregular", "oversize", "binary", "sensitive"), 0),
+                "eligible": True}
+        projects = str(self.root / "projects")
+        jobs = Mock(projects_dir=projects)
+        jobs.workspaces.return_value = [{"path": projects + "/deckplay-hq"}]
+        jobs.enabled.return_value = True
+        jobs.workspace_authority.return_value = {"revision": "0" * 64, "clients": None}
+        jobs.deckplay_snapshot.return_value = {"receipt": {"snapshot_commit": "f" * 40}}
+        self.executor.jobs = jobs
+        payload = {"kind": "runner", "action": "deckplay_checkout", "name": "deckplay-hq", "owner": "owner",
+                   "device": DEVICE, "client": "assistant", "plan": plan,
+                   "plan_sha256": deckplay_snapshot.plan_digest(plan), "workspace_clients": ["assistant"],
+                   "workspace_revision": "0" * 64,
+                   "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        self.passkey_run(payload)
+        from stynpilot.broker.executor import payload_hash
+        return jobs, payload, payload_hash(payload)[0]
+
+    def passkey_run(self, payload, *, passkey=True):
+        result = self.service.handle({"op": "challenge", "payload": payload, "decision": "approve"})
+        if not result["ok"]:
+            return result
+        request = {"op": "runner_admin", "payload": payload, "challenge": result["challenge"]["challenge"],
+                   "proof": "test"}
+        fingerprint = "proof-" + os.urandom(8).hex()                       # runs.proof is UNIQUE
+        proof = (fingerprint, {"kid": "fixture"}) if passkey else (fingerprint, None)
+        with patch.object(self.executor, "_prove", return_value=proof), patch.object(self.executor, "_used_passkey"):
+            return {**self.service.handle(request), "summary": result["challenge"]["summary"]}
+
+    def test_deckplay_publication_binds_provenance_tree_parent_and_publisher(self):
+        jobs, checkout, checkout_id = self._approved_checkout()
+        repositories = Mock()
+        repositories.service_status.return_value = {"generation": "9" * 64, "configured": True}
+        repositories.publisher_credential.return_value = "fixture-not-a-token"
+        self.executor.repositories = repositories
+        jobs.export_push.return_value = b"work bundle"
+        jobs.deckplay_publication.return_value = {"commit": "e" * 40, "tree": "d" * 40, "parent": COMMIT,
+                                                  "bundle": b"staged bundle"}
+        payload = {"kind": "runner", "action": "deckplay_publish", "name": "deckplay-hq", "owner": "owner",
+                   "device": DEVICE, "client": "assistant", "checkout_request": checkout_id,
+                   "plan": checkout["plan"], "plan_sha256": checkout["plan_sha256"],
+                   "branch": "test/stynpilot-staging", "work_commit": "1" * 40, "work_tree": "d" * 40,
+                   "expected_remote": "0" * 40, "anchor_ref": "refs/heads/test/staging-reporting",
+                   "generation": "9" * 64,
+                   "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        jobs.workspace_authority.return_value = {"revision": "0" * 64, "clients": ["assistant"]}
+        refused = ({**payload, "branch": "main"}, {**payload, "branch": "test/other"},
+                   {**payload, "anchor_ref": "refs/heads/test/stynpilot-staging"},
+                   {**payload, "checkout_request": "0" * 64}, {**payload, "generation": "8" * 64},
+                   {**payload, "plan_sha256": "0" * 64}, {**payload, "name": "stynpilot"},
+                   {**payload, "client": "someone-else"}, {**payload, "extra": True},
+                   {**payload, "work_commit": "0" * 40}, {**payload, "expires_at": "2000-01-01T00:00:00Z"})
+        for changed in refused:
+            answer = self.service.handle({"op": "challenge", "payload": changed, "decision": "approve"})
+            self.assertFalse(answer["ok"], changed)
+        jobs.workspace_authority.return_value = {"revision": "0" * 64, "clients": ["other"]}
+        self.assertFalse(self.service.handle({"op": "challenge", "payload": payload, "decision": "approve"})["ok"])
+        jobs.workspace_authority.return_value = {"revision": "0" * 64, "clients": ["assistant"]}
+        self.assertEqual(self.passkey_run(payload, passkey=False)["error"], "deckplay_publication_requires_passkey")
+        jobs.export_push.assert_not_called()
+        with patch("stynpilot.broker.repo_push.Transport.publish_deckplay") as publish:
+            answer = self.passkey_run(payload)
+        self.assertTrue(answer["result"]["ok"], answer)
+        self.assertEqual(answer["result"]["commit"], "e" * 40)
+        summary = " ".join(answer["summary"])
+        for text in ("test/stynpilot-staging", "d" * 12, COMMIT[:12], "refs/heads/test/staging-reporting"):
+            self.assertIn(text, summary)
+        jobs.deckplay_publication.assert_called_once_with(
+            str(self.root / "projects" / "deckplay-hq"), "assistant", checkout["plan"], checkout["plan_sha256"],
+            "f" * 40, "test/stynpilot-staging", "1" * 40, "d" * 40, "0" * 40, b"work bundle")
+        publish.assert_called_once_with(b"staged bundle", "test/stynpilot-staging", "e" * 40, "0" * 40, "d" * 40,
+                                        COMMIT, "refs/heads/test/staging-reporting", "fixture-not-a-token")
+        repositories.publisher_credential.assert_called_once_with("9" * 64)
+        self.assertFalse(self.passkey_run(payload).get("ok"))                  # one approval, one publication
+
+    def test_deckplay_publication_refuses_a_staged_tree_that_is_not_the_approved_one(self):
+        jobs, checkout, checkout_id = self._approved_checkout()
+        repositories = Mock()
+        repositories.service_status.return_value = {"generation": "9" * 64, "configured": True}
+        self.executor.repositories = repositories
+        jobs.deckplay_publication.return_value = {"commit": "e" * 40, "tree": "7" * 40, "parent": COMMIT,
+                                                  "bundle": b"staged"}
+        payload = {"kind": "runner", "action": "deckplay_publish", "name": "deckplay-hq", "owner": "owner",
+                   "device": DEVICE, "client": "assistant", "checkout_request": checkout_id,
+                   "plan": checkout["plan"], "plan_sha256": checkout["plan_sha256"],
+                   "branch": "work/stynpilot-x", "work_commit": "1" * 40, "work_tree": "d" * 40,
+                   "expected_remote": "0" * 40, "anchor_ref": "refs/heads/main", "generation": "9" * 64,
+                   "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        with patch("stynpilot.broker.repo_push.Transport.publish_deckplay") as publish:
+            answer = self.passkey_run(payload)
+        self.assertIn("result", answer, answer)
+        self.assertEqual(answer["result"]["stopped"], "deckplay_publication_provenance_changed")
+        publish.assert_not_called()
+        repositories.publisher_credential.assert_not_called()
+
     def test_private_workspace_authority_refuses_stale_approvals_and_restored_legacy_access(self):
         def runner(state):
             instance = JobRunner(state, owner_uid=os.geteuid(), home=self.root, backend=LocalBackend())

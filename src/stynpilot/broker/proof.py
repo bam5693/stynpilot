@@ -170,6 +170,22 @@ def render_summary(payload):
                     "Approved operations %s for %d days." % (", ".join(payload["operations"]), payload["days"]),
                     handoff + " This approval never authorizes a push.",
                     "Private access persists a systemd startup guard that requires StyNpilot Dev34 or newer.", expires]
+        if payload.get("action") == "deckplay_publish":
+            plan = payload.get("plan") or {}
+            exists = payload.get("expected_remote") != "0" * 40
+            return ["Publish one reviewed DeckPlay change to the private GitLab project (deckplay-hq), as AI client %s."
+                    % payload.get("client"),
+                    "Destination branch: %s (%s). Never main, tags, release or deploy branches; no deletes, no force push."
+                    % (payload.get("branch"), "fast-forward from %s" % str(payload.get("expected_remote"))[:12] if exists
+                       else "new branch"),
+                    "Content: exactly the reviewed workspace tree %s (from work commit %s), rebuilt on the original "
+                    "commit %s of %s, so its history is the real DeckPlay history." % (
+                        str(payload.get("work_tree"))[:12], str(payload.get("work_commit"))[:12],
+                        str(plan.get("source_commit"))[:12], plan.get("ref")),
+                    "Refused if anything changed: the remote tip, the tree, the parent, branch %s no longer containing that "
+                    "parent, any change to CI, workflow or submodule files, or the publisher credential." % payload.get("anchor_ref"),
+                    "Pushed with the separate publisher account (write_repository, this project only), checked with GitLab "
+                    "just before. Merging into main stays your decision in GitLab.", expires]
         if payload.get("action") == "repository_archive_share":
             return ["Let AI client %s read %s's private archive %s of %s." % (payload["recipient"], payload["client"],
                                                                              payload["archive_id"], payload["origin"]),

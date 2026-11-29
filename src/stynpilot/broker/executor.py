@@ -67,6 +67,12 @@ from .. import webauthn
 from .proof import ProofDenied, decision_nonce, render_summary, repository_credential_nonce, summary_hash
 from .upgrade import UpgradeRefused, Upgrader
 
+PUBLISH = "deckplay_publish"
+_PUBLISH_KEYS = frozenset({"client", "checkout_request", "plan", "plan_sha256", "branch", "work_commit", "work_tree",
+                           "expected_remote", "anchor_ref", "generation"})
+_PUBLISH_BRANCH = re.compile(r"(?:work|test)/stynpilot-[a-z0-9][a-z0-9_-]{0,47}\Z")
+_OID = re.compile(r"[0-9a-f]{40}\Z")
+
 ReleaseErrorTypes = (release.ReleaseError,)
 
 CHALLENGE_LIFETIME = 600
@@ -515,6 +521,8 @@ class Executor:
                 raise ExecutionDenied("repository_access_requires_passkey")
             if payload.get("action") == batch.ACTION:
                 raise ExecutionDenied("batch_requires_passkey")
+            if payload.get("action") == PUBLISH:
+                raise ExecutionDenied("deckplay_publication_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
         return rid
@@ -796,6 +804,8 @@ class Executor:
             return self._check_share_payload(payload)
         if action == batch.ACTION:
             return self._check_batch_payload(payload)
+        if action == PUBLISH:
+            return self._check_publish_payload(payload)
         lab_request = action == "lab_enroll"
         if self.jobs is None and not lab_request:
             raise ExecutionDenied("runner_not_available")
@@ -965,6 +975,64 @@ class Executor:
             raise ExecutionDenied("batch_already_complete")
         return payload
 
+    def _check_publish_payload(self, payload):
+        """One exact reviewed DeckPlay workspace commit -> one new/fast-forwarded work/ or test/ branch on GitLab."""
+        from .. import deckplay_snapshot, repo_archive
+        if self.repositories is None or self.passkeys is None:
+            raise ExecutionDenied("deckplay_publication_unavailable")
+        if (set(payload) != self._RUNNER_KEYS | _PUBLISH_KEYS or payload["owner"] != self.owner
+                or payload["device"] != self.device or payload["name"] != "deckplay-hq"):
+            raise ExecutionDenied("deckplay_publication_invalid")
+        branch, anchor = payload["branch"], payload["anchor_ref"]
+        if (type(branch) is not str or not _PUBLISH_BRANCH.fullmatch(branch)
+                or any(type(payload[k]) is not str or not _OID.fullmatch(payload[k])
+                       for k in ("work_commit", "work_tree", "expected_remote"))
+                or payload["work_commit"] == payload["expected_remote"]
+                or type(anchor) is not str or not anchor.startswith("refs/heads/") or not repo_archive._ref_name(anchor)
+                or anchor == "refs/heads/" + branch
+                or type(payload["generation"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", payload["generation"])
+                or type(payload["checkout_request"]) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", payload["checkout_request"])
+                or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("deckplay_publication_invalid")
+        try:
+            deckplay_snapshot.validate_plan(payload["plan"], payload["plan_sha256"])
+        except repo_archive.ArchiveError as error:
+            raise ExecutionDenied(error.code) from None
+        # Provenance from the installer's OWN record of the approved checkout, never from the workspace's .git.
+        checkout = self.runs.status(payload["checkout_request"])
+        recorded = checkout.get("result") or {}
+        if (checkout["state"] != "done" or recorded.get("action") != "deckplay_checkout"
+                or recorded.get("plan_sha256") != payload["plan_sha256"]
+                or recorded.get("source_commit") != payload["plan"]["source_commit"]
+                or recorded.get("source_tree") != payload["plan"]["source_tree"]
+                or type(recorded.get("snapshot_commit")) is not str or not _OID.fullmatch(recorded["snapshot_commit"])):
+            raise ExecutionDenied("deckplay_publication_provenance_unavailable")
+        try:
+            authority = self.jobs.workspace_authority()
+        except JobError as error:
+            raise ExecutionDenied(error.code) from None
+        self._checkout_clients(payload["client"], authority)          # the client must be allowed in this workspace
+        if not any(row["path"] == self._workspace_path("deckplay-hq") for row in self.jobs.workspaces()):
+            raise ExecutionDenied("workspace_not_enrolled")
+        try:
+            slot = self.repositories.service_status("publisher")
+        except repository_auth.AuthorizationError as error:
+            raise ExecutionDenied(error.code) from None
+        if not slot["configured"] or slot["generation"] != payload["generation"]:
+            raise ExecutionDenied("repository_service_credential_changed")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("deckplay_publication_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("deckplay_publication_decision_unavailable")
+        if not self.jobs.enabled():
+            raise ExecutionDenied("runner_not_set_up")
+        return payload
+
     _SHARE_KEYS = frozenset({"client", "recipient", "repository", "archive_id", "manifest_sha256", "days", "origin",
                              "authorization_profile"})
 
@@ -1028,6 +1096,35 @@ class Executor:
                 return result
         except managed_activity.ActivityError as error:
             raise ExecutionDenied(error.code) from None
+
+    def _deckplay_publish(self, payload):
+        from .. import repo_git
+        from .repo_push import Transport
+        if managed_activity.held(self.dir):
+            raise JobError("managed_activity_busy")
+        path = self._workspace_path("deckplay-hq")
+        recorded = self.runs.status(payload["checkout_request"])["result"]
+        branch, expected = payload["branch"], payload["expected_remote"]
+        try:
+            work = self.jobs.export_push(path, branch, payload["work_commit"])
+        except repo_git.WorkspaceError as error:
+            raise JobError(error.code) from None
+        staged = self.jobs.deckplay_publication(path, payload["client"], payload["plan"], payload["plan_sha256"],
+                                                recorded["snapshot_commit"], branch, payload["work_commit"],
+                                                payload["work_tree"], expected, work)
+        if staged["tree"] != payload["work_tree"] or staged["parent"] != payload["plan"]["source_commit"]:
+            raise JobError("deckplay_publication_provenance_changed")       # before anything leaves the computer
+        try:
+            token = self.repositories.publisher_credential(payload["generation"])
+        except repository_auth.AuthorizationError as error:
+            raise JobError(error.code) from None
+        try:
+            Transport(self.dir).publish_deckplay(staged["bundle"], branch, staged["commit"], expected, staged["tree"],
+                                                 staged["parent"], payload["anchor_ref"], token)
+        except repo_git.WorkspaceError as error:
+            raise JobError(error.code) from None
+        return {"ok": True, "action": PUBLISH, "repository": "deckplay-gitlab", "branch": branch,
+                "commit": staged["commit"], "state": "published"}
 
     _STEP_FAILURES = (JobError, runner_policy.RunnerError, managed_activity.ActivityError, lab.LabError,
                       repository_auth.AuthorizationError)
@@ -1132,7 +1229,7 @@ class Executor:
         if action == gitlab_service.REVOKE:
             return {"ok": True, "action": action,
                     **self.repositories.change_service(payload["purpose"], payload["generation"])}
-        if action in ("repository_authorize", "deckplay_checkout", repository_auth.SHARE) or (
+        if action in ("repository_authorize", "deckplay_checkout", PUBLISH, repository_auth.SHARE) or (
                 action == "workspace_access" and payload["workspace_clients"]):
             from .private_floor import FloorError
             try:
@@ -1163,6 +1260,8 @@ class Executor:
             return {"ok": True, "action": action, "workspace": "deckplay-hq",
                     "source_commit": plan["source_commit"], "source_tree": plan["source_tree"],
                     "plan_sha256": payload["plan_sha256"], "snapshot_commit": receipt["snapshot_commit"]}
+        if action == PUBLISH:
+            return self._deckplay_publish(payload)
         if action == "repo_push":
             from .. import repo_git
             from .repo_push import Transport

@@ -95,7 +95,9 @@ class SystemdHelper:
         """One owner-side operation with a HARD deadline: systemd itself ends the unit at ``timeout`` (RuntimeMaxSec), and if the
         client is still hanging a little later the unit is stopped by name and the call fails. A slow measurement is a failed one."""
         operation = request.get("op")
-        writable = (request.get("home") if operation == "prepare" else request.get("projects")) if operation != "deckplay_snapshot_preview" else None
+        # Preview and publication staging only READ the owner's archives; they never write the projects folder.
+        writable = ((request.get("home") if operation == "prepare" else request.get("projects"))
+                    if operation not in ("deckplay_snapshot_preview", "deckplay_publication_stage") else None)
         dispatch = request.get("dispatch") if operation == "deckplay_snapshot_checkout" else None
         unit = checkout_unit(request.get("checkout_job")).removesuffix(".service") if dispatch else "stynpilot-projects-helper-" + secrets.token_hex(8)
         cmd = ["systemd-run", "--pipe", "--wait", "--collect", "--quiet", "--unit", unit, "-p", "RuntimeMaxSec=%d" % max(1, int(timeout)),
@@ -111,7 +113,7 @@ class SystemdHelper:
         if data is not None or request.get("op") in ("deckplay_snapshot_preview", "deckplay_snapshot_checkout"):
             cmd += ["-p", "MemoryMax=768M", "-p", "MemorySwapMax=0", "-p", "TasksMax=32",
                     "-p", "CPUQuota=200%", "-p", "LimitFSIZE=64M", "-p", "KillMode=control-group", "-p", "UMask=0077"]
-        if operation in ("deckplay_snapshot_preview", "deckplay_snapshot_checkout"):
+        if operation in ("deckplay_snapshot_preview", "deckplay_snapshot_checkout", "deckplay_publication_stage"):
             cmd += ["-p", "LimitCORE=0", "-p", "TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=256M,mode=1777"]
         if operation == "archive_client_active":
             cmd += ["-p", "LimitCORE=0", "-p", "MemoryMax=64M", "-p", "TasksMax=8", "-p", "PrivateDevices=yes"]

@@ -171,6 +171,34 @@ class PushTests(unittest.TestCase):
             unit = next(arg.removeprefix("--unit=") for arg in cmd if arg.startswith("--unit="))
             self.assertEqual(run.call_args_list[1].args[0], ["/usr/bin/systemctl", "stop", unit + ".service"])
 
+    def test_deckplay_publication_token_exists_only_for_the_push_and_never_in_argv(self):
+        token = "glpat-" + "F" * 20
+        seen = {}
+
+        def run(argv, **kwargs):
+            if argv[0] == "/usr/bin/systemd-run":
+                load = next(a for a in argv if a.startswith("--property=LoadCredential="))
+                path = Path(load.split(":", 1)[1])
+                seen.update(name=load, mode=path.stat().st_mode & 0o777, body=path.read_text(), argv=argv,
+                            input=kwargs["input"], path=path)
+            return SimpleNamespace(returncode=0)
+
+        args = ("test/stynpilot-demo", "e" * 40, repo_push.ZERO, "d" * 40, "a" * 40, "refs/heads/main")
+        Transport(self.root, run).publish_deckplay(b"staged", *args, token)
+        self.assertTrue(seen["name"].startswith("--property=LoadCredential=gitlab:"))
+        self.assertEqual((seen["mode"], seen["body"].strip(), seen["input"]), (0o600, token, b"staged"))
+        self.assertEqual(seen["argv"][-7:], ["deckplay", *args])
+        self.assertNotIn(token, repr(seen["argv"]))
+        self.assertFalse(seen["path"].exists())                       # removed after the push
+        def fails(argv, **kwargs):
+            seen["path"] = Path(next(a for a in argv if "LoadCredential" in a).split(":", 1)[1])
+            return SimpleNamespace(returncode=1)
+        with self.assertRaisesRegex(repo_git.WorkspaceError, "git_push_refused_or_unverified"):
+            Transport(self.root, fails).publish_deckplay(b"staged", *args, token)
+        self.assertFalse(seen["path"].exists())                       # and after a refusal
+        with self.assertRaises(repo_git.WorkspaceError):
+            Transport(self.root, run).publish_deckplay(b"staged", "main", *args[1:], token)
+
     def test_protected_credential_goes_to_separate_unit_only(self):
         credential = self.root / "repository-github-token"
         token = b"ghp_fixture123456789012345"

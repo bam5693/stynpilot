@@ -131,9 +131,12 @@ class WorkspaceGitTests(unittest.TestCase):
         self.assertEqual(self.base, self.git("rev-parse", "main"))
         self.run_recipe(repo_git.BRANCH, "test/deckplay", new)
         self.assertEqual(new, self.run_recipe(repo_git.SWITCH, "work/deckplay", new, new))
+        with self.assertRaisesRegex(WorkspaceError, "git_workspace_not_bound"):
+            repo_git.run(repo_git.FETCH, ["work/deckplay", new], self.folder)
+        # Dev40: the installer (never an AI recipe) may export the exact DeckPlay work commit for an owner-approved
+        # publication; the helper then rebuilds it on the original ancestry before anything is pushed.
+        self.assertTrue(repo_git.run(repo_git.EXPORT, ["work/deckplay", new], self.folder).startswith(b"# v2 git bundle"))
         for recipe in (repo_git.FETCH, repo_git.EXPORT):
-            with self.subTest(recipe=recipe), self.assertRaisesRegex(WorkspaceError, "git_workspace_not_bound"):
-                repo_git.run(recipe, ["work/deckplay", new], self.folder)
             with self.assertRaisesRegex(runner.RunnerError, "unknown_recipe"):
                 runner.build_argv(recipe, ["work/deckplay", new], str(self.folder))
         self.assertEqual(self.git("remote", "get-url", "origin"), repo_git.DECKPLAY_ORIGIN)

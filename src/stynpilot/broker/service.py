@@ -123,7 +123,7 @@ class BrokerService:
             (msg.get("op") == "backup_admin" and payload.get("action") == "restore_root")
             or (msg.get("op") == "runner_admin" and payload.get("action") in
                 ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access",
-                 *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS, REPOSITORY_SHARE, "batch"))
+                 *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS, REPOSITORY_SHARE, "batch", "deckplay_publish"))
             or (msg.get("op") == "repository_credential_install" and payload.get("action") in SECRET_ACTIONS))
         exclusive = approving or (msg.get("op") == "runner" and msg.get("call") in
                                   ("inference_claim", "inference_finish", "lab_start", "lab_cancel", "lab_checkout", "lab_fetch",

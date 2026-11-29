@@ -243,7 +243,8 @@ class DeckPlaySnapshotTests(unittest.TestCase):
         self.assertTrue(blocked["eligible"], blocked)
         self.assertFalse(any(blocked["blocked"].values()), blocked["blocked"])
 
-    def test_stage_publication_keeps_original_ancestry_out_of_the_working_copy(self):
+    def reviewed_work(self):
+        """An approved checkout plus one reviewed edit committed in the work branch, bundled as the helper gets it."""
         archive_id, commit = self.adopt()
         args = (self.store, "scope.chatgpt", archive_id, "refs/heads/main", commit)
         source_plan = deckplay_snapshot.review(*args)
@@ -264,6 +265,11 @@ class DeckPlaySnapshotTests(unittest.TestCase):
         repo_archive._git(work, "update-ref", ref, new_oid)
         reviewed = self.root / "work.bundle"
         repo_archive._git(work, "bundle", "create", str(reviewed), ref)
+        return commit, snapshot, source_plan, digest, reviewed, ref, new_oid, edited_tree
+
+    def test_stage_publication_keeps_original_ancestry_out_of_the_working_copy(self):
+        commit, snapshot, source_plan, digest, reviewed, ref, new_oid, edited_tree = self.reviewed_work()
+        work = self.root / "reviewed-work.git"
         binding = (self.store, "scope.chatgpt", source_plan, digest, snapshot,
                    reviewed, hashlib.sha256(reviewed.read_bytes()).hexdigest(), ref, new_oid)
         remote = self.root / "staged-remote.git"
@@ -291,6 +297,30 @@ class DeckPlaySnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(repo_archive.ArchiveError, "snapshot_destination_not_ancestor"):
             with deckplay_snapshot.stage_publication(*binding, edited_tree, expected_remote=snapshot):
                 self.fail("isolated snapshot accepted as a remote base")
+
+    def test_owner_helper_stages_publication_bundle_on_the_original_parent(self):
+        import base64
+        commit, snapshot, plan, digest, reviewed, ref, new_oid, edited_tree = self.reviewed_work()
+        request = {"op": "deckplay_publication_stage", "home": str(self.root), "client": "scope.chatgpt",
+                   "plan": plan, "plan_sha256": digest, "snapshot_commit": snapshot, "branch": "work/review",
+                   "work_commit": new_oid, "work_tree": edited_tree, "expected_remote": commit}
+        with patch.object(projects_helper, "_deckplay_archive", return_value=self.store):
+            out = projects_helper.op_deckplay_publication_stage(request, data=reviewed.read_bytes())
+            self.assertEqual((out["tree"], out["parent"]), (edited_tree, commit))
+            remote = self.root / "helper-remote.git"
+            self.git("clone", "-q", "--bare", str(self.working), str(remote))
+            repo_push.push_bundle(base64.b64decode(out["bundle"]), "work/review", out["commit"], repo_push.ZERO, "",
+                                  remote=str(remote))
+            self.assertEqual(repo_archive._git(remote, "rev-parse", out["commit"] + "^").strip(), commit.encode())
+            for changed, code in (({**request, "work_tree": "0" * 40}, "snapshot_publication_review_required"),
+                                  ({**request, "plan_sha256": "0" * 64}, None),
+                                  ({**request, "extra": 1}, "deckplay_publication_invalid")):
+                with self.assertRaises(projects_helper.Refuse) as refused:
+                    projects_helper.op_deckplay_publication_stage(changed, data=reviewed.read_bytes())
+                if code:
+                    self.assertEqual(str(refused.exception), code)
+            with self.assertRaisesRegex(projects_helper.Refuse, "deckplay_publication_bundle_invalid"):
+                projects_helper.op_deckplay_publication_stage(request, data=b"")
 
     def test_owner_helper_materializes_exact_empty_workspace_only(self):
         archive_id, commit = self.adopt()

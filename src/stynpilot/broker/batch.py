@@ -25,7 +25,7 @@ MAX_MANIFEST = 64 << 10
 # service fence), installs/upgrades/releases (their own approval flows), passkey changes, and batches themselves.
 STEP_ACTIONS = frozenset({"repo_push", "repository_authorize", "repository_revoke", "repository_suspend",
                           "repository_resume", repository_auth.SHARE, "lab_enroll", "workspace_access", "enroll",
-                          "unenroll", "setup"})
+                          "unenroll", "setup", "deckplay_publish"})
 KEYS = frozenset({"kind", "action", "name", "owner", "device", "expires_at", "operations", "supersedes"})
 _REPOSITORY_STEPS = repository_auth.ACTIONS | {repository_auth.SHARE}
 

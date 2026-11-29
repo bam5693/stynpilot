@@ -76,7 +76,10 @@ def validate(recipe, args, workspace):
 
 def run(recipe, args, folder):
     if recipe in (FETCH, EXPORT):
-        if Path(folder).name != WORKSPACE or len(args) != 2:
+        # Network fetch stays StyNpilot-only. An approved export (a bundle of one exact local branch, no network) may
+        # also come from the DeckPlay workspace, for the separately approved, ancestry-preserving DeckPlay publication.
+        allowed = (WORKSPACE, DECKPLAY_WORKSPACE) if recipe == EXPORT else (WORKSPACE,)
+        if Path(folder).name not in allowed or len(args) != 2:
             raise WorkspaceError("git_workspace_not_bound")
     else:
         validate(recipe, args, folder)

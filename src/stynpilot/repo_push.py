@@ -134,6 +134,13 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
 
 def main():
     try:
+        if sys.argv[1:2] == ["deckplay"]:
+            # Owner-approved DeckPlay publication: GitLab project only, exact reviewed tree/parent/anchor (DeckPlayPublication).
+            branch, commit, expected, tree, parent, anchor = sys.argv[2:]
+            token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "gitlab").read_text("ascii").strip()
+            push_bundle(sys.stdin.buffer.read(repo_git.BUNDLE_LIMIT + 1), branch, commit, expected, token,
+                        remote=gitlab_service.ORIGIN, deckplay=DeckPlayPublication(tree, parent, anchor))
+            return 0
         branch, commit, expected = sys.argv[1:]
         token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "github").read_text("ascii").strip()
         push_bundle(sys.stdin.buffer.read(repo_git.BUNDLE_LIMIT + 1), branch, commit, expected, token)

@@ -43,6 +43,27 @@ class Transport:
         repo_git.validate_push(branch, commit, expected)
         if not self.ready():
             raise repo_git.WorkspaceError("git_push_credential_unavailable")
+        self._sandboxed(bundle, "github", self.credential, [branch, commit, expected])
+
+    def publish_deckplay(self, bundle, branch, commit, expected, tree, parent, anchor_ref, token):
+        """The owner-approved DeckPlay publication, in the same sandbox: GitLab project only, one non-force fast-forward
+        of an exact reviewed tree on its original parent (checked again inside by repo_push.DeckPlayPublication).
+        The token exists on disk only as a root-private file for the life of this one push."""
+        from . import gitlab_service
+        repo_git.validate_push(branch, commit, expected)
+        gitlab_service.digest(token)
+        state = self.credential.parent
+        name = "deckplay-publish-" + secrets.token_hex(12)
+        vault._write_atomic(state, name, token.encode("ascii") + b"\n")
+        try:
+            self._sandboxed(bundle, "gitlab", state / name, ["deckplay", branch, commit, expected, tree, parent, anchor_ref])
+        finally:
+            try:
+                (state / name).unlink()
+            except FileNotFoundError:
+                pass
+
+    def _sandboxed(self, bundle, credential_name, credential_path, arguments):
         unit = "stynpilot-repo-push-" + secrets.token_hex(12)
         properties = (
             "DynamicUser=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes",
@@ -51,11 +72,11 @@ class Transport:
             "TimeoutStartSec=10s", "TimeoutStopSec=5s", "RuntimeMaxSec=130s", "MemoryMax=1G", "MemorySwapMax=0", "TasksMax=32",
             "CPUQuota=200%", "LimitCORE=0", "LimitFSIZE=64M", "TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=128M",
             "InaccessiblePaths=-/var/lib/stynpilot-installer -/run/stynpilot",
-            "LoadCredential=github:" + str(self.credential),
+            "LoadCredential=%s:%s" % (credential_name, credential_path),
         )
         command = ["/usr/bin/systemd-run", "--pipe", "--wait", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
         command.extend("--property=" + prop for prop in properties)
-        command.extend(["--", "/usr/bin/python3", "-IB", "-c", _ENTRY, branch, commit, expected])
+        command.extend(["--", "/usr/bin/python3", "-IB", "-c", _ENTRY, *arguments])
         try:
             result = self.run(command, input=bundle, env=_ENV, timeout=140,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)

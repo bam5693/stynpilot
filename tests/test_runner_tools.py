@@ -381,6 +381,52 @@ class RunnerToolTests(unittest.TestCase):
         self.assertFalse(invoke("approvals.request-batch", {"request_ids": [mine, fourth["result"]["request_id"]]},
                                 "readonly")["ok"])
 
+    def test_deckplay_publication_is_a_yellow_request_bound_to_the_approved_checkout(self):
+        from stynpilot import deckplay_snapshot, repo_git
+        from stynpilot.server.clients import Proposer
+        plan = {"archive_id": "a" * 32, "source": {"provider": "github", "url": repo_git.DECKPLAY_ORIGIN},
+                "source_bundle_sha256": "b" * 64, "ref": "refs/heads/test/staging-reporting",
+                "source_commit": "0" * 39 + "e", "workspace": "deckplay-hq", "policy": deckplay_snapshot.POLICY,
+                "source_tree": "c" * 40, "entry_count": 1, "scanned_bytes": 8,
+                "blocked": dict.fromkeys(("protected", "nonregular", "oversize", "binary", "sensitive"), 0),
+                "eligible": True}
+        digest = deckplay_snapshot.plan_digest(plan)
+        checkout = {"kind": "runner", "action": "deckplay_checkout", "name": "deckplay-hq", "owner": OWNER,
+                    "device": DEVICE, "client": "chatgpt-connector", "workspace_clients": ["chatgpt-connector"],
+                    "workspace_revision": "b" * 64, "plan": plan, "plan_sha256": digest,
+                    "expires_at": "2026-11-22T17:20:00Z"}
+        receipt, _ = self.store.submit(kind="runner", software="deckplay-checkout-x", device=DEVICE, owner=OWNER,
+                                       proposer=Proposer("chatgpt-connector", "chatgpt", "chatgpt", OWNER), payload=checkout,
+                                       summary=["fixture"], expires=self.now[0].timestamp() + 600)
+        self.broker.runner = (lambda original: lambda call, args=None: (
+            {"purpose": "publisher", "configured": True, "generation": "9" * 64}
+            if call == "gitlab_service_status" else original(call, args)))(self.broker.runner)
+
+        def invoke(arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation="deckplay.request-publish", arguments=arguments,
+                                                        version=1), token)
+        args = {"checkout_request_id": receipt["request_id"], "branch": "test/stynpilot-staging-fix",
+                "work_commit": "1" * 40, "work_tree": "d" * 40, "expected_remote": "0" * 40,
+                "anchor_ref": "refs/heads/test/staging-reporting"}
+        ops = {op["name"]: op for op in self.call("stynpilot_capabilities", self.d(), "readonly")["result"]["operations"]}
+        self.assertEqual(ops["deckplay.request-publish"]["permission"], "YELLOW")
+        filed = invoke(args)
+        self.assertTrue(filed["ok"], filed)
+        self.assertFalse(filed["result"]["approved_by_ai"])
+        payload = self.store.payload(filed["result"]["request_id"])
+        self.assertEqual({k: payload[k] for k in ("action", "client", "plan_sha256", "branch", "generation", "anchor_ref")},
+                         {"action": "deckplay_publish", "client": "chatgpt-connector", "plan_sha256": digest,
+                          "branch": "test/stynpilot-staging-fix", "generation": "9" * 64,
+                          "anchor_ref": "refs/heads/test/staging-reporting"})
+        self.assertEqual(payload["plan"], plan)                       # from the stored request, not the caller
+        self.assertIn(("challenge", {"action": "deckplay_publish", "decision": "approve"}), self.broker.calls)
+        for changed in ({**args, "branch": "main"}, {**args, "branch": "work/other"}, {**args, "plan": plan},
+                        {**args, "work_tree": "D" * 40}, {**args, "anchor_ref": "main"}):
+            self.assertEqual(invoke(changed)["error"], "capability_arguments_invalid", changed)
+        self.assertEqual(invoke({**args, "checkout_request_id": "f" * 64})["error"],
+                         "deckplay_publication_provenance_unavailable")
+        self.assertFalse(invoke(args, "readonly")["ok"])
+
     def test_four_distinct_push_requests_become_one_owner_approval(self):
         """Dev39 review B1, through the public push tool exactly as an assistant uses it."""
         def push(n, token="claude"):

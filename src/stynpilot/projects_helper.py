@@ -691,11 +691,45 @@ def op_archive_client_active(request):
         raise Refuse(error.code) from None
 
 
+_PUBLICATION_FIELDS = {"op", "home", "client", "plan", "plan_sha256", "snapshot_commit", "branch", "work_commit",
+                       "work_tree", "expected_remote"}
+
+
+def op_deckplay_publication_stage(request, *, data=None):
+    """Owner uid, no network: rebuild one exact reviewed workspace tree on its ORIGINAL ancestry and return the
+    publication bundle. Nothing is pushed here; the installer pushes it only after the owner's passkey approval."""
+    import base64
+    if set(request) != _PUBLICATION_FIELDS or data is None:
+        raise Refuse("deckplay_publication_invalid")
+    work = sys.stdin.buffer.read(repo_git.BUNDLE_LIMIT + 1) if data is True else bytes(data)
+    if not 0 < len(work) <= repo_git.BUNDLE_LIMIT:
+        raise Refuse("deckplay_publication_bundle_invalid")
+    ref = "refs/heads/" + request["branch"]
+    try:
+        with tempfile.TemporaryDirectory(prefix="stynpilot-deckplay-work-") as scratch:
+            incoming = Path(scratch) / "work.bundle"
+            incoming.write_bytes(work)
+            with deckplay_snapshot.stage_publication(
+                    _deckplay_archive(request), request["client"], request["plan"], request["plan_sha256"],
+                    request["snapshot_commit"], incoming, hashlib.sha256(work).hexdigest(), ref, request["work_commit"],
+                    request["work_tree"], expected_remote=request["expected_remote"]) as (publication, receipt):
+                outbound = Path(scratch) / "publication.bundle"
+                repo_archive._git(publication, "bundle", "create", str(outbound), ref)
+                bundle = outbound.read_bytes()
+    except (repo_archive.ArchiveError, repo_git.WorkspaceError) as error:
+        raise Refuse(error.code) from None
+    if not 0 < len(bundle) <= repo_git.BUNDLE_LIMIT:
+        raise Refuse("deckplay_publication_bundle_invalid")
+    return {"commit": receipt["commit"], "tree": receipt["tree"], "parent": receipt["parent"],
+            "bundle": base64.b64encode(bundle).decode("ascii")}
+
+
 OPS = {"prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
        "grant": op_grant, "unenroll": op_unenroll, "protected": op_protected, "import_checkout": op_import_checkout,
        "deckplay_snapshot_preview": op_deckplay_snapshot_preview, "deckplay_snapshot_checkout": op_deckplay_snapshot_checkout,
        "deckplay_checkout_cleanup": op_deckplay_checkout_cleanup, "archive_receive": op_archive_receive,
-       "archive_client_active": op_archive_client_active}
+       "archive_client_active": op_archive_client_active,
+       "deckplay_publication_stage": lambda request: op_deckplay_publication_stage(request, data=True)}
 
 
 def main(argv):

@@ -55,6 +55,18 @@ class DeckPlayCredentialRequest(DeckPlayCredentialPurpose):
     action: Literal["enroll", "revoke"]
 
 
+_OID40 = r"^[0-9a-f]{40}$"
+
+
+class DeckPlayPublishRequest(EmptyInput):
+    checkout_request_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    branch: str = Field(pattern=r"^(?:work|test)/stynpilot-[a-z0-9][a-z0-9_-]{0,47}$", max_length=64)
+    work_commit: str = Field(pattern=_OID40)
+    work_tree: str = Field(pattern=_OID40)
+    expected_remote: str = Field(pattern=_OID40)
+    anchor_ref: str = Field(pattern=r"^refs/heads/[A-Za-z0-9._/-]{1,200}$", max_length=211)
+
+
 class BatchRequest(EmptyInput):
     """Either 2-8 of the caller's own pending request IDs, or one stopped batch to resume."""
     request_ids: Optional[list[Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]]] = Field(default=None, min_length=2,

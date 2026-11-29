@@ -315,6 +315,25 @@ class Store:
             slot = self._slot(state, purpose)
             return {"generation": slot["generation"], "expires": slot.get("expires"), "configured": "token" in slot}
 
+    def publisher_credential(self, generation):
+        """Root-only, for one owner-approved DeckPlay publication: the publisher token of EXACTLY the approved slot
+        generation, re-validated with GitLab now (identity, write_repository scope, sole Developer membership of the
+        DeckPlay project, expiry). Never returned to any AI; the caller hands it to the sandboxed push only."""
+        with self._state() as state:
+            self._enabled(state)
+            slot = self._slot(state, "publisher")
+            if "token" not in slot or slot["generation"] != generation:
+                raise AuthorizationError("repository_service_credential_changed")
+            if slot.get("expires", 0) <= int(self.clock()) + 300:
+                raise AuthorizationError("repository_service_credential_unavailable")
+            try:
+                verified = self.service_provider.validate("publisher", slot["token"], int(self.clock()))
+            except repo_git.WorkspaceError as error:
+                raise AuthorizationError(error.code) from None
+            if verified["provider_id"] != slot.get("provider_id"):
+                raise AuthorizationError("repository_service_identity_or_scope_mismatch")
+            return slot["token"]
+
     @staticmethod
     def _withdraw_service_grants(state):
         for rid, row in list(state["grants"].items()):

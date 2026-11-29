@@ -213,6 +213,16 @@ class Real(unittest.TestCase):
         with self.assertRaises(JobError):
             self.jr.cancel(job["job_id"])
 
+    def test_a_delegated_coding_job_never_starts_beside_another_job_in_its_workspace(self):
+        # Dev43 #5: the claimed paths are checked and bound with nothing else changing the folder.
+        self.jr.enroll(self.ws)
+        job = self.jr.run(self.ws, "slow", [])
+        limits = {"seconds": 30, "memory_mb": 256, "tasks": 16, "writes": True, "writable": [self.ws + "/src"]}
+        with self.assertRaisesRegex(JobError, "workspace_busy_for_delegated_coding"):
+            self.jr._start(self.ws, "probe", ("/usr/bin/true",), limits, 30)
+        self.jr.cancel(job["job_id"])
+        self.jr.wait(job["job_id"], 10)
+
     def test_the_number_of_concurrent_jobs_is_limited(self):
         self.jr.enroll(self.ws)
         a, b = self.jr.run(self.ws, "slow", []), self.jr.run(self.ws, "slow", [])

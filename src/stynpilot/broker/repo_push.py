@@ -80,6 +80,48 @@ class Transport:
             except FileNotFoundError:
                 pass
 
+    _MIRROR_ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
+                     "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
+                     "from stynpilot.repo_mirror import main;raise SystemExit(main())")
+
+    def mirror(self, request, credentials):
+        """GitHub -> GitLab -> Pi mirroring (repo_mirror.py) in the same kind of sandbox, with more time and room for a
+        full-history fetch. ``credentials`` maps github/gitlab/pi to root-private files. Returns the sandbox's JSON."""
+        import json
+        unit = "stynpilot-repo-mirror-" + secrets.token_hex(12)
+        properties = (
+            "DynamicUser=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes",
+            "NoNewPrivileges=yes", "ProtectControlGroups=yes", "ProtectKernelTunables=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "UMask=0077", "KillMode=control-group",
+            "TimeoutStartSec=10s", "TimeoutStopSec=5s", "RuntimeMaxSec=900s", "MemoryMax=3G", "MemorySwapMax=0",
+            "TasksMax=64", "CPUQuota=200%", "LimitCORE=0", "LimitFSIZE=1G",
+            "TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=2G",
+            "InaccessiblePaths=-/var/lib/stynpilot-installer -/run/stynpilot",
+            *("LoadCredential=%s:%s" % (name, path) for name, path in sorted(credentials.items())),
+        )
+        if not set(credentials) <= {"github", "gitlab", "pi"} or "github" not in credentials:
+            raise repo_git.WorkspaceError("mirror_request_invalid")
+        command = ["/usr/bin/systemd-run", "--pipe", "--wait", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
+        command.extend("--property=" + prop for prop in properties)
+        command.extend(["--", "/usr/bin/python3", "-IB", "-c", self._MIRROR_ENTRY])
+        try:
+            result = self.run(command, input=json.dumps(request).encode(), env=_ENV, timeout=910,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.SubprocessError):
+            try:
+                self.run(["/usr/bin/systemctl", "stop", unit + ".service"], env=_ENV, timeout=8,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return {"ok": False, "error": "mirror_outcome_unverified", "destinations": {}, "unverified": True}
+        try:
+            out = json.loads(result.stdout.decode("utf-8").strip().splitlines()[-1])
+        except (ValueError, IndexError, UnicodeDecodeError):
+            out = None
+        if result.returncode or type(out) is not dict or type(out.get("ok")) is not bool:
+            return {"ok": False, "error": "mirror_outcome_unverified", "destinations": {}, "unverified": True}
+        return out
+
     def _sandboxed(self, bundle, credential_name, credential_path, arguments):
         unit = "stynpilot-repo-push-" + secrets.token_hex(12)
         properties = (

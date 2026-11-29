@@ -488,6 +488,38 @@ class RunnerToolTests(unittest.TestCase):
             self.assertEqual(invoke(bad)["error"], "capability_arguments_invalid")
         self.assertFalse(invoke({}, "readonly")["ok"])
 
+    def test_mirror_sync_request_is_built_only_from_the_installers_plan(self):
+        plan = {"source": {"refs/heads/main": "a" * 40, "refs/heads/test/x": "b" * 40, "refs/heads/old": "c" * 40},
+                "destinations": {"gitlab": {"updates": {"refs/heads/main": "d" * 40, "refs/heads/test/x": "0" * 40},
+                                            "diverged": ["refs/heads/old"]},
+                                 "pi": {"updates": {"refs/heads/test/x": "0" * 40}, "diverged": []}},
+                "generation": "9" * 64, "pi_url": "https://pi.example.ts.net/o/deckplay-hq.git"}
+        self.broker.runner = (lambda original: lambda call, args=None: (
+            dict(plan) if call == "mirror_plan" else original(call, args)))(self.broker.runner)
+
+        def invoke(operation, arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        ops = {op["name"]: op for op in self.call("stynpilot_capabilities", self.d(), "readonly")["result"]["operations"]}
+        self.assertEqual((ops["repository.mirror-plan"]["permission"], ops["repository.request-mirror-sync"]["permission"],
+                          ops["repository.request-mirror-destination"]["permission"]), ("GREEN", "YELLOW", "YELLOW"))
+        self.assertTrue(invoke("repository.mirror-plan", {})["ok"])
+        filed = invoke("repository.request-mirror-sync", {"destinations": ["gitlab", "pi"]})
+        self.assertTrue(filed["ok"], filed)
+        payload = self.store.payload(filed["result"]["request_id"])
+        self.assertEqual(payload["refs"], {"refs/heads/main": "a" * 40, "refs/heads/test/x": "b" * 40})
+        self.assertEqual(payload["expected"], {"gitlab": plan["destinations"]["gitlab"]["updates"],
+                                               "pi": {"refs/heads/test/x": "0" * 40}})
+        self.assertEqual((payload["generation"], payload["pi_url"]), ("9" * 64, plan["pi_url"]))
+        only_pi = self.store.payload(invoke("repository.request-mirror-sync", {"destinations": ["pi"]})["result"]["request_id"])
+        self.assertEqual((only_pi["generation"], list(only_pi["expected"])), (None, ["pi"]))
+        self.assertEqual(invoke("repository.request-mirror-sync", {"destinations": ["gitlab"], "refs": ["refs/heads/old"]})
+                         ["error"], "mirror_already_in_sync")
+        for bad in ({"destinations": ["github"]}, {"destinations": []}, {"destinations": ["pi"], "refs": ["main"]}):
+            self.assertEqual(invoke("repository.request-mirror-sync", bad)["error"], "capability_arguments_invalid")
+        self.assertEqual(invoke("repository.request-mirror-destination", {"url": "http://pi/x/y.git"})["error"],
+                         "capability_arguments_invalid")
+        self.assertFalse(invoke("repository.request-mirror-sync", {"destinations": ["pi"]}, "readonly")["ok"])
+
     def test_four_distinct_push_requests_become_one_owner_approval(self):
         """Dev39 review B1, through the public push tool exactly as an assistant uses it."""
         def push(n, token="claude"):

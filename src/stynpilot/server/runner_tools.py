@@ -891,6 +891,54 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("deckplay.request-github-credential", device_id, work, write=True)
 
+    def mirror_plan(device_id):
+        """GREEN: what mirroring GitHub -> GitLab -> Pi could do now (fresh GitHub fetch inside the installer's sandbox)."""
+        return run("repository.mirror-plan", device_id,
+                   lambda owner: broker.runner("mirror_plan", {"client": ctx.proposer.client}), write=True)
+
+    def request_mirror_sync(device_id, destinations, refs=None):
+        """YELLOW: exactly the planned creations/fast-forwards, to the chosen mirrors; nothing chosen by hand."""
+        def work(owner):
+            proposer = ctx.proposer
+            planned = broker.runner("mirror_plan", {"client": proposer.client})
+            expected = {}
+            for name in destinations:
+                updates = (planned["destinations"].get(name) or {}).get("updates") or {}
+                chosen = {r: o for r, o in updates.items() if refs is None or r in refs}
+                if chosen:
+                    expected[name] = chosen
+            if not expected:
+                raise RequestError("mirror_already_in_sync")
+            wanted = set().union(*expected.values())
+            expires = now() + timedelta(minutes=30)
+            payload = {"kind": "runner", "action": "repository_mirror_sync", "name": "deckplay-hq", "owner": owner,
+                       "device": device_id, "client": proposer.client, "repository": "deckplay-hq",
+                       "refs": {r: o for r, o in planned["source"].items() if r in wanted}, "expected": expected,
+                       "generation": planned["generation"] if "gitlab" in expected else None,
+                       "pi_url": planned["pi_url"] if "pi" in expected else None,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="deckplay-mirror-sync", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("repository.request-mirror-sync", device_id, work, write=True)
+
+    def request_mirror_destination(device_id, url):
+        """YELLOW: register the Pi's Forgejo repository; the owner types its token on the phone page."""
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(hours=1)
+            payload = {"kind": "runner", "action": "mirror_destination", "name": "pi", "owner": owner,
+                       "device": device_id, "client": proposer.client, "url": url,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="deckplay-mirror-pi", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("repository.request-mirror-destination", device_id, work, write=True)
+
     def request_batch(device_id, request_ids, resume_request_id):
         """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
         from ..broker import batch as batching
@@ -976,6 +1024,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayPublishRequest, request_deckplay_publish),
         capabilities.Operation("deckplay.request-github-credential", 1, "YELLOW", "workspace.propose",
                                capabilities.EmptyInput, request_deckplay_github_credential),
+        capabilities.Operation("repository.mirror-plan", 1, "GREEN", "workspace.propose",
+                               capabilities.EmptyInput, mirror_plan),
+        capabilities.Operation("repository.request-mirror-sync", 1, "YELLOW", "workspace.propose",
+                               capabilities.MirrorSyncRequest, request_mirror_sync),
+        capabilities.Operation("repository.request-mirror-destination", 1, "YELLOW", "workspace.propose",
+                               capabilities.MirrorDestinationRequest, request_mirror_destination),
         *((capabilities.Operation("repository.request-archive-share", 1, "YELLOW", "workspace.propose",
                                   capabilities.ArchiveShareRequest, request_archive_share),
            capabilities.Operation("repository.archive-shares", 1, "GREEN", "workspace.propose",

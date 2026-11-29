@@ -527,6 +527,8 @@ class Executor:
                 raise ExecutionDenied("deckplay_publication_requires_passkey")
             if payload.get("action") in (CONTAIN, UNCONTAIN):
                 raise ExecutionDenied("local_ai_containment_requires_passkey")
+            if payload.get("action") == "repository_mirror_sync":
+                raise ExecutionDenied("mirror_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
         return rid
@@ -812,6 +814,8 @@ class Executor:
             return self._check_publish_payload(payload)
         if action in (CONTAIN, UNCONTAIN):
             return self._check_contain_payload(payload)
+        if action in ("repository_mirror_sync", "mirror_destination"):
+            return self._check_mirror_payload(payload)
         lab_request = action == "lab_enroll"
         if self.jobs is None and not lab_request:
             raise ExecutionDenied("runner_not_available")
@@ -1283,7 +1287,8 @@ class Executor:
         service = payload["action"] == gitlab_service.INSTALL
         self._no_other_change(repository_action=service)
         try:
-            digest = (gitlab_service.digest if service else credential_digest)(credential)
+            from . import mirror
+            digest = mirror.credential_validator(payload["action"])(credential)
         except WorkspaceError as error:
             raise ExecutionDenied(error.code) from None
         rid = self._decide(payload, proof_token, challenge, "approve", "runner", credential_sha256=digest)
@@ -1295,6 +1300,15 @@ class Executor:
                 result = {"ok": True, "action": gitlab_service.INSTALL, **details}
             except (FloorError, repository_auth.AuthorizationError, OSError, vault.VaultError) as error:
                 result = {"ok": False, "stopped": getattr(error, "code", "repository_credential_write_unverified")}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
+        if payload["action"] == "mirror_destination":
+            from . import mirror
+            try:
+                mirror.save_pi(self.dir, payload["url"], credential)
+                result = {"ok": True, "action": "mirror_destination", "destination": "pi", "configured": True}
+            except (mirror.MirrorRefused, OSError, vault.VaultError, ValueError):
+                result = {"ok": False, "stopped": "repository_credential_write_unverified"}
             self._record_result(rid, "done" if result["ok"] else "failed", result)
             return result
         target = Transport(self.dir).credential_for(payload["name"])
@@ -1352,6 +1366,15 @@ class Executor:
             return self._deckplay_publish(payload)
         if action in (CONTAIN, UNCONTAIN):
             return self._local_ai_contain(payload)
+        if action == "repository_mirror_sync":
+            from . import mirror
+            from .repo_push import Transport
+            if managed_activity.held(self.dir):
+                raise JobError("managed_activity_busy")
+            try:
+                return mirror.run(payload, self.dir, self.repositories, Transport(self.dir))
+            except mirror.MirrorRefused as error:
+                return {"ok": False, "action": action, "stopped": error.code, "changed_anything": False}
         if action == "repo_push":
             from .. import repo_git
             from .repo_push import Transport
@@ -1400,6 +1423,8 @@ class Executor:
             return self._lab_call(call, args)
         if call in archive_jobs.CALLS:
             return self._archive_call(call, args)
+        if call == "mirror_plan":
+            return self._mirror_plan(args)
         if call in {"repository_target", "repository_grants", "repository_connect", "repository_probe",
                     "repository_archive_read", "gitlab_service_status", "repository_archive_shares",
                     "repository_archive_unshare", "repository_archive_end_client_shares"}:
@@ -1413,6 +1438,43 @@ class Executor:
             return self._runner_green(call, args)
         except (JobError, runner_policy.RunnerError) as stopped:
             raise ExecutionDenied(stopped.code) from None
+
+    def _mirror_client(self, client):
+        if self.passkeys is None or self.jobs is None or type(client) is not str or not lab.CLIENT.fullmatch(client):
+            raise ExecutionDenied("mirror_unavailable")
+        try:
+            self._checkout_clients(client, self.jobs.workspace_authority())   # allowed in the reviewed DeckPlay workspace
+        except JobError as error:
+            raise ExecutionDenied(error.code) from None
+
+    def _mirror_plan(self, args):
+        from . import mirror
+        from .repo_push import Transport
+        if set(args) != {"client"}:
+            raise ExecutionDenied("mirror_request_invalid")
+        self._mirror_client(args["client"])
+        if managed_activity.held(self.dir):
+            raise ExecutionDenied("managed_activity_busy")
+        try:
+            return mirror.plan(self.dir, self.repositories, Transport(self.dir))
+        except mirror.MirrorRefused as error:
+            raise ExecutionDenied(error.code) from None
+
+    def _check_mirror_payload(self, payload):
+        from . import mirror
+        if payload["owner"] != self.owner or payload["device"] != self.device:
+            raise ExecutionDenied("mirror_request_invalid")
+        try:
+            (mirror.check_sync if payload["action"] == mirror.SYNC else mirror.check_destination)(
+                *((payload, self.dir, self.repositories) if payload["action"] == mirror.SYNC else (payload,)))
+        except mirror.MirrorRefused as error:
+            raise ExecutionDenied(error.code) from None
+        self._mirror_client(payload["client"])
+        if not mirror.expires_ok(payload):
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("mirror_decision_unavailable")
+        return payload
 
     def _archive_call(self, call, args):
         from ..repo_archive import ArchiveError

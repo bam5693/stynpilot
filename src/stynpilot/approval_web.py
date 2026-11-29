@@ -256,14 +256,17 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
                            credential_provider=view.get("credential_provider", "github"),
                            autostart=request.query_params.get("go") == "1" and not view.get("repository_credential"))
             if view.get("repository_credential"):
-                gitlab = view.get("credential_provider") == "gitlab"
-                options.update(credential_pattern=gitlab_service.TOKEN_PATTERN if gitlab else repo_push.TOKEN_PATTERN,
-                               credential_max=gitlab_service.MAX_TOKEN if gitlab else 255)
+                provider = view.get("credential_provider")
+                from .broker import mirror
+                options.update(credential_pattern={"gitlab": gitlab_service.TOKEN_PATTERN,
+                                                   "forgejo": mirror.PI_TOKEN_PATTERN}.get(provider, repo_push.TOKEN_PATTERN),
+                               credential_max=gitlab_service.MAX_TOKEN if provider == "gitlab" else 255)
             warning = ("<p><b>Note:</b> at least one enrolled passkey is synced through your Google account, so anyone who can "
                        "sign in to that account could use it. Add a device-only passkey when you can.</p>"
                        if passkey["synced"] else "")
-            credential_label = ("GitLab service-account token" if view.get("credential_provider") == "gitlab"
-                                else "Fine-grained GitHub token")
+            credential_label = {"gitlab": "GitLab service-account token",
+                                "forgejo": "Raspberry Pi Forgejo access token"}.get(view.get("credential_provider"),
+                                                                                    "Fine-grained GitHub token")
             credential_field = (
                 "<label for=repository-credential>" + credential_label + "</label>"
                 "<input id=repository-credential type=password maxlength=400 autocomplete=off "

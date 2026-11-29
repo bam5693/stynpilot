@@ -46,6 +46,17 @@ class LocalAIContainmentInput(EmptyInput):
     rollback_request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
+class MirrorSyncRequest(EmptyInput):
+    destinations: list[Literal["gitlab", "pi"]] = Field(min_length=1, max_length=2)
+    refs: list[Annotated[str, Field(pattern=r"^refs/(heads|tags)/[A-Za-z0-9._/-]{1,200}$")]] | None = Field(
+        default=None, min_length=1, max_length=512)
+
+
+class MirrorDestinationRequest(EmptyInput):
+    url: str = Field(pattern=r"^https://[a-z0-9.-]+(:[0-9]{2,5})?/[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,96}\.git$",
+                     max_length=300)
+
+
 class LabEnrollmentInput(EmptyInput):
     repository: str = Field(pattern=r"^bam5693/stynpilot$", min_length=17, max_length=17)
 

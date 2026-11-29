@@ -170,6 +170,28 @@ def render_summary(payload):
                     "Approved operations %s for %d days." % (", ".join(payload["operations"]), payload["days"]),
                     handoff + " This approval never authorizes a push.",
                     "Private access persists a systemd startup guard that requires StyNpilot Dev34 or newer.", expires]
+        if payload.get("action") == "repository_mirror_sync":
+            expected = payload.get("expected") or {}
+            names = {"gitlab": "GitLab mirror (deckplayhq-group/deckplay-hq)", "pi": "Raspberry Pi mirror and backup (%s)"
+                     % payload.get("pi_url")}
+            lines = ["Mirror DeckPlay from its canonical GitHub repository (bam5693/Deckplay-hq), as asked by %s."
+                     % payload.get("client")]
+            for name in ("gitlab", "pi"):
+                olds = expected.get(name)
+                if olds:
+                    new = sum(1 for o in olds.values() if o == "0" * 40)
+                    lines.append("%s: %d branch/tag update(s): %d new, %d fast-forward. Examples: %s." % (
+                        names[name], len(olds), new, len(olds) - new, ", ".join(sorted(olds)[:4])))
+            lines += ["Only new refs and fast-forwards, exactly to the GitHub commits fetched fresh at run time. Never a "
+                      "deletion, never a forced update; refs that differ from GitHub are left alone for you to decide.",
+                      "Refused if GitHub or a mirror changed since this was prepared. Each mirror is all-or-nothing; "
+                      "CI is skipped on GitLab.", expires]
+            return lines
+        if payload.get("action") == "mirror_destination":
+            return ["Register the Raspberry Pi as DeckPlay's local mirror and backup destination: %s" % payload.get("url"),
+                    "Enter a Forgejo access token for that repository only (repository read and write). The phone binds it "
+                    "to your passkey approval; only the installer stores it and no AI can read it.",
+                    "This approval does not push anything; each mirror sync is approved separately.", expires]
         if payload.get("action") == "local_ai_contain":
             return ["Limit the local AI service (Ollama, stynpilot-local-ollama) on this computer, as asked by %s."
                     % payload.get("client"),

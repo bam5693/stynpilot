@@ -127,6 +127,10 @@ class ApprovalFlow:
             required = "batch_requires_passkey"
         if payload.get("action") == "deckplay_publish":
             required = "deckplay_publication_requires_passkey"
+        if payload.get("action") == "repository_mirror_sync":
+            required = "mirror_requires_passkey"
+        if payload.get("action") == "mirror_destination":
+            required = "repository_credential_requires_passkey"
         if payload.get("action") in ("local_ai_contain", "local_ai_contain_rollback"):
             required = "local_ai_containment_requires_passkey"
         with self._lock:
@@ -137,7 +141,8 @@ class ApprovalFlow:
                                  "challenges": {"approve": approve, "deny": deny},
                                  "used": False, "attempts": 0, "expires": self.clock() + VIEW_LIFETIME}
         return {"passkey_required": bool(required), "repository_credential": payload.get("action") in gitlab_service.SECRET_ACTIONS,
-                "credential_provider": "gitlab" if payload.get("action") == gitlab_service.INSTALL else "github",
+                "credential_provider": {gitlab_service.INSTALL: "gitlab", "mirror_destination": "forgejo"}.get(
+                    payload.get("action"), "github"),
                 "passkey": passkey, "status_url": "/approve/status/" + request_id, "view": view, "csrf": csrf, "request_id": request_id, "kind": payload.get("kind", "install"),
                 "summary": list(approve["summary"]), "summary_sha256": approve["summary_sha256"],
                 "fingerprint": request_id[:12], "choices": ["approve", "deny"],
@@ -186,11 +191,10 @@ class ApprovalFlow:
         challenge = item["challenges"][decision]["challenge"]
         kwargs = {}
         if payload.get("action") in gitlab_service.SECRET_ACTIONS and decision == "approve":
-            from .broker.repo_push import credential_digest
+            from .broker.mirror import credential_validator
             from .repo_git import WorkspaceError
             try:
-                validate = gitlab_service.digest if payload.get("action") == gitlab_service.INSTALL else credential_digest
-                kwargs["credential_sha256"] = validate(credential)
+                kwargs["credential_sha256"] = credential_validator(payload.get("action"))(credential)
             except WorkspaceError as error:
                 raise ApprovalError(error.code) from None
         elif credential is not None:

@@ -26,7 +26,7 @@ MAX_MANIFEST = 64 << 10
 # service fence), installs/upgrades/releases (their own approval flows), passkey changes, and batches themselves.
 STEP_ACTIONS = frozenset({"repo_push", "repository_authorize", "repository_revoke", "repository_suspend",
                           "repository_resume", repository_auth.SHARE, "lab_enroll", "workspace_access", "enroll",
-                          "unenroll", "setup", "deckplay_publish"})
+                          "unenroll", "setup", "deckplay_publish", "repository_mirror_sync"})
 KEYS = frozenset({"kind", "action", "name", "owner", "device", "expires_at", "operations", "supersedes"})
 # Dev40: catalog software installs may also be grouped, but never mixed with runner steps (an install holds the
 # installer's operation lock for its whole change, with its own backup and rollback). AI-named ("generic") packages

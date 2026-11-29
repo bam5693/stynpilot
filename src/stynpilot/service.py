@@ -447,7 +447,12 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
         router = run.router_for_paired_device(tokens=tokens, grants=grants, read_health=health.snapshot,
                                               read_service_status=service_status.read_service_status,
                                               read_inventory=inventory.snapshot)
-        propose = dict(clients=EnrolledClients([dict(c) for c in config.enrolled_clients], revocations=revocations),
+        def end_client_shares(client):
+            # Permanently end every archive share a client made or received (on revocation / before reinstatement).
+            broker.runner("repository_archive_end_client_shares", {"client": client})
+
+        propose = dict(clients=EnrolledClients([dict(c) for c in config.enrolled_clients], revocations=revocations,
+                                               end_shares=end_client_shares),
                        store=store, ledger=BrokerLedger(config.broker_socket),
                        resolve_apt=resolve_apt or apt.resolve,
                        analyze_apt=apt.analyze, installed_apt=apt.installed_versions, search_apt=apt.search,
@@ -475,6 +480,7 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
                     diagnostics=Diagnostics(), system=SystemStatus(backup_dir=config.state_dir / "backups", vault=service.vault),
                     vault=service.vault, broker=broker)
         from . import archive_store, repo_archive
+
         def private_archive_read(client, access, source, **shared):
             # shared = {"archive": manifest_sha256, "owner": capturing client} for another client's archive; the
             # installer then requires an owner-approved share AND the owner's own active read grant.
@@ -485,7 +491,7 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
                 return False
 
         archives = archive_store.Store(state / "repository-archives", private_read=private_archive_read,
-                                       revoked_clients=revocations.revoked)
+                                       revoked_clients=revocations.revoked, end_shares=end_client_shares)
         try:
             archives.reconcile()
         except (OSError, repo_archive.ArchiveError) as error:

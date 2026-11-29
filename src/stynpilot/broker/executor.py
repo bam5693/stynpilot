@@ -1077,7 +1077,7 @@ class Executor:
             return self._archive_call(call, args)
         if call in {"repository_target", "repository_grants", "repository_connect", "repository_probe",
                     "repository_archive_read", "gitlab_service_status", "repository_archive_shares",
-                    "repository_archive_unshare"}:
+                    "repository_archive_unshare", "repository_archive_end_client_shares"}:
             return self._repository_call(call, args)
         if self.jobs is None:
             raise ExecutionDenied("runner_not_available")
@@ -1122,6 +1122,7 @@ class Executor:
                    "repository_archive_read": (self.repositories.archive_read, ("client", "repository", "profile", "source")),
                    "repository_archive_shares": (self.repositories.shares_of, ("client",)),
                    "repository_archive_unshare": (self.repositories.unshare, ("client", "archive", "recipient")),
+                   "repository_archive_end_client_shares": (self.repositories.end_client_shares, ("client",)),
                    "repository_connect": (self.repositories.connect, ("request_id", "poll"))}
         method, keys = methods[call]
         if call == "repository_archive_read" and set(args) == set(keys) | {"archive", "owner"}:

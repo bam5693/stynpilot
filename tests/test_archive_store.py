@@ -136,8 +136,13 @@ class StoreTests(unittest.TestCase):
                 return share == {}
             return client in shared and share == {"archive": binding["manifest_sha256"], "owner": "scope.chatgpt"}
 
-        revoked = set()
-        store = archive_store.Store(self.store.path, private_read=authorizer, revoked_clients=lambda: frozenset(revoked))
+        revoked, ended = set(), []
+
+        def end_shares(client):             # stands in for the installer: permanently ends that client's shares
+            ended.append(client)
+            shared.clear()
+        store = archive_store.Store(self.store.path, private_read=authorizer, revoked_clients=lambda: frozenset(revoked),
+                                    end_shares=end_shares)
         adopted = store.adopt_stream(BytesIO(encoded), client="scope.chatgpt", repository_access=access, **binding)
         archive_id = adopted["archive_id"]
         # without the owner-side revocation source a shared archive is never shown (fail closed)
@@ -172,9 +177,24 @@ class StoreTests(unittest.TestCase):
         with patch.object(store, "private_read", side_effect=lambda c, a, o, **sh: next(flips)):
             with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_read_authorization_changed"):
                 store.inspect(store.history, "scope.claude", archive_id, self.new)
-        revoked.add("scope.chatgpt")                     # owner revokes the SHARER client globally
+        # S1: the sharer is revoked while a read is in flight -> refused before any shared data is returned
+        def revoke_mid_read(client, *args):
+            result = store.history(client, *args)
+            revoked.add("scope.chatgpt")              # after the data was read, before it is returned
+            return result
+        with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_read_authorization_changed"):
+            store.inspect(revoke_mid_read, "scope.claude", archive_id, self.new)
+        self.assertEqual(ended, ["scope.chatgpt"])                    # ended for good, not just hidden
         self.assertEqual(store.list("scope.claude")["archives"], [])
-        revoked.clear()
+        revoked.clear()                                               # owner reinstates the sharer
+        self.assertEqual(store.list("scope.claude")["archives"], [])  # the ended share does not come back
+        # an unreadable revocation source fails closed
+        shared.add("scope.claude")
+
+        def unreadable():
+            raise RuntimeError("client_state_unreadable")
+        broken = archive_store.Store(self.store.path, private_read=authorizer, revoked_clients=unreadable)
+        self.assertEqual(broken.list("scope.claude")["archives"], [])
         self.assertEqual(len(store.list("scope.claude")["archives"]), 1)
         shared.clear()
         self.assertEqual(store.list("scope.claude")["archives"], [])
@@ -183,6 +203,20 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.list("scope.chatgpt")["archives"], [adopted])
         # a store without the installer check (the root helper) never shows shared archives
         self.assertEqual(archive_store.Store(self.store.path).list("scope.claude")["archives"], [])
+
+    def test_a_damaged_foreign_private_archive_does_not_break_another_clients_list(self):
+        raw = (self.archive / "manifest.json").read_bytes()
+        encoded = len(raw).to_bytes(4, "big") + raw + (self.archive / "source.bundle").read_bytes()
+        binding = {key: value for key, value in self.binding.items() if key != "clients"}
+        access = {"repository": "project", "authorization_profile": "e" * 64}
+        store = archive_store.Store(self.store.path, private_read=lambda *a, **k: True, revoked_clients=frozenset)
+        adopted = store.adopt_stream(BytesIO(encoded), client="scope.chatgpt", repository_access=access, **binding)
+        manifest = self.store.path / adopted["archive_id"] / "archive" / "manifest.json"
+        manifest.chmod(0o600)
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        self.assertEqual(store.list("scope.claude")["archives"], [])              # skipped, nothing disclosed
+        with self.assertRaisesRegex(repo_archive.ArchiveError, "archive_binding_invalid"):
+            store.list("scope.chatgpt")                                           # the owner still sees the damage
 
     def test_public_archive_cannot_be_shared(self):
         adopted = self.store.adopt(self.archive, **self.binding)

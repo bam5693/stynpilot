@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import logging
 import threading
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from .. import archive_publication, repo_archive, vault
 
 PROPOSE_SCOPE = "workspace.propose"
 REVIEW_SCOPE = "workspace.review"
+_LOG = logging.getLogger(__name__)
 UNIDENTIFIED_CLIENT = "unidentified-client"
 KINDS = ("chatgpt", "claude", "local")
 _CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
@@ -164,7 +166,7 @@ class EnrolledClients:
     live only in memory (tests).
     """
 
-    def __init__(self, clients, *, revocations=None):
+    def __init__(self, clients, *, revocations=None, end_shares=None):
         if type(clients) is not list or not 1 <= len(clients) <= 8:
             raise ValueError("One to eight enrolled AI clients required")
         self._clients, names = {}, set()
@@ -179,6 +181,8 @@ class EnrolledClients:
             self._clients[item["client_id"]] = dict(item)
             names.add(item["name"])
         self._memory, self._lock, self.revocations = set(), threading.Lock(), revocations
+        # end_shares(client_id): permanently end the archive shares a client made or received (installer call).
+        self.end_shares = end_shares
 
     def _revoked(self):
         if self.revocations is not None:
@@ -192,8 +196,20 @@ class EnrolledClients:
         else:
             with self._lock:
                 self._memory.add(client_id)
+        if self.end_shares is not None:
+            try:
+                self.end_shares(client_id)
+            except Exception:              # the revocation stands; shares stay hidden and reinstatement retries this
+                _LOG.warning("archive shares of a revoked client could not be ended yet")
 
     def reinstate(self, client_id):
+        # A reinstated client starts with no archive shares: any it made or received while trusted are ended first,
+        # and if that cannot be confirmed the client stays revoked (fail closed).
+        if self.end_shares is not None:
+            try:
+                self.end_shares(client_id)
+            except Exception:
+                raise ClientDenied("client_shares_not_ended") from None
         if self.revocations is not None:
             self.revocations.set_revoked(client_id, False)
         else:

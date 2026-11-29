@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import tempfile
+import logging
 import threading
 
 from . import repo_archive as git, redact, safefs, vault
@@ -29,6 +30,8 @@ _CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _PENDING = re.compile(r"\.pending-[a-z0-9_]{8}\Z")
 _PROTECTED_LOCATIONS = tuple(tuple(path.lower().split("/")) for path in safefs.HOME_DENY) + ((".git",),)
 _DECKPLAY_SOURCE = {"provider": "github", "url": "https://github.com/bam5693/Deckplay-hq.git"}
+
+_LOG = logging.getLogger(__name__)
 
 
 def _check_repository_access(value):
@@ -98,10 +101,11 @@ def _page(items, offset, limit):
 class Store:
     """The only writer is the owner adoption command. MCP can inspect grants only."""
 
-    def __init__(self, path, *, private_read=None, revoked_clients=None):
+    def __init__(self, path, *, private_read=None, revoked_clients=None, end_shares=None):
         self.private_read = private_read
-        # Owner-side global AI-client revocations (callable -> set of client IDs). A revoked sharer's shares end at once.
-        self.revoked_clients = revoked_clients
+        # Owner-side global AI-client revocations (callable -> set of client IDs) and the installer call that
+        # permanently ends a client's shares. A share whose sharer is revoked is ended, not merely hidden.
+        self.revoked_clients, self.end_shares = revoked_clients, end_shares
         self.path = Path(path).absolute()
         self._slots = threading.BoundedSemaphore(2)
         self._private_checks = threading.local()
@@ -243,6 +247,7 @@ class Store:
             self._private_checks.scopes = []
             result = method(client, *args)
             if any(not self.private_read(client, access, source, **shared)
+                   or (shared and self._sharer_revoked(shared["owner"]))
                    for access, source, shared in self._private_checks.scopes):
                 raise git.ArchiveError("archive_read_authorization_changed")
             return result
@@ -263,7 +268,7 @@ class Store:
                 # installer re-checks on every inspection. Checkout and export stay with the capturing client.
                 if owner_only or type(row["private_client"]) is not str:
                     return None
-                if self.revoked_clients is None or row["private_client"] in self.revoked_clients():
+                if self._sharer_revoked(row["private_client"]):
                     return None
                 shared = {"archive": row["manifest_sha256"], "owner": row["private_client"]}
         elif type(row.get("clients")) is not list or client not in row["clients"]:
@@ -272,6 +277,9 @@ class Store:
         raw = vault._read_private(manifest, git.MAX_MANIFEST)
         digest = hashlib.sha256(raw).hexdigest()
         if digest != row.get("manifest_sha256") or digest[:32] != entry.name:
+            if shared:          # someone else's damaged archive is not this client's problem, nor its business
+                _LOG.warning("skipped an unreadable archive while listing for another client")
+                return None
             raise git.ArchiveError("archive_binding_invalid")
         receipt = _receipt_data(raw)
         if "repository_access" in row:
@@ -292,6 +300,21 @@ class Store:
             return {"archives": [{"archive_id": entry.name, **_public(row),
                                   **({"shared_by": row["shared_by"], "read_only": True} if "shared_by" in row else {})}
                                  for entry in self._inventory() if (row := self._visible(entry, client)) is not None]}
+
+    def _sharer_revoked(self, sharer):
+        """True (refuse) when the sharer is globally revoked or revocations cannot be read; ends its shares for good."""
+        try:
+            if self.revoked_clients is None or sharer in self.revoked_clients():
+                raise LookupError
+            return False
+        except Exception:
+            if self.end_shares is not None and self.revoked_clients is not None:
+                try:
+                    if sharer in self.revoked_clients():
+                        self.end_shares(sharer)
+                except Exception:
+                    pass
+            return True
 
     def share_binding(self, client, archive_id):
         """For a sharing request: the exact manifest and repository of a private archive THIS client captured."""

@@ -379,6 +379,7 @@ class Store:
             elif action == "repository_revoke":
                 for key in [key for key, row in grants.items() if row["repository"] == repository and row["client"] == client]:
                     del grants[key]
+                self._drop_shares(lambda row: row["sharer"] == client and row["repository"] == repository)
             else:
                 self._enabled(state)
                 for key in [key for key, row in grants.items() if row["expires"] <= now
@@ -515,8 +516,9 @@ class Store:
                     if (type(row) is not dict or row.get("sharer") != owner or row.get("repository") != repository
                             or row.get("expires", 0) <= int(self.clock())):
                         return {"allowed": False}
-                    reader = owner
-                _, _, target = self._grant(state, reader, repository, "read")
+                    _, _, target = self._grant(state, owner, repository, "read", request_id=row["grant"])
+                else:
+                    _, _, target = self._grant(state, reader, repository, "read")
                 return {"allowed": (profile == self.describe(repository)["authorization_profile"]
                                     and source == {"provider": target["provider"], "url": target["origin"]})}
         except AuthorizationError:
@@ -537,7 +539,8 @@ class Store:
                 raise AuthorizationError("repository_state_untrusted")
             for recipient, row in rows.items():
                 if (not _valid(_CLIENT, recipient) or type(row) is not dict
-                        or set(row) != {"sharer", "repository", "expires", "request"}
+                        or set(row) != {"sharer", "repository", "expires", "request", "grant"}
+                        or not _valid(_REQUEST, row["grant"])
                         or not _valid(_CLIENT, row["sharer"]) or row["sharer"] == recipient
                         or type(row["expires"]) is not int or not _valid(_REQUEST, row["request"])):
                     raise AuthorizationError("repository_state_untrusted")
@@ -567,16 +570,37 @@ class Store:
         if not _valid(_REQUEST, rid):
             raise AuthorizationError("repository_grant_invalid")
         with self._state() as state:
-            _, grant, _ = self._grant(state, sharer, repository, "read")
+            grant_id, grant, _ = self._grant(state, sharer, repository, "read")
             shares = self._shares()
             if sum(len(rows) for rows in shares.values()) >= MAX_SHARES and recipient not in shares.get(archive, {}):
                 raise AuthorizationError("repository_grant_limit")
             expires = min(int(self.clock()) + 86400 * days, grant["expires"])
             shares.setdefault(archive, {})[recipient] = {"sharer": sharer, "repository": repository,
-                                                         "expires": expires, "request": rid}
+                                                         "expires": expires, "request": rid, "grant": grant_id}
             self._save_shares(shares)
             return {"ok": True, "action": SHARE, "repository": repository, "recipient": recipient,
                     "expires": expires, "state": "done"}
+
+    def _drop_shares(self, doomed):
+        """Caller holds the state lock. Permanently delete matching shares; never just hide them."""
+        shares, changed = self._shares(), False
+        for archive in list(shares):
+            for recipient in [r for r, row in shares[archive].items() if doomed({**row, "recipient": r})]:
+                del shares[archive][recipient]
+                changed = True
+            if not shares[archive]:
+                del shares[archive]
+        if changed or (self.root / SHARE_FILE).exists():
+            self._save_shares(shares)
+        return changed
+
+    def end_client_shares(self, client):
+        """Owner-side, on global AI-client revocation or before reinstatement: end every share it made or received,
+        so reinstating a client never brings an ended share back."""
+        if not _valid(_CLIENT, client):
+            raise AuthorizationError("repository_grant_invalid")
+        with self._state():
+            return {"ok": True, "ended": self._drop_shares(lambda row: client in (row["sharer"], row["recipient"]))}
 
     def unshare(self, client, archive, recipient):
         """GREEN: the sharer or the recipient may end a share at any time (it only removes access)."""

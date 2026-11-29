@@ -677,6 +677,15 @@ class PasskeyAdministration(unittest.TestCase, Enrolling):
         self.assertTrue(self.executor.runner_call("repository_archive_unshare", {"client": "claude-connector",
                         "archive": payload["manifest_sha256"], "recipient": "claude-connector"})["removed"])
         self.assertFalse(read())
+        self.denied("repository_grant_decision_unavailable", self.executor.challenge, payload,
+                    "approve")                                                   # one approval runs once
+        fresh = {**payload, "days": 6}
+        challenge = self.executor.challenge(fresh, "approve")["challenge"]
+        self.executor.runner_admin(fresh, proof_for(phone, fresh, challenge), challenge)
+        self.assertTrue(read())
+        self.assertTrue(self.executor.runner_call("repository_archive_end_client_shares",
+                                                  {"client": "chatgpt-connector"})["ended"])
+        self.assertFalse(read())
         self.denied("repository_grant_invalid", self.executor.runner_call, "repository_archive_read",
                     {"client": "claude-connector", "repository": "fixture", "profile": profile, "source": source,
                      "archive": payload["manifest_sha256"]})                          # half a share binding is malformed

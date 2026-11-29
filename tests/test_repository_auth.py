@@ -258,7 +258,15 @@ SHARE_REQUEST = "e" * 64
 class ArchiveShareTests(unittest.TestCase):
     """Owner-approved read-only sharing of one archive: bounded by the sharer's own live grant."""
     setUp, reopen = RepositoryAuthTests.setUp, RepositoryAuthTests.reopen
-    grant, connect = RepositoryAuthTests.grant, RepositoryAuthTests.connect
+    grant = RepositoryAuthTests.grant
+
+    def connect(self, rid=REQUEST):
+        self.provider.ready = False
+        self.store.apply("repository_authorize", "chatgpt", "fixture", ["read"], 1, rid)
+        self.store.connect(rid, False)
+        self.now += 6
+        self.provider.ready = True
+        self.assertEqual(self.store.connect(rid, True), {"state": "connected"})
 
     def read(self, client, owner="chatgpt", archive=MANIFEST):
         source = {"provider": "gitlab", "url": TARGET["origin"]}
@@ -292,6 +300,49 @@ class ArchiveShareTests(unittest.TestCase):
         self.assertTrue(self.read("claude"))
         self.store.apply("repository_revoke", "chatgpt", "fixture", [], 0, REQUEST)
         self.assertFalse(self.read("claude"))
+        self.assertEqual(self.store.shares_of("claude"), {"shares": []})          # deleted, not just hidden
+
+    def test_revoked_share_never_comes_back_with_a_fresh_grant(self):
+        """Dev38 review B1: a share belongs to the sharer's exact originating grant."""
+        self.connect()
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 7, SHARE_REQUEST)
+        self.store.apply("repository_revoke", "chatgpt", "fixture", [], 0, REQUEST)
+        self.connect("1" * 64)                                                    # owner grants the sharer again
+        self.assertTrue(self.read("chatgpt", owner="chatgpt"))                    # its own access is back
+        self.assertFalse(self.read("claude"))                                     # the old share is not
+        self.assertEqual(self.store.shares_of("chatgpt"), {"shares": []})
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 7, SHARE_REQUEST)   # only a new approval restores it
+        self.assertTrue(self.read("claude"))
+
+    def test_share_dies_with_its_grant_even_without_a_revoke(self):
+        # e.g. intake credential rotation or re-authorization replaces the grant row under a new request ID
+        self.connect()
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 7, SHARE_REQUEST)
+        path = self.root / "repository-authorization" / "grants.json"
+        state = json.loads(path.read_text())
+        state["grants"]["9" * 64] = state["grants"].pop(REQUEST)
+        path.write_text(json.dumps(state))
+        self.assertTrue(self.read("chatgpt", owner="chatgpt"))
+        self.assertFalse(self.read("claude"))
+
+    def test_suspend_is_temporary_but_client_revocation_ends_shares_for_good(self):
+        self.connect()
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 7, SHARE_REQUEST)
+        self.store.share("chatgpt", "local-worker", "fixture", MANIFEST, 7, SHARE_REQUEST)
+        self.store.apply("repository_suspend", "chatgpt", "", [], 0, REQUEST)
+        self.assertFalse(self.read("claude"))
+        self.store.apply("repository_resume", "chatgpt", "", [], 0, REQUEST)
+        self.assertTrue(self.read("claude"))                                      # suspend/resume only pauses
+        self.assertTrue(self.store.end_client_shares("claude")["ended"])           # recipient revoked globally
+        self.assertFalse(self.read("claude"))
+        self.assertTrue(self.read("local-worker"))
+        self.assertTrue(self.store.end_client_shares("chatgpt")["ended"])          # sharer revoked globally
+        self.assertFalse(self.read("local-worker"))
+        self.assertFalse(self.store.end_client_shares("chatgpt")["ended"])
+        self.store = self.reopen()
+        self.assertEqual(self.store.shares_of("chatgpt"), {"shares": []})         # survives restart
+        with self.assertRaises(auth.AuthorizationError):
+            self.store.end_client_shares("bad client!")
 
     def test_share_expires_and_either_peer_can_end_it(self):
         self.connect()
@@ -336,6 +387,15 @@ class ArchiveShareTests(unittest.TestCase):
         with self.assertRaisesRegex(auth.AuthorizationError, "repository_state_untrusted"):
             self.store.shares_of("chatgpt")
 
+    def test_a_share_row_without_its_grant_binding_is_distrusted(self):
+        self.connect()
+        self.store.share("chatgpt", "claude", "fixture", MANIFEST, 7, SHARE_REQUEST)
+        path = self.root / "repository-authorization" / auth.SHARE_FILE
+        data = json.loads(path.read_text())
+        del data["shares"][MANIFEST]["claude"]["grant"]                          # e.g. a hand-edited or older row
+        path.write_text(json.dumps(data))
+        self.assertFalse(self.read("claude"))
+
     def test_shares_are_never_in_root_backups(self):
         self.connect()
         self.store.share("chatgpt", "claude", "fixture", MANIFEST, 1, SHARE_REQUEST)
@@ -352,3 +412,36 @@ class ArchiveShareTests(unittest.TestCase):
         self.connect()
         self.assertTrue(self.read("chatgpt", owner="chatgpt"))
         self.assertTrue(self.read("chatgpt", owner=None, archive=None))
+
+
+class ClientRevocationEndsShares(unittest.TestCase):
+    """Global AI-client revocation ends that client's archive shares; reinstatement never revives them."""
+
+    def clients(self, end_shares):
+        from stynpilot.server.clients import EnrolledClients
+        return EnrolledClients([{"client_id": "chatgpt-connector", "name": "chatgpt", "kind": "chatgpt"},
+                                {"client_id": "claude-connector", "name": "claude", "kind": "claude"}],
+                               end_shares=end_shares)
+
+    def test_revoke_and_reinstate_both_end_shares_and_reinstate_fails_closed(self):
+        from stynpilot.server.clients import ClientDenied
+        calls = []
+        registry = self.clients(calls.append)
+        registry.revoke("chatgpt-connector")
+        self.assertEqual(calls, ["chatgpt-connector"])
+        self.assertFalse(registry.active("chatgpt-connector"))
+        registry.reinstate("chatgpt-connector")
+        self.assertEqual(calls, ["chatgpt-connector"] * 2)
+        self.assertTrue(registry.active("chatgpt-connector"))
+
+        def broken(client):
+            raise RuntimeError("installer unavailable")
+        registry = self.clients(broken)
+        registry.revoke("claude-connector")                       # the revocation itself always stands
+        self.assertFalse(registry.active("claude-connector"))
+        with self.assertRaises(ClientDenied) as caught:
+            registry.reinstate("claude-connector")
+        self.assertEqual(caught.exception.code, "client_shares_not_ended")
+        self.assertFalse(registry.active("claude-connector"))       # stays revoked until shares are confirmed ended
+        self.assertIsNone(registry.active_id("claude"))
+        self.assertEqual(registry.active_id("claude", include_revoked=True), "claude-connector")

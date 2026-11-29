@@ -909,6 +909,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                     expected[name] = chosen
             if not expected:
                 raise RequestError("mirror_already_in_sync")
+            if sum(len(v) for v in expected.values()) > 64:
+                raise RequestError("mirror_sync_too_large_choose_refs")   # every update is listed for the owner
             wanted = set().union(*expected.values())
             expires = now() + timedelta(minutes=30)
             payload = {"kind": "runner", "action": "repository_mirror_sync", "name": "deckplay-hq", "owner": owner,
@@ -916,6 +918,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                        "refs": {r: o for r, o in planned["source"].items() if r in wanted}, "expected": expected,
                        "generation": planned["generation"] if "gitlab" in expected else None,
                        "pi_url": planned["pi_url"] if "pi" in expected else None,
+                       "pi_generation": planned.get("pi_generation") if "pi" in expected else None,
                        "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="deckplay-mirror-sync", device=device_id, owner=owner,

@@ -79,6 +79,68 @@ class MirrorTests(unittest.TestCase):
             repo_mirror.sync(self.urls, {}, planned["source"], {"gitlab": planned["destinations"]["gitlab"]["updates"]})
         self.assertNotIn("refs/heads/test/staging", self.heads("gitlab"))   # atomic: nothing else was pushed
 
+    def _answer_with_failing_readback(self, failure, expected_keys=("gitlab",)):
+        from stynpilot.broker import mirror
+        planned = repo_mirror.plan(self.urls, {})
+        expected = {k: planned["destinations"][k]["updates"] for k in expected_keys}
+        original = repo_mirror.Git.advertised
+        calls = {"n": 0}
+
+        def advertised(git, url):
+            if url == self.urls["gitlab"]:
+                calls["n"] += 1
+                if calls["n"] == 2:                    # the read-back right after a successful push
+                    raise failure
+            return original(git, url)
+        with patch.object(repo_mirror.Git, "advertised", advertised):
+            out = repo_mirror.answer({"mode": "sync", "refs": planned["source"], "expected": expected},
+                                     self.urls, {})
+        return out, mirror.outcome(out, expected)
+
+    def test_a_failed_read_back_after_a_real_push_is_never_retryable(self):
+        from stynpilot.broker import batch
+        for failure in (MirrorError("mirror_remote_listing_invalid"), MirrorError("mirror_too_many_refs"),
+                        OSError("injected"), ValueError("injected")):
+            with self.subTest(failure=failure):
+                for name in ("gitlab", "pi"):
+                    self.git(None, "init", "-q", "--bare", "--template=", "--", self.urls[name] + ".tmp")
+                    import shutil
+                    shutil.rmtree(self.urls[name])
+                    Path(self.urls[name] + ".tmp").rename(self.urls[name])
+                    self.git(Path(self.urls[name]), "config", "receive.advertisePushOptions", "true")
+                out, result = self._answer_with_failing_readback(failure)
+                self.assertEqual(self.heads("gitlab")["refs/heads/main"], self.base)      # the push really happened
+                self.assertEqual(out["pushes_started"], ["gitlab"])
+                self.assertIsNone(result["changed_anything"], result)
+                self.assertEqual(batch.classify(result), "unverified")
+
+    def test_partial_success_keeps_the_first_mirrors_evidence(self):
+        from stynpilot.broker import mirror
+        planned = repo_mirror.plan(self.urls, {})
+        expected = {k: planned["destinations"][k]["updates"] for k in ("gitlab", "pi")}
+        self.git(self.work, "push", "-q", self.urls["pi"], "main:refs/heads/test/staging")   # pi changed meanwhile
+        self.commit("pi-only")
+        self.git(self.work, "push", "-q", "-f", self.urls["pi"], "main:refs/heads/main")
+        out = repo_mirror.answer({"mode": "sync", "refs": planned["source"], "expected": expected}, self.urls, {})
+        result = mirror.outcome(out, expected)
+        self.assertEqual((out["error"], out["destinations"], out["pushes_started"]),
+                         ("mirror_destination_changed", {"gitlab": "pushed"}, ["gitlab"]))
+        self.assertEqual((result["destinations"], result["changed_anything"]), ("gitlab:pushed", True))
+
+    def test_refusal_before_any_push_stays_safely_retryable(self):
+        from stynpilot.broker import batch, mirror
+        planned = repo_mirror.plan(self.urls, {})
+        expected = {"gitlab": planned["destinations"]["gitlab"]["updates"]}
+        self.commit("moved")
+        self.git(self.work, "push", "-q", self.urls["github"], "main")
+        out = repo_mirror.answer({"mode": "sync", "refs": planned["source"], "expected": expected}, self.urls, {})
+        result = mirror.outcome(out, expected)
+        self.assertEqual((out["pushes_started"], result["changed_anything"]), ([], False))
+        self.assertEqual(batch.classify(result), "failed")
+        for broken in (None, {}, {"ok": False}, {**out, "pushes_started": "gitlab"}, {**out, "unverified": True},
+                       {"ok": False, "pushes_started": [], "destinations": {"gitlab": "pushed"}}):
+            self.assertIsNone(mirror.outcome(broken, expected)["changed_anything"], broken)
+
     def test_rejects_malformed_requests_and_destinations(self):
         for refs, expected in (({}, {"gitlab": {}}), ({"refs/heads/main": ZERO}, {"gitlab": {}}),
                                ({"refs/heads/../x": "a" * 40}, {"gitlab": {}}),
@@ -133,7 +195,7 @@ class InstallerMirrorTests(unittest.TestCase):
                 return {"ok": True, "source": {"refs/heads/main": "a" * 40},
                         "destinations": {"gitlab": {"updates": {"refs/heads/main": ZERO}, "in_sync": 0,
                                                     "diverged": [], "destination_only": 0}}}
-            return {"ok": True, "destinations": {"gitlab": "pushed"}}
+            return {"ok": True, "pushes_started": ["gitlab"], "destinations": {"gitlab": "pushed"}}
         p = patch("stynpilot.broker.repo_push.Transport.mirror", mirror)
         p.start()
         self.addCleanup(p.stop)
@@ -144,7 +206,7 @@ class InstallerMirrorTests(unittest.TestCase):
         return {"kind": "runner", "action": "repository_mirror_sync", "name": "deckplay-hq", "owner": "owner",
                 "device": "dtdev_SYNTHETIC900", "client": "assistant", "repository": "deckplay-hq",
                 "refs": {"refs/heads/main": "a" * 40}, "expected": {"gitlab": {"refs/heads/main": ZERO}},
-                "generation": "9" * 64, "pi_url": None, "expires_at": expires, **change}
+                "generation": "9" * 64, "pi_url": None, "pi_generation": None, "expires_at": expires, **change}
 
     def approve(self, payload, passkey=True):
         import os
@@ -171,6 +233,7 @@ class InstallerMirrorTests(unittest.TestCase):
         answer = self.approve(self.payload())
         self.assertTrue(answer["result"]["ok"], answer)
         self.assertIn("never a forced update", " ".join(answer["summary"]))
+        self.assertIn("  new refs/heads/main: (none) -> aaaaaaaaaaaa", answer["summary"])
         request, files = self.calls[-1]
         self.assertEqual((request["mode"], request["expected"]), ("sync", {"gitlab": {"refs/heads/main": ZERO}}))
         self.assertEqual(set(files), {"github", "gitlab"})
@@ -196,16 +259,82 @@ class InstallerMirrorTests(unittest.TestCase):
                                                             "github_pat_" + "A" * 30)
             result = self.executor.repository_credential_install(payload, "{}", answer["challenge"]["challenge"], "c" * 40)
         self.assertTrue(result["ok"], result)
-        self.assertEqual(mirror.pi_url(self.root), url)
+        self.assertEqual(mirror.pi_record(self.root)["url"], url)
         planned = self.service.handle({"op": "runner", "call": "mirror_plan", "args": {"client": "assistant"}})
+        self.assertTrue(planned["ok"])
         self.assertEqual(self.calls[-1][0]["pi_url"], url)
         self.assertEqual(set(self.calls[-1][1]), {"github", "gitlab", "pi"})
-        self.assertTrue(planned["ok"])
+        self.assertEqual(planned["result"]["pi_generation"], mirror.pi_record(self.root)["generation"])
+
+    def test_an_unverified_mirror_step_stops_the_batch_for_good(self):
+        from datetime import datetime, timedelta, timezone
+        answers = [{"ok": False, "error": "mirror_remote_listing_invalid", "pushes_started": ["gitlab"],
+                    "destinations": {}}]
+        with patch("stynpilot.broker.repo_push.Transport.mirror", lambda t, request, files: answers[0]):
+            steps = [{k: v for k, v in self.payload(refs={"refs/heads/%s" % b: c * 40},
+                                                    expected={"gitlab": {"refs/heads/%s" % b: ZERO}}).items()
+                      if k != "expires_at"} for b, c in (("main", "a"), ("test/x", "b"))]
+
+            def batch(minutes):
+                expires = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return {"kind": "runner", "action": "batch", "name": "batch", "owner": "owner",
+                        "device": "dtdev_SYNTHETIC900", "expires_at": expires, "operations": steps, "supersedes": []}
+            first = self.approve(batch(20))
+            self.assertEqual([s["state"] for s in first["result"]["steps"]], ["unverified", "not_run"], first)
+            self.assertFalse(first["result"]["resumable"])
+            self.assertTrue(self.executor.needs_attention())                 # the owner is told first
+            self.assertEqual(self.approve(batch(25))["error"], "batch_decision_unavailable")
+            resolved = self.root / "attention-resolved"
+            resolved.mkdir(exist_ok=True)
+            for record in (self.root / "attention").glob("*.json"):           # owner checked the mirrors
+                record.rename(resolved / record.name)
+            self.assertEqual(self.approve(batch(26))["error"], "batch_step_outcome_unverified")   # never replayed
+
+    def test_pi_url_and_token_are_one_atomic_registration(self):
+        from stynpilot import vault
+        from stynpilot.broker import mirror
+        def capture(transport, request, files):
+            pairs.append((request.get("pi_url"), Path(files["pi"]).read_text().strip() if "pi" in files else None))
+            return {"ok": True, "source": {}, "destinations": {}}
+        pairs = []
+        old_url, new_url = "https://old.example.ts.net/o/deckplay-hq.git", "https://new.example.ts.net/o/deckplay-hq.git"
+        mirror.save_pi(self.root, old_url, "a" * 40)
+        first = mirror.pi_record(self.root)["generation"]
+        real_write = vault._write_atomic
+
+        def crash(state, name, data, mode=0o600):
+            if name == mirror.PI_REGISTRY:
+                raise OSError("power lost during the replacement")
+            return real_write(state, name, data, mode=mode)
+        with patch.object(vault, "_write_atomic", crash), self.assertRaises(OSError):
+            mirror.save_pi(self.root, new_url, "b" * 40)
+        with patch("stynpilot.broker.repo_push.Transport.mirror", capture):
+            self.assertTrue(self.service.handle({"op": "runner", "call": "mirror_plan",
+                                                 "args": {"client": "assistant"}})["ok"])
+            self.assertEqual(pairs[-1], (old_url, "a" * 40))              # the old pair, intact; never mixed
+            mirror.save_pi(self.root, new_url, "b" * 40)
+            self.service.handle({"op": "runner", "call": "mirror_plan", "args": {"client": "assistant"}})
+            self.assertEqual(pairs[-1], (new_url, "b" * 40))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.name.startswith("mirror-pi-")), [])
+        # same URL, new token -> new generation; an approval prepared for the old one is refused
+        mirror.save_pi(self.root, new_url, "c" * 40)
+        stale = self.payload(expected={"pi": {"refs/heads/main": ZERO}}, generation=None, pi_url=new_url,
+                             pi_generation=first)
+        self.assertEqual(self.service.handle({"op": "challenge", "payload": stale, "decision": "approve"})["error"],
+                         "mirror_destination_changed")
+        current = self.payload(expected={"pi": {"refs/heads/main": ZERO}}, generation=None, pi_url=new_url,
+                               pi_generation=mirror.pi_record(self.root)["generation"])
+        self.assertTrue(self.service.handle({"op": "challenge", "payload": current, "decision": "approve"})["ok"])
+        (self.root / mirror.PI_REGISTRY).write_text('{"url": "%s", "token": "%s"}' % (new_url, "d" * 40))
+        self.assertIsNone(mirror.pi_record(self.root))                   # an incomplete record fails closed
+        self.assertFalse(self.service.handle({"op": "challenge", "payload": current, "decision": "approve"})["ok"])
 
 
 class InstallerBoardEnrollmentTests(InstallerMirrorTests):
     test_plan_is_read_only_and_sync_needs_the_exact_passkey_approval = None
     test_pi_destination_registration_is_a_phone_typed_token = None
+    test_pi_url_and_token_are_one_atomic_registration = None
+    test_an_unverified_mirror_step_stops_the_batch_for_good = None
 
     def test_board_identity_needs_the_owners_passkey_for_exactly_that_identity(self):
         from datetime import datetime, timedelta, timezone

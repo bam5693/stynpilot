@@ -1378,9 +1378,14 @@ class Executor:
             if managed_activity.held(self.dir):
                 raise JobError("managed_activity_busy")
             try:
-                return mirror.run(payload, self.dir, self.repositories, Transport(self.dir))
-            except mirror.MirrorRefused as error:
+                result = mirror.run(payload, self.dir, self.repositories, Transport(self.dir))
+            except mirror.MirrorRefused as error:      # raised only before the sandbox started: nothing was pushed
                 return {"ok": False, "action": action, "stopped": error.code, "changed_anything": False}
+            if not result["ok"] and result["changed_anything"] is None:
+                self._attention(payload_hash(payload)[0], None, result["stopped"],
+                                "A mirror may have been updated. Compare the GitLab/Pi branches with GitHub before retrying.")
+                result["needs_owner_intervention"] = True
+            return result
         if action == "repo_push":
             from .. import repo_git
             from .repo_push import Transport

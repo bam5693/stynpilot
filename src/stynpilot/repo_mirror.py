@@ -37,9 +37,9 @@ USERNAMES = {"github": "x-access-token", "gitlab": "oauth2", "pi": "stynpilot-mi
 
 
 class MirrorError(Exception):
-    def __init__(self, code, done=None):
+    def __init__(self, code):
         super().__init__(code)
-        self.code, self.done = code, dict(done or {})
+        self.code = code
 
 
 def remotes(pi_url):
@@ -171,19 +171,28 @@ def _hook(folder, expected):
     return hooks
 
 
-def sync(urls, tokens, refs, expected):
+class Progress:
+    """What actually happened, independent of any error name (review B1). ``started`` gets a destination's name
+    BEFORE its push is dispatched; ``done`` gets it only after the read-back proved the exact outcome."""
+    def __init__(self):
+        self.started, self.done = [], {}
+
+    def report(self):
+        return {"pushes_started": list(self.started), "destinations": dict(self.done)}
+
+
+def sync(urls, tokens, refs, expected, progress=None):
     """Push the approved creations/fast-forwards to each approved destination, in order. Returns per destination
     ``pushed`` or ``already``; stops at the first refusal (earlier destinations stay done, which is safe)."""
+    progress = Progress() if progress is None else progress
     if not valid_refs(refs) or type(expected) is not dict or not expected or not set(expected) <= set(DESTINATIONS):
         raise MirrorError("mirror_request_invalid")
-    done = {}
-    try:
-        return _sync(urls, tokens, refs, expected, done)
-    except MirrorError as error:
-        raise MirrorError(error.code, done) from None
+    _sync(urls, tokens, refs, expected, progress)
+    return progress.done
 
 
-def _sync(urls, tokens, refs, expected, done):
+def _sync(urls, tokens, refs, expected, progress):
+    done = progress.done
     with tempfile.TemporaryDirectory(prefix="stynpilot-mirror-") as scratch:
         git = Git(scratch, urls, tokens)
         git.fetch_source(urls["github"], refs)
@@ -209,6 +218,7 @@ def _sync(urls, tokens, refs, expected, done):
             (Path(scratch) / name).mkdir()
             hooks = _hook(Path(scratch) / name, pending)
             options = ["--push-option=ci.skip"] if name == "gitlab" else []
+            progress.started.append(name)                         # from here this destination may have changed
             git("push", "--atomic", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", *options, "--",
                 urls[name], *["%s:%s" % (ref, ref) for ref in sorted(pending)], hooks=hooks)
             after = git.advertised(urls[name])
@@ -216,6 +226,23 @@ def _sync(urls, tokens, refs, expected, done):
                 raise MirrorError("mirror_push_outcome_unverified")
             done[name] = "pushed"
     return done
+
+
+def answer(request, urls, tokens):
+    """One sandbox answer. Every sync answer, success or not, carries ``pushes_started`` and the proven
+    ``destinations``; no error is ever reported without the real progress."""
+    progress = Progress()
+    try:
+        if request.get("mode") == "plan":
+            return {"ok": True, **plan(urls, tokens)}
+        if request.get("mode") == "sync":
+            sync(urls, tokens, request["refs"], request["expected"], progress)
+            return {"ok": True, **progress.report()}
+        raise MirrorError("mirror_request_invalid")
+    except MirrorError as error:
+        return {"ok": False, "error": error.code, **progress.report()}
+    except Exception:                                    # noqa: BLE001 - reported with the real progress, never guessed
+        return {"ok": False, "error": "mirror_failed", **progress.report()}
 
 
 def main():
@@ -229,15 +256,9 @@ def main():
             if path.exists():
                 tokens[name] = path.read_text("ascii").strip()
         urls = remotes(request.get("pi_url"))
-        if request.get("mode") == "plan":
-            out = {"ok": True, **plan(urls, tokens)}
-        elif request.get("mode") == "sync":
-            out = {"ok": True, "destinations": sync(urls, tokens, request["refs"], request["expected"])}
-        else:
-            raise MirrorError("mirror_request_invalid")
-    except MirrorError as error:
-        out = {"ok": False, "error": error.code, "destinations": error.done}
-    except (KeyError, ValueError, TypeError, OSError, UnicodeError):
-        out = {"ok": False, "error": "mirror_request_invalid"}
+    except (MirrorError, KeyError, ValueError, TypeError, OSError, UnicodeError, AttributeError):
+        out = {"ok": False, "error": "mirror_request_invalid", "pushes_started": [], "destinations": {}}
+    else:
+        out = answer(request, urls, tokens)
     sys.stdout.write(json.dumps(out, sort_keys=True) + "\n")
     return 0

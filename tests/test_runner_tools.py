@@ -493,7 +493,7 @@ class RunnerToolTests(unittest.TestCase):
                 "destinations": {"gitlab": {"updates": {"refs/heads/main": "d" * 40, "refs/heads/test/x": "0" * 40},
                                             "diverged": ["refs/heads/old"]},
                                  "pi": {"updates": {"refs/heads/test/x": "0" * 40}, "diverged": []}},
-                "generation": "9" * 64, "pi_url": "https://pi.example.ts.net/o/deckplay-hq.git"}
+                "generation": "9" * 64, "pi_url": "https://pi.example.ts.net/o/deckplay-hq.git", "pi_generation": "7" * 64}
         self.broker.runner = (lambda original: lambda call, args=None: (
             dict(plan) if call == "mirror_plan" else original(call, args)))(self.broker.runner)
 
@@ -509,7 +509,8 @@ class RunnerToolTests(unittest.TestCase):
         self.assertEqual(payload["refs"], {"refs/heads/main": "a" * 40, "refs/heads/test/x": "b" * 40})
         self.assertEqual(payload["expected"], {"gitlab": plan["destinations"]["gitlab"]["updates"],
                                                "pi": {"refs/heads/test/x": "0" * 40}})
-        self.assertEqual((payload["generation"], payload["pi_url"]), ("9" * 64, plan["pi_url"]))
+        self.assertEqual((payload["generation"], payload["pi_url"], payload["pi_generation"]),
+                         ("9" * 64, plan["pi_url"], "7" * 64))
         only_pi = self.store.payload(invoke("repository.request-mirror-sync", {"destinations": ["pi"]})["result"]["request_id"])
         self.assertEqual((only_pi["generation"], list(only_pi["expected"])), (None, ["pi"]))
         self.assertEqual(invoke("repository.request-mirror-sync", {"destinations": ["gitlab"], "refs": ["refs/heads/old"]})

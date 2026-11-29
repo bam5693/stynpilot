@@ -21,12 +21,22 @@ MAX_ENTRIES = 2048
 MAX_TOTAL = 64 << 20
 MAX_BLOB = 4 << 20
 MAX_SECONDS = 60
-POLICY = "deckplay-clean-snapshot-v7"
+POLICY = "deckplay-clean-snapshot-v8"
 REF = "refs/heads/stynpilot-import"
 
 # Filename entropy false positives from the reviewed DeckPlay source tree.
 # Each pair pins the UTF-8 path and raw blob. Content still passes the scanner.
 _REVIEWED_TREE = "aaec79d0f851d6c4d3d6f7612b19b51216fa2c11"
+# Other exact DeckPlay trees reviewed against the same pins (Dev40: original staging baseline
+# test/staging-reporting 0e88fe31853dc258b86f0258e0adca917c0ff896). Every pin still binds path + raw bytes
+# (+ exact findings for content), so a byte-identical file reviewed once is admitted in each reviewed tree and
+# nowhere else.
+_ADDITIONAL_REVIEWED_TREES = frozenset({"258270a97f8994e41a7008721240665551abe353"})
+
+
+def _reviewed(tree):
+    return tree == _REVIEWED_TREE or tree in _ADDITIONAL_REVIEWED_TREES
+
 _MIGRATION_PATH = re.compile(r"supabase/migrations/[0-9]{14}_[a-z0-9_]+\.sql")
 _REPORT_PATH = re.compile(r"tests/reports/[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+\.md")
 _WORKFLOW_FILENAMES = {
@@ -37,6 +47,9 @@ _WORKFLOW_FILENAMES = {
 _WORKFLOW_PATH = re.compile(r"\.github/workflows/[a-z0-9-]+\.yml")
 # Reviewed descriptive filenames. These pins do not exempt any content finding.
 _FILENAME_ONLY = {
+    # Dev40 staging baseline: the name is a branch-style slug; its content is pinned separately.
+    ".github/workflows/t8-private-queue-timeout-focused.yml":
+        "acbd958d4cf1658f68d2eb29e4b76e6d998313193c157cc7b946393cfec5d934",
     ".github/workflows/v1-comprehensive-audit.yml":
         "74490ab875b42d40857f7fffe1b44032d49bef88be63248a7207bd293d0f0976",
     "docs/trunk-9/2026-11-01-competitor-evidence-log.md":
@@ -159,7 +172,7 @@ def path_admitted(tree, path, data):
     flags = redact.redact(path)[1]
     if not flags:
         return True
-    if tree != _REVIEWED_TREE or set(flags) != {"random-string"}:
+    if not _reviewed(tree) or set(flags) != {"random-string"}:
         return False
     filename_pin = _WORKFLOW_FILENAMES.get(path) or _FILENAME_ONLY.get(path)
     if filename_pin is not None:
@@ -176,7 +189,7 @@ def path_admitted(tree, path, data):
 
 
 def _reviewed_reference(tree, path, data):
-    if tree != _REVIEWED_TREE:
+    if not _reviewed(tree):
         return None
     if _WORKFLOW_PATH.fullmatch(path):
         pins = _WORKFLOW_REFERENCES
@@ -198,11 +211,11 @@ def content_refusal(data, *, tree="", path=""):
     if "\0" in decoded:
         return "binary"
     findings = redact.redact(decoded)[1]
-    if findings == {"secret-assignment": 1} and tree == _REVIEWED_TREE:
+    if findings == {"secret-assignment": 1} and _reviewed(tree):
         expected = {_ENV_REFERENCE_PATH: _ENV_REFERENCE_BLOB, _REJECTED_URL_FIXTURE_PATH: _REJECTED_URL_FIXTURE_BLOB}
         if expected.get(path) == hashlib.sha256(data).hexdigest():
             return None
-    if findings and tree == _REVIEWED_TREE and _reviewed_content(path, data, findings):
+    if findings and _reviewed(tree) and _reviewed_content(path, data, findings):
         return None
     if findings and findings != {"random-string": _reviewed_reference(tree, path, data)}:
         return "sensitive"
@@ -211,8 +224,8 @@ def content_refusal(data, *, tree="", path=""):
 
 def _reviewed_content(path, data, findings):
     # Exact: this path, these bytes, and exactly the findings that were reviewed one by one (deckplay_reviewed_content).
-    pin = _REVIEWED_CONTENT.get(hashlib.sha256(path.encode("utf-8")).hexdigest())
-    return pin is not None and pin[0] == hashlib.sha256(data).hexdigest() and dict(pin[1]) == findings
+    pin = _REVIEWED_CONTENT.get((hashlib.sha256(path.encode("utf-8")).hexdigest(), hashlib.sha256(data).hexdigest()))
+    return pin is not None and dict(pin) == findings
 
 
 def _remaining(deadline):

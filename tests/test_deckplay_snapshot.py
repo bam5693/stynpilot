@@ -167,7 +167,7 @@ class DeckPlaySnapshotTests(unittest.TestCase):
         blob = b"const token=readToken();\nconst link='docs/reports/2026-11-28-a-long-reviewed-report-name.md';\n"
         findings = redact.redact(blob.decode())[1]
         self.assertEqual(findings, {"secret-assignment": 1, "random-string": 1})
-        pin = {hashlib.sha256(path.encode()).hexdigest(): (hashlib.sha256(blob).hexdigest(), tuple(sorted(findings.items())))}
+        pin = {(hashlib.sha256(path.encode()).hexdigest(), hashlib.sha256(blob).hexdigest()): tuple(sorted(findings.items()))}
         with (patch.object(deckplay_snapshot, "_REVIEWED_TREE", tree),
               patch.object(deckplay_snapshot, "_REVIEWED_CONTENT", pin)):
             refuse = deckplay_snapshot.content_refusal
@@ -184,24 +184,53 @@ class DeckPlaySnapshotTests(unittest.TestCase):
 
     def test_reviewed_content_table_is_exact_and_bounded(self):
         table = deckplay_snapshot._REVIEWED_CONTENT
-        self.assertEqual(len(table), 112)
+        self.assertEqual(len(table), 123)                     # Dev37: 112 original + Dev40: 11 staging-baseline blobs
+        self.assertEqual(len({path for path, _ in table}), 115)
         totals = {}
-        for _, findings in table.values():
+        for findings in table.values():
             for kind, n in findings:
                 totals[kind] = totals.get(kind, 0) + n
-        # the reviewed ledger: 899 findings in 112 blobs (private plan reference/DECKPLAY_DEV37_CONTENT_REVIEW_20261128.md)
-        self.assertEqual(totals, {"random-string": 558, "secret-assignment": 330, "url-password": 7, "bearer": 4})
+        # Dev37 ledger: 899 findings in 112 blobs; Dev40 staging ledger: 57 more in 11 blobs (private plan references)
+        self.assertEqual(totals, {"random-string": 579, "secret-assignment": 366, "url-password": 7, "bearer": 4})
         hexdigest = re.compile(r"[0-9a-f]{64}")
         known = {"random-string", "secret-assignment", "url-password", "bearer"}
-        for key, (blob, findings) in table.items():
+        for (key, blob), findings in table.items():
             self.assertTrue(hexdigest.fullmatch(key) and hexdigest.fullmatch(blob))
             kinds = dict(findings)
             self.assertEqual(len(kinds), len(findings))
             self.assertLessEqual(set(kinds), known)
             self.assertTrue(all(type(n) is int and n > 0 for n in kinds.values()))
         # never a second route for a file another table already decides, and no private-key or token kinds at all
-        self.assertFalse(set(table) & (set(deckplay_snapshot._WORKFLOW_REFERENCES) | set(deckplay_snapshot._REPORT_REFERENCES)))
-        self.assertEqual(deckplay_snapshot.POLICY, "deckplay-clean-snapshot-v7")
+        self.assertFalse({path for path, _ in table} & (set(deckplay_snapshot._WORKFLOW_REFERENCES)
+                                                        | set(deckplay_snapshot._REPORT_REFERENCES)))
+        self.assertEqual(deckplay_snapshot.POLICY, "deckplay-clean-snapshot-v8")
+
+    def test_pins_hold_only_in_reviewed_trees_and_never_displace_each_other(self):
+        path = "src/fixture.js"
+        first, second = b"const token=readToken();\n", b"const token=readOtherToken();\n"
+        findings = redact.redact(first.decode())[1]
+        key = lambda blob: (hashlib.sha256(path.encode()).hexdigest(), hashlib.sha256(blob).hexdigest())
+        pins = {key(first): tuple(sorted(findings.items())), key(second): tuple(sorted(findings.items()))}
+        original, staging, other = "b" * 40, "c" * 40, "d" * 40
+        with (patch.object(deckplay_snapshot, "_REVIEWED_TREE", original),
+              patch.object(deckplay_snapshot, "_ADDITIONAL_REVIEWED_TREES", frozenset({staging})),
+              patch.object(deckplay_snapshot, "_REVIEWED_CONTENT", pins)):
+            refuse = deckplay_snapshot.content_refusal
+            for tree in (original, staging):
+                self.assertIsNone(refuse(first, tree=tree, path=path))
+                self.assertIsNone(refuse(second, tree=tree, path=path))           # both blobs of one path survive
+            self.assertEqual(refuse(first, tree=other, path=path), "sensitive")    # an unreviewed tree gets nothing
+            self.assertEqual(refuse(b"const token=readThird();\n", tree=staging, path=path), "sensitive")
+        self.assertEqual(deckplay_snapshot._ADDITIONAL_REVIEWED_TREES,
+                         frozenset({"258270a97f8994e41a7008721240665551abe353"}))
+
+    @unittest.skipUnless(os.environ.get("STYNPILOT_DECKPLAY_SOURCE"), "set STYNPILOT_DECKPLAY_SOURCE to a Git dir with the pinned commits")
+    def test_staging_baseline_has_no_remaining_holds(self):
+        commit = "0e88fe31853dc258b86f0258e0adca917c0ff896"          # test/staging-reporting
+        blocked = deckplay_snapshot._review(Path(os.environ["STYNPILOT_DECKPLAY_SOURCE"]), commit,
+                                            deckplay_snapshot.time.monotonic() + 120)
+        self.assertEqual((blocked["source_tree"], blocked["entry_count"]), ("258270a97f8994e41a7008721240665551abe353", 420))
+        self.assertTrue(blocked["eligible"], blocked)
 
     @unittest.skipUnless(os.environ.get("STYNPILOT_DECKPLAY_SOURCE"), "set STYNPILOT_DECKPLAY_SOURCE to a Git dir with the pinned commit")
     def test_pinned_real_source_has_no_remaining_holds(self):

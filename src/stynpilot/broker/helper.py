@@ -97,7 +97,8 @@ class SystemdHelper:
         operation = request.get("op")
         # Preview and publication staging only READ the owner's archives; they never write the projects folder.
         writable = ((request.get("home") if operation == "prepare" else request.get("projects"))
-                    if operation not in ("deckplay_snapshot_preview", "deckplay_publication_stage") else None)
+                    if operation not in ("deckplay_snapshot_preview", "deckplay_publication_stage", "dependency_files")
+                    else None)
         dispatch = request.get("dispatch") if operation == "deckplay_snapshot_checkout" else None
         unit = checkout_unit(request.get("checkout_job")).removesuffix(".service") if dispatch else "stynpilot-projects-helper-" + secrets.token_hex(8)
         cmd = ["systemd-run", "--pipe", "--wait", "--collect", "--quiet", "--unit", unit, "-p", "RuntimeMaxSec=%d" % max(1, int(timeout)),
@@ -115,6 +116,8 @@ class SystemdHelper:
                     "-p", "CPUQuota=200%", "-p", "LimitFSIZE=64M", "-p", "KillMode=control-group", "-p", "UMask=0077"]
         if operation in ("deckplay_snapshot_preview", "deckplay_snapshot_checkout", "deckplay_publication_stage"):
             cmd += ["-p", "LimitCORE=0", "-p", "TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=256M,mode=1777"]
+        if operation == "dependency_files":         # Dev43: a read-only snapshot of two files; nothing else
+            cmd += ["-p", "LimitCORE=0", "-p", "MemoryMax=128M", "-p", "TasksMax=8", "-p", "PrivateDevices=yes"]
         if operation == "archive_client_active":
             cmd += ["-p", "LimitCORE=0", "-p", "MemoryMax=64M", "-p", "TasksMax=8", "-p", "PrivateDevices=yes"]
         cmd += ["--", self.python, "-IB", "-X", "pycache_prefix=/usr/lib/stynpilot/.source-only", HELPER, json.dumps(request)]

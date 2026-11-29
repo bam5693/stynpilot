@@ -724,7 +724,61 @@ def op_deckplay_publication_stage(request, *, data=None):
             "bundle": base64.b64encode(bundle).decode("ascii")}
 
 
-OPS = {"prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
+DEPENDENCY_FILES = (("package.json", 1 << 20), ("package-lock.json", 16 << 20))
+
+
+def _snapshot(dirfd, dev, name, limit):
+    """Exact bytes of one regular, single-link file directly in ``dirfd`` (no links, FIFOs, devices, other file
+    systems), verified on the descriptor itself and read to a bounded immutable snapshot."""
+    try:
+        before = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise Refuse("dependency_file_missing") from None
+    if (not stat.S_ISREG(before.st_mode) or before.st_dev != dev or before.st_nlink != 1
+            or before.st_size > limit):
+        raise Refuse("dependency_file_not_allowed")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+    try:
+        after = os.fstat(fd)
+        if (after.st_ino, after.st_dev) != (before.st_ino, before.st_dev) or not stat.S_ISREG(after.st_mode):
+            raise Refuse("dependency_file_changed")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise Refuse("dependency_file_too_large")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
+
+
+def op_dependency_files(request):
+    """Dev43 (review Dev42 B1): the owner-uid, fd-relative read of a workspace's npm manifest and lock, plus whether
+    any ``.npmrc`` entry exists. Root never opens workspace paths; it gets these byte snapshots and their digests."""
+    import base64
+    import hashlib
+    path = _workspace(request)
+    dirfd, info = _open_root(path)
+    try:
+        files = {}
+        for name, limit in DEPENDENCY_FILES:
+            data = _snapshot(dirfd, info.st_dev, name, limit)
+            files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "data": base64.b64encode(data).decode("ascii")}
+        try:
+            os.stat(".npmrc", dir_fd=dirfd, follow_symlinks=False)
+            npmrc = True
+        except FileNotFoundError:
+            npmrc = False
+    finally:
+        os.close(dirfd)
+    return {"files": files, "npmrc": npmrc}
+
+
+OPS = {"dependency_files": op_dependency_files, "prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
        "grant": op_grant, "unenroll": op_unenroll, "protected": op_protected, "import_checkout": op_import_checkout,
        "deckplay_snapshot_preview": op_deckplay_snapshot_preview, "deckplay_snapshot_checkout": op_deckplay_snapshot_checkout,
        "deckplay_checkout_cleanup": op_deckplay_checkout_cleanup, "archive_receive": op_archive_receive,

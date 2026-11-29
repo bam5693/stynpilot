@@ -187,6 +187,23 @@ class JobRunner:
             raise JobError("workspace_must_be_a_folder_directly_inside_the_projects_folder")
         return self._ask("check", name=os.path.basename(path))["path"]
 
+    def dependency_files(self, path):
+        """Dev43: the workspace's npm manifest/lock as owner-read byte snapshots (root never opens workspace paths)."""
+        import base64
+        import hashlib
+        real = self._workspace_ok(path)
+        answer = self._ask("dependency_files", 20, name=os.path.basename(real))
+        files = {}
+        for name in ("package.json", "package-lock.json"):
+            entry = (answer.get("files") or {}).get(name) or {}
+            data = base64.b64decode(entry.get("data", ""), validate=True)
+            if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+                raise JobError("dependency_snapshot_invalid")
+            files[name] = data
+        if type(answer.get("npmrc")) is not bool:
+            raise JobError("dependency_snapshot_invalid")
+        return files, answer["npmrc"]
+
     def enroll(self, path):
         """The workspace folder is created (if missing), checked and given its access by the OWNER-side helper in one step; this
         root-side code never looks at the home folder."""

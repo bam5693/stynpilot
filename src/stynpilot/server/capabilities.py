@@ -71,7 +71,10 @@ class BoardLocalWorkerRequest(EmptyInput):
 
 
 class BrowserTestInput(WorkspaceNameInput):
+    # A JSON spec, or (Dev46.1) the project's own Playwright config such as playwright.local.config.js.
     spec_file: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,120}$")
+    # Dev46.1, Playwright configs only: one test file or folder, e.g. tests/e2e/smoke.spec.js.
+    test_filter: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,120}$")
 
 
 class ScreenshotInput(WorkspaceNameInput):

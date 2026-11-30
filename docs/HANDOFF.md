@@ -1,5 +1,55 @@
 # StyNpilot development handoff
 
+## Dev46.1 browser audit unblock (Claude branch `claude/dev46.1`, base `8a903e7`, package `0.1.0~dev47`)
+
+Milestone Dev46.1, first stage: only what the DeckPlay audit needs from browser testing. Nothing from the wider Dev46
+scope is in this candidate; that work is tracked separately (Dev46.2) in the private plan.
+
+- **Existing JavaScript Playwright suites (was `spec_not_json`).** `browser.test` (GREEN, same recipe, same sandbox)
+  now also takes the project's own Playwright configuration, e.g. `spec_file: "playwright.local.config.js"`, plus an
+  optional `test_filter` (one test file or folder, e.g. `tests/e2e/smoke.spec.js`). The harness runs the project's own
+  `@playwright/test` from its `node_modules` (installed by `npm-ci-offline`; a runner reached through a link out of the
+  workspace is refused) through a generated wrapper configuration that imports the project config and enforces: the
+  root-held, digest-verified Chromium (`executablePath`, fixed arguments, project launch options/channel/remote
+  `connectOptions` removed), headless, one worker, no video, a JSON report and all output under
+  `stynpilot-browser-results/` (no HTML report, no `test-results/` in the project). Firefox/WebKit projects are skipped
+  and listed; relative `testDir`, `webServer.cwd`, global setup and snapshot paths are resolved against the project
+  config. `webServer` commands and mocked tests (`page.route`) run inside the job, which keeps `PrivateNetwork=yes` and
+  only its own loopback: confinement is unchanged from the existing `npm_script` server mode. Results: pass/fail/flaky/
+  skip counts, up to 50 failures (project, file, line, title, first error line), up to 20 failure screenshots copied as
+  `pw-NN-*.png` (readable with `browser_screenshot`), and a bounded `playwright.log`. A JavaScript spec passed on its
+  own now answers `javascript_spec_needs_playwright_config`.
+- **Mobile screenshot crash.** Full-page captures were taken at the mobile device scale (2.75): a long page became a
+  bitmap of hundreds of MB inside the 2 GiB job and crashed Chromium. Captures are now in CSS pixels (mobile 393 px wide),
+  at most 8000 CSS pixels tall (`clipped: true` beyond), with the existing viewport fallback for >1 MiB PNGs.
+- **Wrong `ok: true` (live job `00c93031…`).** A failed screenshot only added a step and left the page passing; a crash
+  that escaped a page left the report from `finally` with the initial `ok: true` while the process exited non-zero. Now a
+  failed screenshot or crashed page fails that page, a page that throws is recorded, a lost browser marks every
+  remaining page and exits 3, and `report.json` and the summary carry `complete` and `exit_code` with
+  `ok = complete && exit_code == 0` (also for Playwright suites: a setup error, an empty run or the suite time limit is
+  never `ok`).
+- **Node `fs.copyFile`/`fs.cp` SIGSYS.** Root cause: libuv's copy calls `fchown(dst, src uid, src gid)` (ignoring
+  EPERM), and `fchown` is in systemd's `@chown`, part of the denied `@privileged`, so the job was killed. `fchown` joins
+  `setfsuid` as the only re-allowed call. The job has no capabilities, no supplementary groups and `NoNewPrivileges`,
+  so the kernel refuses every owner or group change (EPERM); `chown`, `lchown` and `fchownat` stay killed. New strict
+  self-test check `chown_identity_fixed` proves the job cannot give a file to root or the owner or change its group
+  (22 checks where the syscall filter applies). This is not an audit blocker anymore; reviewers should confirm it.
+
+Evidence (Claude cloud workspace, Python 3.13, Node 22, root, network removed for the DeckPlay run with a private
+network namespace; a local Chromium stands in for the root-held one, the systemd unit is not exercised here):
+`tests/test_dev46_1_browser.py` 15 passed (Playwright 1.56.1 live suite: 4 passed, 2 intentional failures with
+screenshots, Firefox skipped, no video/HTML output; fault-injected screenshot failure, page throw and browser loss;
+60 000 px page on mobile and desktop). DeckPlay `playwright.local.config.js` (public repo HEAD) through the harness,
+offline: 658 passed, 2 failed in 574 s, both failures `collection-inquiry-auth.spec.js` (mobile and desktop) needing the
+live Supabase staging API (`getaddrinfo EAI_AGAIN`), i.e. correctly blocked. The whole suite takes about 9.5 minutes on
+two cores; if it reaches the 810 s suite limit on the Ryzen the report says `suite_time_limit_reached`: run it per
+folder/file with `test_filter`.
+
+Full suite (same workspace, as root): candidate 1408 passed, 47 failed, 92 skipped, 581 subtests; unmodified `8a903e7` 1388 passed, 53 failed. No failure is new: all 47 also fail on the baseline (running as root: `test_g7` owner-uid and `test_compat_check` sudo guards, `test_lab_guest`/`test_npm_dependencies` loopback fixtures); six `test_ollama_runtime` baseline failures come from its `/tmp` worktree path. Two builds (umask 022 and 077) of the package were byte-identical: `stynpilot_0.1.0~dev47_all.deb`, 551144 bytes, SHA-256 `619c19cab20c1a707296e5f2ed2b5fdde9cfab0df6a521fd404c16ca4240cddb` (this workspace's build; the release authority's own build is the one that counts).
+
+Next: ChatGPT independent review of the exact SHA; Ryzen authority build and full suite; live `browser.test` with
+DeckPlay's config in the installed sandbox (mobile + desktop), and the self-test's new check on the Ryzen.
+
 ## Dev45 reliability and owner-authorized control (Claude branch `claude/dev45`, base `346f89f`)
 
 Candidate package version `0.1.0~dev45`. Local evidence (Claude cloud workspace, Python 3.13, non-root, not the release authority): full suite 1355 passed, 121 skipped, 581 subtests passed, 6 failed, identical to the unmodified Dev44 baseline in the same workspace (1319 passed, 6 failed: three `test_lab_guest` and three `test_npm_dependencies` loopback/fetch fixtures that also fail on clean `346f89f` there). Two local builds with `SOURCE_DATE_EPOCH=1764460800` were byte-identical (534556 bytes); the Dev45 tests also pass against the extracted package's `usr/lib/stynpilot/lib`. The Ryzen release authority must still build, run the full suite and inspect the exact commit.

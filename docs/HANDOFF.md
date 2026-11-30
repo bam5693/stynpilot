@@ -1,5 +1,23 @@
 # StyNpilot development handoff
 
+## Dev48 workforce candidate (Claude branch `claude/dev48`, base Dev47 `31610b8`, package `0.1.0~dev48`)
+
+Running handoff and full plan: [DEV48_HANDOFF.md](DEV48_HANDOFF.md). In this candidate:
+- Browser: a refused spec/config/filter or missing argument no longer leaves the previous `report.json` behind (stale ok:true).
+- Board task roles `code|debug|test|security-review` (instructions only, authority unchanged; additive migration).
+- Automatic delegation: `assignee='auto'` routes path-only work to the local worker when it can start, else the least-loaded
+  other assistant; never the creator.
+- Shared persistent project notes `commander_note_write` / `commander_note_read` (handoffs, memory; untrusted, redacted).
+- Local worker memory admission: claims only with MemAvailable >= 4 GiB (16 GB CPU-only Ryzen), fail closed.
+
+Evidence (Claude cloud workspace, root, Python 3.13): full suite 1418 passed, 47 failed, 92 skipped, 581 subtests; the 47
+are exactly Dev47's root/loopback environment failures (diffed: zero new). One earlier run had a one-off
+`test_repo_mirror` replay assertion failure that passed in isolation 4/4 and in the next full run (untouched code; flaky).
+Two builds (umask 022/077) byte-identical: `stynpilot_0.1.0~dev48_all.deb`, 553856 bytes, SHA-256
+`fd810e4058ad09f1186c0eb1acebfb45f32a8e18e8986a4d79cabbd2826f45bc` (workspace build; the authority build counts).
+Next: independent review, Ryzen authority build + full suite, owner activation (YELLOW). Not in this candidate: workforce
+step 2 (test + review chain) and 6 (per-model approvals), Priority 2 hardware/desktop (waits for the reconstructed Dev46 tree).
+
 ## Dev46.1 browser audit unblock (Claude branch `claude/dev46.1`, base `8a903e7`, package `0.1.0~dev47`)
 
 Milestone Dev46.1, first stage: only what the DeckPlay audit needs from browser testing. Nothing from the wider Dev46

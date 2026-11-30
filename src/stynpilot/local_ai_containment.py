@@ -9,6 +9,7 @@ back exactly the values it observed before.
 from __future__ import annotations
 
 import pwd
+from pathlib import Path
 from fractions import Fraction
 import re
 import secrets
@@ -26,7 +27,7 @@ _QUOTA = re.compile(r"(?:infinity|([0-9]{1,6})(?:\.([0-9]{1,6}))?(s|ms|us))\Z")
 _CONTROLS = ("memory.high", "memory.max", "memory.swap.max", "pids.max", "cpu.max", "memory.current")
 
 
-def owner_systemctl(uid, argv, *, timeout=20, helper_unit=None, dispatch_dir=None, source=None):
+def owner_systemctl(uid, argv, *, timeout=20, helper_unit=None, dispatch_dir=None, source=None, startup=None):
     """``systemctl --user`` as the owner, in the same fixed transient helper the settlement uses."""
     if type(uid) is not int or uid <= 0:
         raise ActivityError("inference_owner_invalid")
@@ -47,6 +48,11 @@ def owner_systemctl(uid, argv, *, timeout=20, helper_unit=None, dispatch_dir=Non
            "--setenv=XDG_RUNTIME_DIR=/run/user/" + str(uid),
            "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + str(uid) + "/bus"]
     actor = ["/usr/bin/systemctl", "--user", *argv]
+    if startup is not None:
+        if dispatch_dir is None or source is None:
+            raise ActivityError("invalid_service_helper")
+        cmd += ["-p", "ReadWritePaths=" + account.pw_dir, "--setenv=HOME=" + account.pw_dir]
+        actor = ["/usr/bin/python3", "-IB", str(Path(__file__).with_name("service_startup.py")), *startup]
     if dispatch_dir is not None:
         cmd += ["-p", f"BindReadOnlyPaths={dispatch_dir}:/run/stynpilot-service-dispatch"]
         code = (

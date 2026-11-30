@@ -118,10 +118,10 @@ class Services:
                        "client TEXT NOT NULL, approval TEXT NOT NULL, unit TEXT NOT NULL, operation TEXT NOT NULL, "
                        "outcome TEXT NOT NULL)")
 
-    def _call(self, *argv, helper_unit=None, dispatch_dir=None, source=None):
+    def _call(self, *argv, helper_unit=None, dispatch_dir=None, source=None, startup=None):
         try:
             options = {} if helper_unit is None else {"helper_unit": helper_unit, "dispatch_dir": dispatch_dir,
-                                                       "source": source}
+                                                       "source": source, "startup": startup}
             return self.systemctl(self.uid, list(argv), **options)
         except (ActivityError, OSError, ValueError):
             raise ProfileError("user_service_manager_unavailable") from None
@@ -303,7 +303,8 @@ class Services:
             if mode == "configure":
                 outcomes = self._configure(unit, properties, helper, dispatch)
             elif mode in ("enable", "disable"):
-                self._call(mode, "--no-reload", "--", unit, helper_unit=helper, dispatch_dir=dispatch, source=source)
+                self._call(helper_unit=helper, dispatch_dir=dispatch, source=source,
+                           startup=(mode, unit, definition["FragmentPath"]))
             else:
                 self._call("--job-mode=fail", mode, "--", unit, helper_unit=helper, dispatch_dir=dispatch)
             after = self.inspect(unit)

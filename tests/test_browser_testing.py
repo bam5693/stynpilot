@@ -54,7 +54,11 @@ class RecipeAndUnitTests(unittest.TestCase):
         argv = runner.build_argv("browser-test", ["tests/browser.json"], self.ws)
         self.assertEqual(argv, ("/usr/bin/node", "/usr/lib/stynpilot/lib/stynpilot/browser_harness.mjs",
                                 "tests/browser.json"))
-        for bad in (["../x.json"], ["/etc/passwd"], ["--inspect"], [".hidden.json"], ["a.json", "b.json"]):
+        # Dev46.1: a project Playwright config and one test file or folder.
+        self.assertEqual(runner.build_argv("browser-test", ["playwright.local.config.js", "tests/e2e/smoke.spec.js"], self.ws)[2:],
+                         ("playwright.local.config.js", "tests/e2e/smoke.spec.js"))
+        for bad in (["../x.json"], ["/etc/passwd"], ["--inspect"], [".hidden.json"], ["a.json", "b.json", "c.json"],
+                    ["playwright.config.js", "--grep"], ["playwright.config.js", "../x.spec.js"]):
             with self.assertRaises(runner.RunnerError, msg=bad):
                 runner.build_argv("browser-test", bad, self.ws)
         recipe = runner.RECIPES["browser-test"]
@@ -390,7 +394,9 @@ class HarnessLiveTests(unittest.TestCase):
         self.assertIn("login-desktop.png", shots)
         width = lambda f: int.from_bytes(Path(ws, "stynpilot-browser-results", f).read_bytes()[16:20], "big")
         self.assertEqual(width("login-desktop.png"), 1366)
-        self.assertEqual(width("login-mobile.png"), round(393 * 2.75))
+        self.assertEqual(width("login-mobile.png"), 393)          # Dev46.1: CSS pixels, not 2.75 device pixels
+        self.assertTrue(report["ok"] is False and report["complete"] is True and report["exit_code"] == 1)
+        self.assertTrue(all(s["scale"] == "css" for r in report["results"] for s in r["screenshots"]))
         self.assertEqual({(f["page"], f["layout"]) for f in summary["failed"]}, {("missing", "desktop"), ("missing", "mobile")})
         # The harness's static server never serves hidden files.
         hidden = subprocess.run([_node(), "--input-type=module", "-e",

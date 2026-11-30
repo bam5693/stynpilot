@@ -531,10 +531,13 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     def request_browser_install(device_id):
         return request_tool_install(device_id, "browser", "browser.request-install")
 
-    def browser_test(device_id, workspace, spec_file):
-        """GREEN: the fixed browser-test recipe on one spec file (an ordinary sandbox job; see job_status/job_output)."""
+    def browser_test(device_id, workspace, spec_file, test_filter=None):
+        """GREEN: the fixed browser-test recipe on one JSON spec, or on the project's own Playwright config with an
+        optional test file/folder (Dev46.1); an ordinary sandbox job, see job_status/job_output."""
+        args = [spec_file] + ([test_filter] if test_filter is not None else [])
+
         def work(owner):
-            started = broker.runner("run", {"workspace": workspace, "recipe": "browser-test", "args": [spec_file],
+            started = broker.runner("run", {"workspace": workspace, "recipe": "browser-test", "args": args,
                                             "client": ctx.proposer.client})
             return dict(started, results_folder="stynpilot-browser-results",
                         next="Poll job_status; read report.json with workspace_read and images with browser_screenshot.")

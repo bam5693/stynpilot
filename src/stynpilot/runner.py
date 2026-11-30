@@ -148,11 +148,13 @@ RECIPES = {r.id: r for r in (
         "from stynpilot.opencode_worker import main;raise SystemExit(main())"), max_extra=1, positional="relpath",
         seconds=1800, memory_mb=2048, tasks=256, coding_worker=True),
     # Dev43 browser tests (GREEN, no network): the StyNpilot harness opens the project's pages in the root-held,
+    # (Dev46.1: or runs the project's own JavaScript Playwright suites on that Chromium, see browser_harness.mjs),
     # digest-verified Chromium (desktop + mobile layouts), from a static folder or one npm script serving on the job's
     # own loopback. Screenshots, console and page errors, failed/blocked requests and step results are written to
     # stynpilot-browser-results/ in the workspace. Outside requests have no route and are refused by the harness too.
     Recipe("browser-test", "Browser tests, desktop and mobile (local Chromium, no network)",
-           ("/usr/bin/node", "/usr/lib/stynpilot/lib/stynpilot/browser_harness.mjs"), max_extra=1, positional="relpath",
+           # Dev46.1: a second path narrows a project Playwright config run to one test file or folder.
+           ("/usr/bin/node", "/usr/lib/stynpilot/lib/stynpilot/browser_harness.mjs"), max_extra=2, positional="relpath",
            seconds=900, memory_mb=2048, tasks=512, tmp_mb=768, browser=True),
     # Dev41 local database tests (GREEN, no network): a throwaway PostgreSQL cluster in the job's private /tmp, unix
     # socket only (no TCP at all), then ``npm test`` / ``pytest`` with PGHOST/DATABASE_URL pointing at it; gone after.

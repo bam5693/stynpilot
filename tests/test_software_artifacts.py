@@ -1,6 +1,9 @@
 import hashlib
 import io
 import json
+import os
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 import platform
 import tarfile
@@ -22,6 +25,17 @@ class PortableSoftwareTests(unittest.TestCase):
         self.runs = Runs(self.root / "runs.sqlite3", clock=lambda: 10000)
         Profiles(self.runs)
         self.library = Library(self.runs, self.root / "library")
+        # Exercise the real capacity formula with deterministic filesystem facts.
+        # The release build's bounded tmpfs is smaller than the production reserve.
+        self.available_bytes = 8 << 30
+        real_statvfs = os.statvfs
+        def capacity(path):
+            if Path(path) == self.library.root:
+                return SimpleNamespace(f_bavail=self.available_bytes, f_frsize=1)
+            return real_statvfs(path)
+        p = patch("stynpilot.broker.software_artifacts.os.statvfs", side_effect=capacity)
+        p.start()
+        self.addCleanup(p.stop)
         self.signer = Ed25519PrivateKey.generate()
         self.grant = {"mode": "grant", "name": "synthetic", "client": "test-client", "authority": "a" * 64,
                       "key": self.signer.public_key().public_bytes_raw().hex(), "host": "downloads.example.test",
@@ -46,6 +60,16 @@ class PortableSoftwareTests(unittest.TestCase):
     def store(path, content):
         path.write_bytes(content)
         path.chmod(0o600)
+
+    def test_insufficient_capacity_refuses_before_fetch(self):
+        self.available_bytes = 1 << 30
+        manifest, signature = self.version(1, b"GGUF1")
+        def never_fetch(*args):
+            self.fail("Insufficient disk reserve must refuse before downloading")
+        with self.assertRaisesRegex(ProfileError, "software_artifact_capacity"):
+            self.change("install", manifest=manifest, signature=signature, fetch=never_fetch)
+        self.assertFalse(self.library.status("synthetic", "model")["installed"])
+        self.assertEqual(list(self.library.root.iterdir()), [])
 
     def test_signed_install_update_verify_remove_and_rollback(self):
         first = self.install(1, b"GGUF1")

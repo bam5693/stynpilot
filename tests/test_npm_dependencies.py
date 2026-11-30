@@ -178,6 +178,11 @@ class FakeProc:
 
 class PlansTests(unittest.TestCase):
     def setUp(self):
+        # Synthetic worker/manager tests must also run in the no-network release sandbox.
+        canary = SimpleNamespace(getsockname=lambda: ("127.0.0.1", 32123), close=lambda: None)
+        p = patch.object(npm_plans.fetch_lifecycle, "loopback_canary", return_value=canary)
+        p.start()
+        self.addCleanup(p.stop)
         self.store = Path(tempfile.mkdtemp()) / "plans"
         self.addCleanup(shutil.rmtree, self.store.parent, True)
         self.blob = b"left-pad tarball bytes"

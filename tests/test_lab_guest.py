@@ -164,6 +164,14 @@ class ReceiveAndFetchUnitTests(unittest.TestCase):
 
 class GuestCacheTests(unittest.TestCase):
     def setUp(self):
+        # These fixtures use a synthetic worker and manager; the release builder
+        # deliberately prohibits AF_INET sockets. Real canary/filter checks belong
+        # in the separately qualified live disposable fetch lane.
+        canary = Mock()
+        canary.getsockname.return_value = ("127.0.0.1", 32123)
+        self.canary_patch = patch.object(fetch_lifecycle, "loopback_canary", return_value=canary)
+        self.canary_patch.start()
+        self.addCleanup(self.canary_patch.stop)
         self.base = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(self.base, True))
         self.cache = self.base / "cache"

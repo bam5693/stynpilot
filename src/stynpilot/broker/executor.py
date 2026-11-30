@@ -2841,12 +2841,10 @@ class Executor:
             raise ExecutionDenied("approved_packages_already_installed")
 
         rollback_id = secrets.token_hex(16)
-        manifest = self._backup(rollback_id, before, manual_before, upgraded, wanted)
-        manifest["transaction"] = {"before": before, "expected": expected, "request_id": rid,
-                                   "approval_run": approval_run or rid, "software": content["software"]}
-        if hooks:
-            manifest["created_hooks"] = {path: digest for _, path, _, digest in hooks}
-        self._write_manifest(rollback_id, manifest)
+        transaction = {"before": before, "expected": expected, "request_id": rid,
+                       "approval_run": approval_run or rid, "software": content["software"]}
+        manifest = self._backup(rollback_id, before, manual_before, upgraded, wanted, transaction=transaction,
+                                created_hooks={path: digest for _, path, _, digest in hooks})
         if apt_policy is not None and apt.policy_fingerprint(self.run) != apt_policy:
             shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
             raise ExecutionDenied("apt_policy_changed_since_review")
@@ -2948,7 +2946,7 @@ class Executor:
         return changed
 
     # -- backup ---------------------------------------------------------------------------------
-    def _backup(self, rollback_id, before, manual_before, upgraded, wanted):
+    def _backup(self, rollback_id, before, manual_before, upgraded, wanted, *, transaction=None, created_hooks=None):
         root = self.dir / "snapshots" / rollback_id
         (root / "debs").mkdir(parents=True, mode=0o700)
         (root / "files").mkdir(mode=0o700)
@@ -2972,6 +2970,10 @@ class Executor:
         manifest = {"rollback_id": rollback_id, "before": {n: before.get(n) for n in wanted},
                     "manual_before": sorted(n for n in wanted if n in manual_before),
                     "debs": debs, "files": files, "after": None}
+        if transaction is not None:
+            manifest["transaction"] = transaction
+        if created_hooks:
+            manifest["created_hooks"] = created_hooks
         self._write_manifest(rollback_id, manifest)
         self._verify_backup(rollback_id)
         return manifest

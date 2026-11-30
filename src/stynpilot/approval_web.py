@@ -234,7 +234,17 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
         rid = request.path_params["rid"]
         if not _RID.fullmatch(rid):
             return _page("Not found", "<p>Not found.</p>", 404)
-        view = await run_in_threadpool(flow.page, rid)
+        try:
+            view = await run_in_threadpool(flow.page, rid)
+        except ApprovalError as error:
+            if error.code not in ("install_preview_preparing", "install_preview_other_request"):
+                raise
+            message = ("Checking exact package files and dependencies. No software has been installed."
+                       if error.code == "install_preview_preparing" else
+                       "Another package inspection is running. This request has not started.")
+            return _page("Preparing approval", "<meta http-equiv=refresh content=4>"
+                         "<h1>Preparing approval</h1><p>%s</p><p>This page refreshes automatically. "
+                         "No fingerprint is needed until the checks finish.</p>" % html.escape(message), 202)
         lines = "".join("<li>%s</li>" % html.escape(line) for line in view["summary"])
         intro = ("<h1>Approve or deny</h1><p>This text was written by the installer on your computer, not by an "
                  "assistant. Request fingerprint: <code>%s</code></p><ul>%s</ul>" % (html.escape(view["fingerprint"]), lines))
@@ -446,6 +456,7 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
         "done": "Finished.",
         "failed": "The installer stopped or refused. Nothing it stopped on was left half-done unless noted below.",
         "denied": "Denied. Nothing was changed.",
+        "withdrawn": "The pending request was withdrawn. No installation was authorized.",
         "expired": "Expired before it was decided. Nothing was changed.",
         "needs_owner_intervention": "Needs your attention: the installer could not confirm the machine is back in "
                                     "its original state, or its outcome is uncertain. Check before installing anything else.",

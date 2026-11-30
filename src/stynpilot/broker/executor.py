@@ -453,10 +453,23 @@ class Executor:
             os.close(fd)
 
     # -- decisions ----------------------------------------------------------------------------
-    def challenge(self, payload, decision):
+    def challenge_pair(self, payload, *, cancelled=None):
+        """Issue two distinct decision nonces from one exact root-inspected install plan."""
+        if type(payload) is not dict or payload.get("kind", "install") != "install":
+            raise ExecutionDenied("invalid_request")
+        review = {}
+        approve = self.challenge(payload, "approve", _pair_review=review, _preview_cancelled=cancelled)
+        deny = self.challenge(payload, "deny", _pair_review=review, _preview_cancelled=cancelled)
+        if cancelled is not None and cancelled():
+            raise ExecutionDenied("install_preview_cancelled")
+        return {"approve": approve, "deny": deny}
+
+    def challenge(self, payload, decision, *, _pair_review=None, _preview_cancelled=None):
         """Start the owner's decision: a root challenge plus the root-rendered summary to show."""
         if decision not in ("approve", "deny"):
             raise ExecutionDenied("invalid_decision")
+        if _preview_cancelled is not None and _preview_cancelled():
+            raise ExecutionDenied("install_preview_cancelled")
         self._check_payload(payload)
         rid, _ = payload_hash(payload)
         if payload.get("kind") == "upgrade":
@@ -494,7 +507,20 @@ class Executor:
                     summary += ["Step %d. %s" % (index + 1, line) for line in notes]
         if payload.get("kind") not in ("runner", "passkey", "release", "backup", "rollback"):
             try:
-                found, protected, hashes, reviewed_hooks = self.package_impact(payload)
+                policy = apt.policy_fingerprint(self.run)
+                if _pair_review is not None and _pair_review:
+                    if _pair_review["rid"] != rid or _pair_review["policy"] != policy:
+                        raise ExecutionDenied("apt_policy_changed_since_review")
+                    found, protected, hashes, reviewed_hooks = _pair_review["impact"]
+                else:
+                    if _preview_cancelled is None:
+                        found, protected, hashes, reviewed_hooks = self.package_impact(payload)
+                    else:
+                        found, protected, hashes, reviewed_hooks = self.package_impact(payload, cancelled=_preview_cancelled)
+                    if apt.policy_fingerprint(self.run) != policy:
+                        raise ExecutionDenied("apt_policy_changed_since_review")
+                    if _pair_review is not None:
+                        _pair_review.update(rid=rid, policy=policy, impact=(found, protected, hashes, reviewed_hooks))
             except ExecutionDenied:
                 raise
             except Exception:
@@ -502,7 +528,7 @@ class Executor:
             summary += (["What these packages would install (checked by StyNpilot before you decide):"]
                         + (["  - " + n for n in found] if found else ["  - no background services or privileged programs found."]))
             elevated = bool(reviewed_hooks)
-            files = {"hashes": hashes, "elevated": elevated, "apt_policy": apt.policy_fingerprint(self.run)}
+            files = {"hashes": hashes, "elevated": elevated, "apt_policy": policy}
             if elevated:
                 summary += ["Approve this signed Ubuntu transaction with an enrolled passkey.",
                             "It registers package-manager hooks that can run as root in later APT transactions.",
@@ -524,6 +550,8 @@ class Executor:
                         for name, version, path in protected[:24]]
             if len(protected) > 24:
                 summary.append("%d more protected files were found." % (len(protected) - 24))
+        if _preview_cancelled is not None and _preview_cancelled():
+            raise ExecutionDenied("install_preview_cancelled")
         challenge = self.runs.issue(rid, decision, files=files if decision == "approve" else None)
         return {"request_id": rid, "decision": decision, "challenge": challenge,
                 "nonce": decision_nonce(decision, rid, rid, challenge), "summary": summary,
@@ -3015,31 +3043,41 @@ class Executor:
                     pass
             raise
 
-    def _fetch_verified(self, pins, cache, *, canonical=False):
+    def _fetch_verified(self, pins, cache, *, canonical=False, cancelled=None):
         """Source checks, then download the exact files and prove each is the one the signed index lists."""
         if apt.untrusted_sources(self.sources_root) or apt.insecure_config(self.run):
             raise ExecutionDenied("untrusted_package_source_configured")
         for name, version in pins:
+            if cancelled is not None and cancelled():
+                raise ExecutionDenied("install_preview_cancelled")
             if not apt.origin_is_ubuntu(name, version, self.run, canonical=canonical):
                 raise ExecutionDenied("package_not_from_the_ubuntu_archive")
         hashes = {}
         for name, version in pins:
+            if cancelled is not None and cancelled():
+                raise ExecutionDenied("install_preview_cancelled")
             found = apt.sha256_of_version(name, version, self.run)
             if len(found) != 1:
                 raise ExecutionDenied("package_source_ambiguous")
             hashes[name] = next(iter(found))
+        if cancelled is not None and cancelled():
+            raise ExecutionDenied("install_preview_cancelled")
         if not apt.download(pins, cache, self.run):
             raise ExecutionDenied("download_failed")
         for name, version in pins:                                   # the file apt fetched is the indexed one
+            if cancelled is not None and cancelled():
+                raise ExecutionDenied("install_preview_cancelled")
             files = sorted(cache.glob("%s_*.deb" % name))
             if len(files) != 1 or _sha256(files[0]) != hashes[name]:
                 raise ExecutionDenied("downloaded_file_does_not_match_the_signed_index")
         return hashes
 
-    def _inspect_downloads(self, pins, cache, *, routine=False):
+    def _inspect_downloads(self, pins, cache, *, routine=False, cancelled=None):
         """Describe verified archives and identify changes reserved for the machine owner."""
         notes, protected = [], []
         for name, version in pins:
+            if cancelled is not None and cancelled():
+                raise ExecutionDenied("install_preview_cancelled")
             files = sorted(cache.glob("%s_*.deb" % name))
             if len(files) != 1:
                 raise ExecutionDenied("package_contents_unreadable")
@@ -3059,15 +3097,18 @@ class Executor:
                 pass                                                     # notes only; the listing check above is the gate
         return notes, protected
 
-    def package_impact(self, content):
+    def package_impact(self, content, *, cancelled=None):
         """Findings the owner must see BEFORE approving an assistant-named install: downloads the exact files into a
         private folder, verifies them against the signed index and inspects them. Nothing is installed."""
         wanted = {p["name"]: p["version"] for step in content["steps"] for p in step["packages"]}
         pins = sorted(wanted.items())
         cache = self.dir / "preview" / secrets.token_hex(8)
         try:
-            hashes = self._fetch_verified(pins, cache)
-            notes, protected = self._inspect_downloads(pins, cache)
+            hashes = self._fetch_verified(pins, cache, cancelled=cancelled) if cancelled else self._fetch_verified(pins, cache)
+            notes, protected = (self._inspect_downloads(pins, cache, cancelled=cancelled)
+                                if cancelled else self._inspect_downloads(pins, cache))
+            if cancelled is not None and cancelled():
+                raise ExecutionDenied("install_preview_cancelled")
             hooks = self._reviewed_hooks(pins, protected, cache)
             notes += ["%s ships APT hook %s, which starts %s." % hook[:3] for hook in hooks]
             return notes, protected, hashes, hooks

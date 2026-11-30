@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 STATES = ("pending", "approved", "denied", "expired", "running", "done", "failed", "needs_owner_intervention",
-          "superseded")
+          "superseded", "withdrawn")
 # The only legal moves. Owner-side code only: there is no AI-facing way to call transition().
 _MOVES = {"pending": ("approved", "denied", "superseded"), "approved": ("running", "needs_owner_intervention"),
           "running": ("done", "failed", "needs_owner_intervention")}
@@ -98,6 +98,72 @@ class RequestStore:
                     decided REAL, result TEXT)""")
                 db.execute("CREATE INDEX requests_logical ON requests(logical_key, state)")
                 db.execute("PRAGMA user_version = %d" % self.SCHEMA)
+            # Additive table: older releases can still read the existing request schema after rollback.
+            db.execute("""CREATE TABLE IF NOT EXISTS install_previews (
+                request_id TEXT PRIMARY KEY, attempt TEXT NOT NULL,
+                state TEXT NOT NULL, updated REAL NOT NULL, detail TEXT NOT NULL)""")
+
+    def pending_for_client(self, *, owner, device, client):
+        """List only the caller's own pending requests, without exposing stored payloads."""
+        with self._tx() as db:
+            self._expire(db)
+            return [self._receipt(row) for row in db.execute(
+                "SELECT * FROM requests WHERE owner=? AND device=? AND client=? AND state='pending' "
+                "ORDER BY created LIMIT 100", (owner, device, client)).fetchall()]
+
+    def withdraw(self, request_id_value, *, owner, device, client):
+        """A proposer may withdraw ONLY its own pending request. Never approves, denies or interrupts an install."""
+        if type(request_id_value) is not str or not _REQUEST_ID.fullmatch(request_id_value):
+            raise RequestError("unknown_request")
+        with self._tx() as db:
+            self._expire(db)
+            row = db.execute("SELECT * FROM requests WHERE request_id=? AND owner=? AND device=? AND client=?",
+                             (request_id_value, owner, device, client)).fetchone()
+            if row is None:
+                raise RequestError("unknown_request")
+            if row["state"] != "pending":
+                raise RequestError("request_not_pending")
+            db.execute("UPDATE requests SET state='withdrawn', decided=? WHERE request_id=? AND state='pending'",
+                       (self.clock(), request_id_value))
+            db.execute("UPDATE install_previews SET state='withdrawn', updated=?, detail='request_withdrawn' "
+                       "WHERE request_id=?", (self.clock(), request_id_value))
+            return {"request_id": request_id_value, "state": "withdrawn", "kind": row["kind"],
+                    "changed_anything": False}
+
+    def preview_begin(self, rid, attempt):
+        with self._tx() as db:
+            self._expire(db)
+            row = db.execute("SELECT kind, state FROM requests WHERE request_id=?", (rid,)).fetchone()
+            if row is None or row["kind"] != "install" or row["state"] != "pending":
+                raise RequestError("request_not_pending")
+            db.execute("DELETE FROM install_previews WHERE request_id IN "
+                       "(SELECT request_id FROM requests WHERE state!='pending') AND updated<?",
+                       (self.clock() - 86400,))
+            db.execute("INSERT INTO install_previews VALUES (?,?, 'preparing', ?, '') "
+                       "ON CONFLICT(request_id) DO UPDATE SET attempt=excluded.attempt, state='preparing', "
+                       "updated=excluded.updated, detail=''", (rid, attempt, self.clock()))
+
+    def preview_finish(self, rid, attempt, state, detail=""):
+        if state not in ("ready", "failed", "interrupted"):
+            raise RequestError("invalid_preview_state")
+        with self._tx() as db:
+            self._expire(db)
+            changed = db.execute("UPDATE install_previews SET state=?,updated=?,detail=? "
+                                 "WHERE request_id=? AND attempt=? AND state='preparing' "
+                                 "AND EXISTS(SELECT 1 FROM requests WHERE request_id=? AND state='pending')",
+                                 (state, self.clock(), detail[:100], rid, attempt, rid)).rowcount
+            return changed == 1
+
+    def preview_status(self, rid):
+        with self._tx() as db:
+            row = db.execute("SELECT state,updated,detail FROM install_previews WHERE request_id=?", (rid,)).fetchone()
+            return dict(row) if row else None
+
+    def recover_previews(self):
+        """On owner service restart, never treat an old inspection/challenge as fresh approval evidence."""
+        with self._tx() as db:
+            db.execute("UPDATE install_previews SET state='interrupted', updated=?, detail='owner_service_restarted' "
+                       "WHERE state IN ('preparing','ready')", (self.clock(),))
 
     @contextmanager
     def _tx(self):
@@ -117,6 +183,9 @@ class RequestStore:
 
     def _expire(self, db):
         db.execute("UPDATE requests SET state='expired' WHERE state='pending' AND expires<=?", (self.clock(),))
+        db.execute("UPDATE install_previews SET state='interrupted', updated=?, detail='request_expired' "
+                   "WHERE state IN ('preparing','ready') AND request_id IN "
+                   "(SELECT request_id FROM requests WHERE state='expired')", (self.clock(),))
 
     def submit(self, *, kind, software, device, owner, proposer, payload, summary, expires):
         """File a request. Returns (receipt, created_new). Idempotent for the same payload."""

@@ -80,6 +80,65 @@ class ApprovalFlow:
         # stay responsive during a long install. Progress is the request's durable state (running -> done...).
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stynpilot-approve") if background else None
         self._views, self._states, self._enroll_sessions = {}, {}, {}
+        self._preview_pool = None
+        self._preview = None   # at most one pending/running large-plan inspection per owner service
+        if background and hasattr(self.store, "recover_previews"):
+            self.store.recover_previews()
+
+    def _large_install_pair(self, request_id, payload):
+        """One bounded worker; polling a page never repeats the download or creates another approval."""
+        with self._lock:
+            now = self.clock()
+            item = self._preview
+            if item is not None and item["future"].done():
+                try:
+                    _, finished = item["future"].result()
+                except Exception:
+                    finished = now
+                if item["request_id"] != request_id or now - finished > 60:
+                    self._preview = item = None
+            if item is not None:
+                if item["request_id"] != request_id:
+                    raise ApprovalError("install_preview_other_request")
+                if not item["future"].done():
+                    raise ApprovalError("install_preview_preparing")
+                try:
+                    pair, _ = item["future"].result()
+                except Exception as error:
+                    self._preview = None
+                    code = getattr(error, "code", "unavailable")
+                    if code in ("busy", "restore_admission_busy"):
+                        raise ApprovalError("install_preview_other_request") from None
+                    raise ApprovalError("installer_refused_%s" % code) from None
+                return pair["approve"], pair["deny"]
+            if self._preview_pool is None:
+                self._preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stynpilot-preview")
+            attempt = secrets.token_hex(16)
+            journal = hasattr(self.store, "preview_begin")
+            if journal:
+                try:
+                    self.store.preview_begin(request_id, attempt)
+                except RequestError as error:
+                    raise ApprovalError(error.code) from None
+            def prepare():
+                try:
+                    receipt = self.store.status(request_id, owner=payload.get("owner"), device=payload.get("device"))
+                    if receipt["state"] != "pending":
+                        raise ApprovalError("request_not_pending")
+                    pair = self.broker.challenge_pair(payload)
+                    if journal and not self.store.preview_finish(request_id, attempt, "ready"):
+                        raise ApprovalError("request_not_pending")
+                    return pair, self.clock()
+                except Exception as error:
+                    if journal:
+                        code = str(getattr(error, "code", "unavailable"))
+                        self.store.preview_finish(request_id, attempt,
+                                                  "interrupted" if code in ("busy", "restore_admission_busy") else "failed",
+                                                  code)
+                    raise
+            future = self._preview_pool.submit(prepare)
+            self._preview = {"request_id": request_id, "future": future}
+            raise ApprovalError("install_preview_preparing")
 
     def _sweep(self):
         now = self.clock()
@@ -98,11 +157,19 @@ class ApprovalFlow:
             raise ApprovalError("unknown_request") from None
         if receipt is None or receipt["state"] != "pending":
             raise ApprovalError("request_not_pending")
-        try:
-            approve = self.broker.challenge(payload, "approve")
-            deny = self.broker.challenge(payload, "deny")
-        except Exception as error:
-            raise ApprovalError("installer_refused_%s" % getattr(error, "code", "unavailable")) from None
+        if (self._pool is not None and payload.get("kind", "install") == "install"
+                and sum(len(step.get("packages", [])) for step in payload.get("steps", [])) > 32
+                and callable(getattr(self.broker, "challenge_pair", None))):
+            approve, deny = self._large_install_pair(request_id, payload)
+        else:
+            try:
+                approve = self.broker.challenge(payload, "approve")
+                deny = self.broker.challenge(payload, "deny")
+            except Exception as error:
+                raise ApprovalError("installer_refused_%s" % getattr(error, "code", "unavailable")) from None
+        # A withdrawal during preparation must never leave a usable approval page.
+        if self.store.status(request_id, owner=payload.get("owner"), device=payload.get("device"))["state"] != "pending":
+            raise ApprovalError("request_not_pending")
         for challenge in (approve, deny):                       # the text must be exactly what the root produced
             if summary_hash(list(challenge.get("summary", []))) != challenge.get("summary_sha256"):
                 raise ApprovalError("summary_altered_in_transit")

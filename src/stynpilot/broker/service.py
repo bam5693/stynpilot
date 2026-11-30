@@ -134,6 +134,8 @@ class BrokerService:
             raise ValueError("The enrolled owner UID is required")
         self.path, self.executor, self.allowed_uid = Path(socket_path), executor, allowed_uid
         self._busy = threading.Lock()
+        self._preview_lock = threading.Lock()
+        self._preview_active = None
         self._sock = None
         self._abstract = None
         self._transport = None
@@ -191,6 +193,35 @@ class BrokerService:
                 if type(rid) is not str or not _HEX64.fullmatch(rid):
                     return {"ok": False, "error": "invalid_request"}
                 return {"ok": True, "status": self.executor.status(rid)}
+            if op == "preview_cancel":
+                rid = message.get("request_id")
+                if type(rid) is not str or not _HEX64.fullmatch(rid):
+                    return {"ok": False, "error": "invalid_request"}
+                with self._preview_lock:
+                    active = self._preview_active
+                    if active is None or active[0] != rid:
+                        return {"ok": True, "result": {"state": "not_active"}}
+                    active[1].set()
+                    return {"ok": True, "result": {"state": "cancellation_requested"}}
+            if op == "challenge_pair":
+                payload = message.get("payload")
+                if type(payload) is not dict:
+                    return {"ok": False, "error": "invalid_request"}
+                from ..requests import request_id
+                rid = request_id(payload)[0]
+                if not self._busy.acquire(blocking=False):
+                    return {"ok": False, "error": "busy"}
+                stop = threading.Event()
+                deadline = time.monotonic() + 1500
+                try:
+                    with self._preview_lock:
+                        self._preview_active = (rid, stop)
+                    return {"ok": True, "result": self.executor.challenge_pair(
+                        payload, cancelled=lambda: stop.is_set() or time.monotonic() >= deadline)}
+                finally:
+                    with self._preview_lock:
+                        self._preview_active = None
+                    self._busy.release()
             if op == "challenge":
                 payload = message.get("payload")
                 if isinstance(payload, dict) and payload.get("kind") == "runner" and (
@@ -550,6 +581,13 @@ class BrokerClient:
 
     def status(self, request_id):
         return self._ask({"op": "status", "request_id": request_id}, 30)["status"]
+
+    def preview_cancel(self, request_id):
+        return self._ask({"op": "preview_cancel", "request_id": request_id}, 15)["result"]
+
+    def challenge_pair(self, payload):
+        # Package verification can take minutes; only the bounded owner preview worker calls this.
+        return self._ask({"op": "challenge_pair", "payload": payload}, 1800)["result"]
 
     def challenge(self, payload, decision):
         return self._ask({"op": "challenge", "payload": payload, "decision": decision}, 30)["challenge"]

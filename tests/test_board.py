@@ -4,6 +4,8 @@ Simulated only: temporary SQLite files and a controlled clock. No ChatGPT, Claud
 Most tests are carried over unchanged from the GitLab prototype; ReviewTests are new.
 """
 import json
+import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -602,3 +604,49 @@ class ToolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Dev48RoleTests(unittest.TestCase):
+    """Dev48: work tasks carry a role (code, debug, test, security-review); older boards are migrated in place."""
+
+    def setUp(self):
+        import sqlite3
+        self.sqlite3 = sqlite3
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.chmod(self.tmp, 0o700)
+
+    def enroll(self, board):
+        board.enroll_assistant("chatgpt-client", "chatgpt", "chatgpt", ["app"], can_assign=True)
+        board.enroll_assistant("claude-client", "claude", "claude", ["app"])
+
+    def test_roles_are_validated_stored_and_shown(self):
+        board = Board(self.tmp / "b.sqlite3")
+        self.enroll(board)
+        plain = board.create("chatgpt-client", "app", "Plain task", claims=["path:a.py"])
+        self.assertEqual(plain["role"], "code")
+        for role in ("debug", "test", "security-review"):
+            task = board.create("chatgpt-client", "app", "Task " + role, assignee="claude-client",
+                                claims=["path:%s.py" % role], role=role)
+            self.assertEqual(task["role"], role)
+        with self.assertRaises(Denied) as bad:
+            board.create("chatgpt-client", "app", "Bad", claims=["path:x.py"], role="root")
+        self.assertEqual(bad.exception.code, "bad_role")
+
+    def test_an_existing_board_without_roles_is_migrated_and_keeps_its_tasks(self):
+        path = self.tmp / "old.sqlite3"
+        board = Board(path)
+        self.enroll(board)
+        old = board.create("chatgpt-client", "app", "Made before Dev48", claims=["path:old.py"])
+        db = self.sqlite3.connect(path)          # simulate the pre-Dev48 table: no role column
+        ddl = cc.SCHEMA[cc.SCHEMA.index("CREATE TABLE IF NOT EXISTS tasks("):].split(";")[0]
+        ddl = ddl.replace(", role TEXT NOT NULL DEFAULT 'code')", ")").replace("IF NOT EXISTS tasks(", "tasks(")
+        self.assertNotIn("role", ddl)
+        cols = ",".join(c for c in [r[1] for r in db.execute("PRAGMA table_info(tasks)")] if c != "role")
+        db.executescript("ALTER TABLE tasks RENAME TO t_old; %s; INSERT INTO tasks SELECT %s FROM t_old; DROP TABLE t_old;"
+                         % (ddl, cols))
+        db.close()
+        again = Board(path)
+        tasks = again.list_tasks("chatgpt-client", "app", include_finished=True)
+        self.assertEqual([(t["task_id"], t["role"]) for t in tasks], [(old["task_id"], "code")])
+        self.assertEqual(again.create("chatgpt-client", "app", "After", claims=["path:new.py"], role="test")["role"], "test")

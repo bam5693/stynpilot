@@ -521,3 +521,15 @@ class SystemdStoppedTests(unittest.TestCase):
         self.assertFalse(self.check("", code=4))
         with patch.object(jobs_mod.subprocess, "run", side_effect=OSError):
             self.assertFalse(jobs_mod.SystemdBackend().stopped("a" * 32))
+
+
+class Dev48RoleGuidanceTests(DispatcherCase):
+    def test_the_role_changes_the_instructions_never_the_writable_paths(self):
+        from stynpilot.server.local_workers import ROLE_GUIDANCE
+        self.delegate(claims=("path:reports/security.md",), title="Review the parser", role="security-review")
+        self.dispatcher.tick()
+        job = self.fx.started[0]
+        text = self.fx.files[("app", job["task_file"])]
+        self.assertIn(ROLE_GUIDANCE["security-review"], text)
+        self.assertIn("ONLY these paths", text)
+        self.assertEqual(job["writable"], ["reports/security.md"])

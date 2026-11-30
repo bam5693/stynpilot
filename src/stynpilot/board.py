@@ -62,6 +62,9 @@ REF = re.compile(r"(issue|mr|pr|branch):[A-Za-z0-9._/#!@-]{1,160}|commit:[0-9a-f
 COMMIT_REF = re.compile(r"commit:[0-9a-f]{40}")
 TASK_ID = re.compile(r"[0-9a-f]{16}")
 TASK_KINDS = ("work", "review")
+# Dev48 worker roles: what kind of work a ``work`` task is. A role changes the instructions a worker receives, never its
+# authority: the claims still decide what may be written, and every action still passes GREEN/YELLOW/BLACK.
+TASK_ROLES = ("code", "debug", "test", "security-review")
 VERDICTS = ("approve", "approve-with-changes", "object")
 ACTIVE = ("queued", "running")
 SCHEMA = """
@@ -74,7 +77,7 @@ CREATE TABLE IF NOT EXISTS tasks(task_id TEXT PRIMARY KEY, project TEXT NOT NULL
   lease_id TEXT, lease_deadline REAL, progress INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
   result TEXT NOT NULL DEFAULT '', created REAL NOT NULL, updated REAL NOT NULL,
   task_kind TEXT NOT NULL DEFAULT 'work', parent_task_id TEXT, review_round INTEGER NOT NULL DEFAULT 0,
-  depth INTEGER NOT NULL DEFAULT 0, verdict TEXT);
+  depth INTEGER NOT NULL DEFAULT 0, verdict TEXT, role TEXT NOT NULL DEFAULT 'code');
 CREATE INDEX IF NOT EXISTS tasks_active ON tasks(project, state);
 CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_task_id);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, actor TEXT NOT NULL,
@@ -157,6 +160,9 @@ class Board:
         db = sqlite3.connect(self.path, isolation_level=None, timeout=10)
         try:
             db.executescript(SCHEMA)
+            # Dev48: boards created by earlier versions get the role column (existing tasks are ``code``).
+            if "role" not in {r[1] for r in db.execute("PRAGMA table_info(tasks)")}:
+                db.execute("ALTER TABLE tasks ADD COLUMN role TEXT NOT NULL DEFAULT 'code'")
         finally:
             db.close()
 
@@ -306,7 +312,7 @@ class Board:
     def _view(self, db, row, *, with_description=False, lease=False):
         names = {r["client_id"]: r["name"] for r in db.execute("SELECT client_id,name FROM assistants")}
         view = {"task_id": row["task_id"], "project": row["project"], "title": redact.redact(row["title"])[0],
-                "kind": row["task_kind"], "parent_task_id": row["parent_task_id"],
+                "kind": row["task_kind"], "role": row["role"], "parent_task_id": row["parent_task_id"],
                 "state": row["state"], "priority": row["priority"], "assignee": names.get(row["assignee"]),
                 "created_by": names.get(row["creator"]), "claims": json.loads(row["claims"]),
                 "ref": row["ref"], "progress": row["progress"], "note": redact.redact(row["note"])[0],
@@ -396,7 +402,7 @@ class Board:
 
     # -- assistant operations -------------------------------------------------------------
     def create(self, client_id, project, title, *, description="", assignee=None, claims=(), priority=3,
-               ref=None, kind="work", parent_task_id=None):
+               ref=None, kind="work", parent_task_id=None, role="code"):
         def body(db):
             proj = _name(project)
             me = self._me(db, client_id, proj)
@@ -406,6 +412,8 @@ class Board:
             level = _int(priority, 1, 5)
             if kind not in TASK_KINDS:
                 raise Denied("bad_kind")
+            if role not in TASK_ROLES or (kind == "review" and role != "code"):
+                raise Denied("bad_role")
             if ref is not None and (type(ref) is not str or not REF.fullmatch(ref)):
                 raise Denied("bad_ref")
             if type(claims) not in (list, tuple) or len(claims) > 8:
@@ -440,11 +448,11 @@ class Board:
             task_id, now = secrets.token_hex(8), self.clock()
             stored = sorted({"%s:%s" % c for c in parsed})
             db.execute("""INSERT INTO tasks(task_id,project,title,norm_title,description,creator,assignee,priority,
-                state,claims,ref,attempts,created,updated,task_kind,parent_task_id,review_round,depth)
-                VALUES(?,?,?,?,?,?,?,?,'queued',?,?,0,?,?,?,?,?,?)""",
+                state,claims,ref,attempts,created,updated,task_kind,parent_task_id,review_round,depth,role)
+                VALUES(?,?,?,?,?,?,?,?,'queued',?,?,0,?,?,?,?,?,?,?)""",
                        (task_id, proj, head, norm, text, client_id, target_id, level, json.dumps(stored), ref,
-                        now, now, kind, parent_task_id, review_round, depth))
-            self._event(db, client_id, "create", task_id, "assignee=%s kind=%s" % (target["name"], kind))
+                        now, now, kind, parent_task_id, review_round, depth, role))
+            self._event(db, client_id, "create", task_id, "assignee=%s kind=%s role=%s" % (target["name"], kind, role))
             return self._view(db, self._row(db, task_id))
         return self._run(client_id, "create", body)
 
@@ -749,10 +757,10 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
 
     def create(project: str, title: str, description: str = "", assignee_client_id: str = "",
                claims: list[str] | None = None, priority: int = 3, ref: str = "", kind: str = "work",
-               parent_task_id: str = "") -> dict:
+               parent_task_id: str = "", role: str = "code") -> dict:
         return call(board.create, project, title, description=description, assignee=assignee_client_id or None,
                     claims=claims or [], priority=priority, ref=ref or None, kind=kind,
-                    parent_task_id=parent_task_id or None)
+                    parent_task_id=parent_task_id or None, role=role)
 
     def claim() -> dict:
         return call(board.claim)
@@ -787,7 +795,8 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
              "Acknowledge an instruction you received for the task you hold." + note, ack, BOARD_WRITE),
             ("commander_task_create", "Add a task to the shared board",
              "Add a work task, or a review task (kind='review' with parent_task_id) for a different assistant "
-             "to check another task. Claims (path:, branch:, mr:, pr:, issue:) must not overlap active work."
+             "to check another task. Claims (path:, branch:, mr:, pr:, issue:) must not overlap active work. "
+             "role (work tasks): code, debug, test or security-review; it changes the worker's instructions, never its permissions."
              + note, create, BOARD_WRITE),
             ("commander_task_claim", "Take your next assigned task",
              "Claim your highest-priority queued task and receive a lease id." + note, claim, BOARD_WRITE),

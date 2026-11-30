@@ -168,6 +168,30 @@ class HarnessInputTests(unittest.TestCase):
                               env=dict(os.environ, **(env or {})))
         return done.returncode, json.loads(done.stdout.strip().splitlines()[-1])
 
+    def stale(self):
+        out = Path(self.ws, "stynpilot-browser-results")
+        out.mkdir(exist_ok=True)
+        Path(out, "report.json").write_text(json.dumps({"ok": True, "complete": True, "exit_code": 0}))
+        Path(out, "home-mobile.png").write_bytes(b"\x89PNG\r\n\x1a\nold")
+        return out
+
+    def test_a_refused_run_never_leaves_the_previous_report_behind(self):
+        # Dev48: on Dev47 a refused spec/config/filter returned before the results folder was replaced, so the
+        # previous run's ok:true report.json and screenshots were read as the new result.
+        Path(self.ws, "b.json").write_text("{}")
+        Path(self.ws, "playwright.config.js").write_text("module.exports = {}")
+        for args, error in ((("missing.json",), "spec_path_invalid"), (("b.json",), "version_must_be_1"),
+                            (("b.json", "tests"), "filter_needs_a_playwright_config"),
+                            (("playwright.config.js",), "playwright_test_not_installed"),
+                            ((), "one spec or Playwright config expected")):
+            out = self.stale()
+            done = subprocess.run([_node(), str(HARNESS), *args], cwd=self.ws, capture_output=True, text=True, timeout=120)
+            self.assertEqual(done.returncode, 2, args)
+            report = json.loads(Path(out, "report.json").read_text())
+            self.assertEqual((report["ok"], report["complete"], report["exit_code"]), (False, False, 2), args)
+            self.assertIn(error if error != "spec_path_invalid" else "spec", report["error"], args)
+            self.assertEqual(sorted(os.listdir(out)), ["report.json"], args)
+
     def test_javascript_files_get_a_clear_answer_instead_of_spec_not_json(self):
         Path(self.ws, "tests").mkdir()
         Path(self.ws, "tests", "smoke.spec.js").write_text("require('@playwright/test')")

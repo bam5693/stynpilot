@@ -37,6 +37,7 @@ Containers are refused until their own reviewed executor exists.
 from __future__ import annotations
 
 import hashlib
+import logging
 import json
 import os
 import pwd
@@ -85,6 +86,14 @@ LIMITS = ("This is a bounded package rollback, not a system snapshot. It restore
           "added or upgraded, their dpkg-tracked settings files and their auto/manual marks. It does not restore "
           "application data, untracked files, service state, changes made by package scripts outside those files, "
           "or other packages changed while it ran.")
+
+
+def _best_effort(function, *args):
+    """Diagnostic journaling must never change an enforcement outcome."""
+    try:
+        function(*args)
+    except (OSError, ValueError, managed_activity.ActivityError):
+        logging.getLogger("stynpilot.installer").warning("diagnostic record not written: %s", function.__name__)
 
 
 class ExecutionDenied(Exception):
@@ -624,6 +633,8 @@ class Executor:
                 raise ExecutionDenied("deckplay_publication_requires_passkey")
             if payload.get("action") in (CONTAIN, UNCONTAIN):
                 raise ExecutionDenied("local_ai_containment_requires_passkey")
+            if payload.get("action") == "local_ai_runtime":
+                raise ExecutionDenied("local_ai_runtime_requires_passkey")
             if payload.get("action") == "repository_mirror_sync":
                 raise ExecutionDenied("mirror_requires_passkey")
             if payload.get("action") == "board_enroll":
@@ -930,6 +941,8 @@ class Executor:
             return self._check_publish_payload(payload)
         if action in (CONTAIN, UNCONTAIN):
             return self._check_contain_payload(payload)
+        if action == "local_ai_runtime":
+            return self._check_runtime_payload(payload)
         if action in ("repository_mirror_sync", "mirror_destination"):
             return self._check_mirror_payload(payload)
         if action == "board_enroll":
@@ -1219,6 +1232,88 @@ class Executor:
         if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
             raise ExecutionDenied("local_ai_containment_decision_unavailable")
         return payload
+
+    def _runtime_forbidden(self):
+        """AI-writable trees an Ollama release folder may never be copied from."""
+        trees = []
+        projects = getattr(self.jobs, "projects_dir", None) if self.jobs is not None else None
+        if type(projects) is str and projects:
+            trees += [projects, os.path.join(os.path.dirname(projects), ".local/state/stynpilot")]
+        return trees
+
+    @property
+    def _runtime_root(self):
+        from . import ollama_runtime
+        return getattr(self, "runtime_root", None) or ollama_runtime.RUNTIME_ROOT
+
+    def _check_runtime_payload(self, payload):
+        """Dev45: grant (exact root-held runtime tree and executable digests) or revoke the managed Ollama policy."""
+        from . import ollama_runtime
+        keys = self._RUNNER_KEYS | {"client", "mode", "tree_sha256", "executable_sha256", "files", "bytes"}
+        if (set(payload) != keys or payload["owner"] != self.owner or payload["device"] != self.device
+                or payload["name"] != ollama_runtime.NAME or type(payload["client"]) is not str
+                or not lab.CLIENT.fullmatch(payload["client"]) or payload["mode"] not in ("grant", "revoke")):
+            raise ExecutionDenied("local_ai_runtime_invalid")
+        if self.passkeys is None or type(self.owner_uid) is not int or self.owner_uid <= 0:
+            raise ExecutionDenied("local_ai_runtime_unavailable")
+        try:
+            if payload["mode"] == "grant":
+                ollama_runtime.verify_tree(payload["tree_sha256"], root=self._runtime_root,
+                                           executable=payload["executable_sha256"])
+                described = ollama_runtime.describe(payload["tree_sha256"], root=self._runtime_root)
+                if (payload["files"], payload["bytes"]) != (described["files"], described["bytes"]):
+                    raise ExecutionDenied("local_ai_runtime_invalid")
+            elif (payload["tree_sha256"], payload["executable_sha256"], payload["files"], payload["bytes"]) != ("", "", 0, 0):
+                raise ExecutionDenied("local_ai_runtime_invalid")
+        except managed_activity.ActivityError as error:
+            raise ExecutionDenied(error.code) from None
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("local_ai_runtime_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("local_ai_runtime_decision_unavailable")
+        return payload
+
+    def _runtime_identity(self):
+        from . import ollama_runtime
+        from .. import local_ai_containment
+        return ollama_runtime.running_executable(local_ai_containment.owner_systemctl(
+            self.owner_uid, ["show", "--no-pager", "--property=MainPID", ollama_runtime.UNIT]))
+
+    def _runtime_start(self):
+        from . import ollama_runtime
+        from .. import local_ai_containment
+        with self.runs._tx() as db:
+            paused = automation_policy.current(db)["paused"]
+        return ollama_runtime.start(
+            ollama_runtime.read_policy(self.dir),
+            systemctl=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv),
+            launch=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv, launch=True),
+            identity=self._runtime_identity, claim_held=managed_activity.held(self.dir), paused=paused,
+            root=self._runtime_root)
+
+    def _local_ai_runtime(self, payload):
+        from . import ollama_runtime
+        rid = payload_hash(payload)[0]
+        if payload["mode"] == "revoke":
+            return {"ok": True, "action": payload["action"], "mode": "revoke",
+                    "removed": ollama_runtime.remove_policy(self.dir),
+                    "note": "Future starts are refused; a running service keeps running until it is stopped."}
+        ollama_runtime.verify_tree(payload["tree_sha256"], root=self._runtime_root,
+                                   executable=payload["executable_sha256"])
+        try:
+            ollama_runtime.write_policy(self.dir, rid, payload["tree_sha256"], payload["executable_sha256"])
+        except (OSError, vault.VaultError):
+            raise managed_activity.ActivityError("local_ai_runtime_policy_write_failed") from None
+        try:
+            started = self._runtime_start()
+        except managed_activity.ActivityError as error:
+            started = {"started": False, "stopped": error.code}
+        return {"ok": True, "action": payload["action"], "mode": "grant", "policy": "approved",
+                "tree_sha256": payload["tree_sha256"], "start": started}
 
     _CONTAINMENT_RECORD = "local-ai-containment.json"
 
@@ -1565,6 +1660,8 @@ class Executor:
             return self._deckplay_publish(payload)
         if action in (CONTAIN, UNCONTAIN):
             return self._local_ai_contain(payload)
+        if action == "local_ai_runtime":
+            return self._local_ai_runtime(payload)
         if action == "board_enroll":
             return {"ok": True, "action": action, "client": payload["client"], "state": "approved"}
         if action == "tool_install":
@@ -1614,6 +1711,8 @@ class Executor:
                 raise managed_activity.ActivityError("activity_claim_changed")
             stop_and_verify(self.owner_uid)
             managed_activity.finish(self.dir, "inference", payload["name"])
+            from ..inference_settlement import unbind
+            _best_effort(unbind, self.dir)
             return {"ok": True, "action": action, "service_stopped": True}
         path = self._workspace_path(payload["name"])
         if action == "enroll":
@@ -1629,6 +1728,46 @@ class Executor:
                 "failed": list(state.get("failed", [])), "unverified": list(state.get("unverified", [])),
                 "diagnostics": clean_diagnostics(state.get("diagnostics")),
                 "version": str(state.get("version", ""))[:40], "at": state.get("at")}
+
+    def _settlement_evidence(self, job_id, *, deadline, finishing):
+        """Dev45 review B1: positive evidence that EVERYTHING the exact claim covers is quiet.
+
+        Text claim: the model server is idle (or the claim is from a previous boot). Coding claim: additionally the bound
+        coding job is natively proven stopped; an id that never started is durably recorded as settled (only when
+        finishing, under exclusive admission) so a delayed start can never run. Never cancels a live job. A claim with
+        no valid binding (older builds) is refused here; the owner passkey settlement remains for it.
+        """
+        from ..inference_settlement import binding, previous_boot, verify_idle, record_evidence, IdleUnverified
+        record = binding(self.dir, job_id)
+        if record is None:
+            raise ExecutionDenied("inference_claim_unbound_needs_owner_settlement")
+        outcome = None
+        if record["coding_job_id"] is not None:
+            coding = record["coding_job_id"]
+            if self.jobs is None:
+                raise ExecutionDenied("runner_not_available")
+            try:
+                state = self.jobs.coding_state(coding)
+            except JobError as error:
+                if error.code != "unknown_job":
+                    raise ExecutionDenied(error.code) from None
+                state = None
+            if state is not None and state.get("stopped") is not True:
+                _best_effort(record_evidence, self.dir, job_id, {"reason": "coding_job_active", "samples": 0})
+                raise ExecutionDenied("coding_job_not_proven_stopped")
+            if finishing and (state is None or state["state"] == "running"):
+                # Never started: record it settled. Running but proven stopped: record the loss. Not a force-stop.
+                if self.jobs.settle(coding).get("stopped") is not True:
+                    raise ExecutionDenied("coding_job_not_proven_stopped")
+            outcome = "coding_job_stopped"
+        if previous_boot(record):
+            return {"reason": None, "outcome": "previous_boot", "samples": 0}
+        try:
+            evidence = verify_idle(self.owner_uid) if deadline is None else verify_idle(self.owner_uid, deadline=deadline)
+        except IdleUnverified as unverified:
+            _best_effort(record_evidence, self.dir, job_id, unverified.evidence)
+            raise
+        return evidence if outcome is None else dict(evidence, coding=outcome)
 
     def runner_call(self, call, args, *, confirm=None):
         """GREEN runner operations (owner-only socket, no approval): refused while an upgrade runs."""
@@ -1647,7 +1786,8 @@ class Executor:
             except (OSError, KeyError, managed_activity.ActivityError) as error:
                 raise ExecutionDenied(getattr(error, "code", "inference_fence_unavailable")) from None
         if call in {"user_service_change", "software_install_routine", "software_artifact_change",
-                    "deps_fetch_npm", "lab_fetch", "lab_start", "run", "coding_run", "inference_claim"}:
+                    "deps_fetch_npm", "lab_fetch", "lab_start", "run", "coding_run", "inference_claim",
+                    "local_ai_runtime_start"}:
             with self.runs._tx() as db:
                 if automation_policy.current(db)["paused"]:
                     raise ExecutionDenied("delegated_automation_paused")
@@ -1698,6 +1838,64 @@ class Executor:
             return self._archive_call(call, args)
         if call == "mirror_plan":
             return self._mirror_plan(args)
+        if call == "worker_tools_status":
+            # Dev45: GREEN, read-only. Re-verifies the root-held pinned tools; booleans and fixed codes only.
+            if args:
+                raise ExecutionDenied("runner_call_invalid")
+            from . import tools as worker_tools
+            report = {}
+            for name, check in (("opencode", worker_tools.verified_opencode), ("browser", worker_tools.verified_browser)):
+                try:
+                    check()
+                    report[name] = {"installed": True, "verified": True}
+                except worker_tools.ToolError as error:
+                    report[name] = {"installed": not error.code.endswith("_not_installed"), "verified": False,
+                                    "error": error.code}
+                except OSError:
+                    report[name] = {"installed": None, "verified": False, "error": "tool_state_unreadable"}
+            try:
+                report["guest_confinement_proven"] = bool(self.lab is not None and self.lab.guest_confinement_passed())
+            except Exception:                              # noqa: BLE001 - unknown is not proven
+                report["guest_confinement_proven"] = False
+            return report
+        if call in ("local_ai_runtime_capture", "local_ai_runtime_status", "local_ai_runtime_start"):
+            # Dev45: GREEN. capture copies an owner release folder into the root-held store (launches nothing);
+            # start runs only the owner-approved root-held runtime and proves the running executable.
+            from . import ollama_runtime
+            from .. import local_ai_containment
+            if type(self.owner_uid) is not int or self.owner_uid <= 0:
+                raise ExecutionDenied("local_ai_runtime_unavailable")
+            try:
+                if call == "local_ai_runtime_capture":
+                    if set(args) != {"source"}:
+                        raise ExecutionDenied("local_ai_runtime_invalid")
+                    policy = ollama_runtime.read_policy(self.dir)
+                    return ollama_runtime.capture(
+                        self.owner_uid, pwd.getpwuid(self.owner_uid).pw_gid, args["source"], root=self._runtime_root,
+                        forbidden=self._runtime_forbidden(), keep={policy["tree_sha256"]} if policy else ())
+                if args:
+                    raise ExecutionDenied("local_ai_runtime_invalid")
+                if call == "local_ai_runtime_start":
+                    return self._runtime_start()
+                policy = ollama_runtime.read_policy(self.dir)
+                unit = ollama_runtime.unit_state(local_ai_containment.owner_systemctl(
+                    self.owner_uid, ollama_runtime.SHOW))
+                intact = managed = None
+                if policy is not None:
+                    try:
+                        exe = ollama_runtime.verify_tree(policy["tree_sha256"], root=self._runtime_root,
+                                                         executable=policy["executable_sha256"])
+                        intact = True
+                        if unit["active"] == "active":
+                            managed = self._runtime_identity() == exe
+                    except managed_activity.ActivityError:
+                        intact = False
+                return {"approved": policy is not None, "runtime_intact": intact, "unit": unit,
+                        "running_is_approved_runtime": managed,
+                        "tree_sha256": policy and policy["tree_sha256"],
+                        "approval_request": policy and policy["request_id"]}
+            except managed_activity.ActivityError as error:
+                raise ExecutionDenied(error.code) from None
         if call == "local_ai_process_evidence":
             # GREEN, read-only, booleans only (Dev42): the owner service names the PID it identified; root checks it is
             # the owner's Ollama in that unit's cgroup before reading its environment and socket table.
@@ -1966,7 +2164,27 @@ class Executor:
                 claim = managed_activity.current(self.dir)
             except managed_activity.ActivityError as error:
                 raise ExecutionDenied(error.code) from None
-            return {"claim": claim if claim and claim["kind"] == "inference" else None}
+            from ..inference_settlement import last_evidence
+            claim = claim if claim and claim["kind"] == "inference" else None
+            evidence = last_evidence(self.dir)
+            if claim is not None and evidence is not None and not evidence.get("damaged") \
+                    and evidence["job_id"] != claim["job_id"]:
+                evidence = None                      # an older job's record says nothing about this claim
+            return {"claim": claim, "settlement_evidence": evidence}
+        if call == "inference_idle_probe":
+            # Dev45: read-only, bounded wait for the exact retained claim's service to become idle. Runs under SHARED
+            # admission so status reads keep working; it never stops a service or clears a claim. The exclusive
+            # inference_finish re-checks the same evidence before clearing.
+            if set(args) != {"job_id"} or type(args["job_id"]) is not str or not managed_activity.ID.fullmatch(args["job_id"]):
+                raise ExecutionDenied("activity_claim_invalid")
+            from ..inference_settlement import PROBE_DEADLINE
+            try:
+                if managed_activity.current(self.dir) != {"kind": "inference", "job_id": args["job_id"]}:
+                    raise ExecutionDenied("activity_claim_changed")
+                evidence = self._settlement_evidence(args["job_id"], deadline=PROBE_DEADLINE, finishing=False)
+            except managed_activity.ActivityError as error:
+                raise ExecutionDenied(error.code) from None
+            return {"ok": True, "evidence": evidence}
         if call in ("inference_claim", "inference_validate") and self.inference_settlement_fence is None:
             raise ExecutionDenied("inference_fence_unavailable")
         if call == "inference_validate":
@@ -1981,7 +2199,9 @@ class Executor:
                 raise ExecutionDenied(error.code) from None
             return {"ok": True}
         if call in ("inference_claim", "inference_finish"):
-            if set(args) != {"job_id"}:
+            coding_job = args.get("coding_job_id") if call == "inference_claim" else None
+            if set(args) - {"coding_job_id"} != {"job_id"} or (call == "inference_finish" and len(args) != 1) or (
+                    "coding_job_id" in args and (type(coding_job) is not str or not managed_activity.ID.fullmatch(coding_job))):
                 raise ExecutionDenied("activity_claim_invalid")
             try:
                 if call == "inference_claim":
@@ -1991,12 +2211,21 @@ class Executor:
                     except LocalAIError as error:
                         raise ExecutionDenied(error.code) from None
                     managed_activity.claim(self.dir, "inference", args["job_id"])
+                    from ..inference_settlement import bind
+                    try:
+                        # Same exclusive admission, before anything can start under the claim (review B1).
+                        bind(self.dir, args["job_id"], coding_job)
+                    except (OSError, ValueError, vault.VaultError, managed_activity.ActivityError):
+                        managed_activity.finish(self.dir, "inference", args["job_id"])   # nothing started yet
+                        raise ExecutionDenied("inference_claim_binding_failed") from None
                 else:
                     if managed_activity.current(self.dir) != {"kind": "inference", "job_id": args["job_id"]}:
                         raise ExecutionDenied("activity_claim_changed")
-                    from ..inference_settlement import verify_idle
-                    verify_idle(self.owner_uid)
+                    from ..inference_settlement import record_evidence, unbind
+                    evidence = self._settlement_evidence(args["job_id"], deadline=None, finishing=True)
                     managed_activity.finish(self.dir, "inference", args["job_id"])
+                    _best_effort(unbind, self.dir)
+                    _best_effort(record_evidence, self.dir, args["job_id"], evidence)
             except managed_activity.ActivityError as error:
                 raise ExecutionDenied(error.code) from None
             return {"ok": True}
@@ -2031,6 +2260,10 @@ class Executor:
                     raise ExecutionDenied("runner_call_invalid")
                 if job_id is not None and type(job_id) is not str:
                     raise ExecutionDenied("runner_call_invalid")
+                from ..inference_settlement import binding
+                bound = binding(self.dir, relay_id) if type(relay_id) is str else None
+                if bound is None or bound["coding_job_id"] != job_id:
+                    raise ExecutionDenied("coding_job_not_bound_to_the_inference_claim")   # review B1
                 self._require_guest_confinement()
                 extras = {k: v for k, v in (("writable", writable), ("job_id", job_id)) if v is not None}
             else:

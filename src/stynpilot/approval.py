@@ -154,6 +154,8 @@ class ApprovalFlow:
             required = "repository_credential_requires_passkey"
         if payload.get("action") in ("local_ai_contain", "local_ai_contain_rollback"):
             required = "local_ai_containment_requires_passkey"
+        if payload.get("action") == "local_ai_runtime":
+            required = "local_ai_runtime_requires_passkey"
         with self._lock:
             self._sweep()
             if len(self._views) >= MAX_VIEWS:

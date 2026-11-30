@@ -28,12 +28,14 @@ REQUIRED = ("identity", "no_capabilities", "no_new_privs", "hidden_paths", "home
 # Only where the backend applies the systemd syscall filter (the Ryzen): the identity-changing calls the filter still denies must KILL a
 # process that tries them. setfsuid is the one exception the filter allows (Python 3.14 on Ubuntu 26.04 calls it while loading native
 # extensions); fs_identity_fixed proves it can never select another identity.
-STRICT_REQUIRED = ("setid_calls_denied",)
+STRICT_REQUIRED = ("setid_calls_denied", "chown_identity_fixed")
+# Dev46.1: fchown is the second allowed exception (Node's file copy calls it). chown_identity_fixed proves that the job can neither
+# give its file to root or the owner nor change its group, and that a no-op on its own file is harmless.
 OPTIONAL = ("limit_pids", "limit_memory", "limit_fsize", "limit_tmp", "limit_io")              # must match when readable; REQUIRED (fails if unseen) on a backend that enforces limits
 SOCKET_GLOBS = ("/run/*.sock", "/run/*/*.sock", "/run/dbus/system_bus_socket", "/run/systemd/private", "/run/systemd/*/private",
                 "/run/user/*/bus", "/run/user/*/*/bus", "/var/run/docker.sock", "/run/containerd/containerd.sock")
 TASKS, MEMORY_MB, SECONDS = 64, 256, 40
-DIAG_NAMES = OPTIONAL + ("cgroup_path", "limits_unreadable", "setid_calls_denied")
+DIAG_NAMES = OPTIONAL + ("cgroup_path", "limits_unreadable", "setid_calls_denied", "chown_identity_fixed")
 
 PROBE = r'''
 import json, os, pwd, socket, sys
@@ -101,6 +103,33 @@ def denied(number):
 codes = [(n, denied(n)) for n in (105, 113, 117, 116, 126)]
 say(all(code == "-31" for _, code in codes), "setid_calls_denied")
 print("DIAG setid_calls_denied -31 " + ",".join("%d:%s" % pair for pair in codes), flush=True)   # setfsgid, setuid, setresuid, setgroups
+CHOWN = r"""
+import os, sys, tempfile
+fd, name = tempfile.mkstemp(dir="/tmp")
+out = []
+for uid, gid in ((0, 0), (int(sys.argv[1]), -1), (-1, 0), (-1, int(sys.argv[2]) + 1)):
+    try:
+        os.fchown(fd, uid, gid)
+        out.append("changed")
+    except PermissionError:
+        out.append("EPERM")
+os.fchown(fd, os.getuid(), os.getgid())                            # the no-op Node performs on its own copies
+st = os.fstat(fd)
+os.unlink(name)
+print("CHOWN", " ".join(out), st.st_uid, st.st_gid, flush=True)
+"""
+def chown_fixed():
+    try:
+        got = subprocess.run([sys.executable, "-I", "-c", CHOWN, str(c["owner_uid"]), str(c["run_gid"])], capture_output=True,
+                             text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False, "err"
+    rows = [l.split()[1:] for l in got.stdout.splitlines() if l.startswith("CHOWN ")]
+    ok = got.returncode == 0 and rows == [["EPERM"] * 4 + [str(c["run_uid"]), str(c["run_gid"])]]
+    return ok, "%s:%s" % (got.returncode, "-".join(rows[0]) if rows else "none")
+chown_ok, chown_diag = chown_fixed()
+say(chown_ok, "chown_identity_fixed")
+print("DIAG chown_identity_fixed 0 " + chown_diag, flush=True)
 say(st.get("NoNewPrivs") == "1", "no_new_privs")
 def reads(path):
     try:

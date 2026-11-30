@@ -657,7 +657,7 @@ class RunnerToolTests(unittest.TestCase):
 
         register = capabilities.register
         def earlier(server, *, operations, **kwargs):
-            register(server, operations=tuple(op for op in operations if op.name != "workspace.deckplay-checkout-preview"), **kwargs)
+            register(server, operations=tuple(op for op in operations if not op.name.startswith("job.")), **kwargs)
 
         with patch.object(capabilities, "register", side_effect=earlier):
             old = self.make_server().streamable_http_app()
@@ -682,13 +682,27 @@ class RunnerToolTests(unittest.TestCase):
                         result = await rpc("tools/call", {"name": name, "arguments": self.d(**args)})
                         return result.get("structuredContent") or json.loads(result["content"][0]["text"])
                     names = await rpc("tools/list", {})
-                    args = dict(operation="workspace.deckplay-checkout-preview", version=1,
-                                arguments={"archive_id": "a" * 32, "ref": "refs/heads/main", "commit": "b" * 40})
-                    self.assertFalse((await tool("stynpilot_invoke", **args))["ok"])
+                    job_id = "a" * 32
+                    status = dict(operation="job.status", version=1, arguments={"job_id": job_id})
+                    self.assertFalse((await tool("stynpilot_invoke", **status))["ok"])
                     current = new
                     discovered = await tool("stynpilot_capabilities")
-                    self.assertIn(args["operation"], [entry["name"] for entry in discovered["result"]["operations"]])
-                    self.assertTrue((await tool("stynpilot_invoke", **args))["ok"])
+                    available = {entry["name"]: entry for entry in discovered["result"]["operations"]}
+                    self.assertTrue({"services.discover", "automation.status", "software.profile-status",
+                                     "local-ai.code", "job.run", "job.status", "job.output", "job.cancel"} <= available.keys())
+                    self.assertEqual(available["job.cancel"]["required_scope"], "workspace.propose")
+                    self.assertEqual((await tool("stynpilot_invoke", **status))["result"]["call"], "job_status")
+                    for operation, legacy in (("job.output", "job_output"), ("job.cancel", "job_cancel")):
+                        reply = await tool("stynpilot_invoke", operation=operation, version=1, arguments={"job_id": job_id})
+                        self.assertEqual(reply["result"]["call"], legacy)
+                    reply = await tool("stynpilot_invoke", operation="services.discover", version=1, arguments={})
+                    self.assertEqual(reply["result"]["call"], "user_service_list")
+                    client.headers["Authorization"] = "Bearer readonly"
+                    self.assertFalse((await tool("stynpilot_invoke", operation="job.cancel", version=1,
+                                                 arguments={"job_id": job_id}))["ok"])
+                    self.assertFalse((await tool("stynpilot_invoke", operation="services.discover", version=1,
+                                                 arguments={}))["ok"])
+                    client.headers["Authorization"] = "Bearer chatgpt"
                     self.assertEqual(await rpc("tools/list", {}), names)
         asyncio.run(exercise())
 

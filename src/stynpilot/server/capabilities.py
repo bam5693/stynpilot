@@ -51,6 +51,21 @@ class WorkspaceNameInput(EmptyInput):
     workspace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+class JobRunInput(WorkspaceNameInput):
+    recipe: str = Field(pattern=r"^[a-z][a-z0-9-]{0,63}$")
+    args: list[Annotated[str, Field(max_length=4096)]] = Field(default_factory=list, max_length=64)
+
+
+class JobOutputInput(LabJobInput):
+    offset: StrictInt = Field(default=0, ge=0)
+    limit: StrictInt = Field(default=32768, ge=1, le=65536)
+
+
+class JobListInput(EmptyInput):
+    workspace: str = Field(default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
+    limit: StrictInt = Field(default=20, ge=1, le=100)
+
+
 class BoardLocalWorkerRequest(EmptyInput):
     projects: list[str] = Field(min_length=1, max_length=16)
 

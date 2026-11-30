@@ -1453,6 +1453,13 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                lambda device_id, workspace, task_file: run(
                                    "local-ai.code", device_id,
                                    lambda owner: start_coding(owner, device_id, workspace, task_file), write=True)),
+        capabilities.Operation("job.list", 1, "GREEN", "health.read", capabilities.JobListInput,
+                               lambda device_id, workspace, limit: jobs_list(device_id, workspace, limit)),
+        capabilities.Operation("job.status", 1, "GREEN", "health.read", capabilities.LabJobInput, job_status),
+        capabilities.Operation("job.output", 1, "GREEN", "health.read", capabilities.JobOutputInput, job_output),
+        capabilities.Operation("job.run", 1, "GREEN", "workspace.propose", capabilities.JobRunInput,
+                               lambda device_id, workspace, recipe, args: job_run(device_id, workspace, recipe, args)),
+        capabilities.Operation("job.cancel", 1, "GREEN", "workspace.propose", capabilities.LabJobInput, job_cancel),
         capabilities.Operation("local-ai.request-opencode-install", 1, "YELLOW", "workspace.propose",
                                capabilities.EmptyInput, request_opencode_install),
         capabilities.Operation("browser.request-install", 1, "YELLOW", "workspace.propose",

@@ -26,12 +26,14 @@ _QUOTA = re.compile(r"(?:infinity|([0-9]{1,6})(?:\.([0-9]{1,6}))?(s|ms|us))\Z")
 _CONTROLS = ("memory.high", "memory.max", "memory.swap.max", "pids.max", "cpu.max", "memory.current")
 
 
-def owner_systemctl(uid, argv, *, timeout=20, helper_unit=None):
+def owner_systemctl(uid, argv, *, timeout=20, helper_unit=None, dispatch_dir=None, source=None):
     """``systemctl --user`` as the owner, in the same fixed transient helper the settlement uses."""
     if type(uid) is not int or uid <= 0:
         raise ActivityError("inference_owner_invalid")
     account = pwd.getpwuid(uid)
     if helper_unit is not None and not re.fullmatch(r"stynpilot-service-change-[a-f0-9]{32}(?:-restore)?", helper_unit):
+        raise ActivityError("invalid_service_helper")
+    if (helper_unit is None) != (dispatch_dir is None):
         raise ActivityError("invalid_service_helper")
     unit = helper_unit or "stynpilot-ollama-contain-" + secrets.token_hex(8)
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
@@ -43,8 +45,22 @@ def owner_systemctl(uid, argv, *, timeout=20, helper_unit=None):
            "-p", "CapabilityBoundingSet=", "-p", "RestrictAddressFamilies=AF_UNIX",
            "-p", "MemoryMax=128M", "-p", "TasksMax=32",
            "--setenv=XDG_RUNTIME_DIR=/run/user/" + str(uid),
-           "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + str(uid) + "/bus",
-           "--", "/usr/bin/systemctl", "--user", *argv]
+           "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + str(uid) + "/bus"]
+    actor = ["/usr/bin/systemctl", "--user", *argv]
+    if dispatch_dir is not None:
+        cmd += ["-p", f"BindReadOnlyPaths={dispatch_dir}:/run/stynpilot-service-dispatch"]
+        code = (
+            "import hashlib,os,subprocess,sys\n"
+            "if not os.path.isfile('/run/stynpilot-service-dispatch/dispatch'): sys.exit(41)\n"
+            "unit,digest=sys.argv[1:3]\n"
+            "if unit:\n"
+            "    show=subprocess.run(['/usr/bin/systemctl','--user','cat','--no-pager','--',unit],"
+            "capture_output=True,timeout=5)\n"
+            "    if show.returncode or hashlib.sha256(show.stdout).hexdigest()!=digest: sys.exit(42)\n"
+            "if not os.path.isfile('/run/stynpilot-service-dispatch/dispatch'): sys.exit(41)\n"
+            "os.execv(sys.argv[3],sys.argv[3:])")
+        actor = ["/usr/bin/python3", "-IB", "-c", code, *(source or ("", "")), *actor]
+    cmd += ["--", *actor]
     try:
         result = subprocess.run(cmd, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=timeout + 7, check=False)

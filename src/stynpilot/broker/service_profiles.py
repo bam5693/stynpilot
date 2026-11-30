@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 from ..local_ai_containment import owner_systemctl, restorable
 from ..local_ai_readiness import UNIT as MANAGED_OLLAMA
-from .. import managed_activity
+from .. import managed_activity, vault
 from ..managed_activity import ActivityError
 from .fetch_lifecycle import proven_stopped
 from .automation_policy import require_enabled
@@ -118,9 +118,10 @@ class Services:
                        "client TEXT NOT NULL, approval TEXT NOT NULL, unit TEXT NOT NULL, operation TEXT NOT NULL, "
                        "outcome TEXT NOT NULL)")
 
-    def _call(self, *argv, helper_unit=None):
+    def _call(self, *argv, helper_unit=None, dispatch_dir=None, source=None):
         try:
-            options = {} if helper_unit is None else {"helper_unit": helper_unit}
+            options = {} if helper_unit is None else {"helper_unit": helper_unit, "dispatch_dir": dispatch_dir,
+                                                       "source": source}
             return self.systemctl(self.uid, list(argv), **options)
         except (ActivityError, OSError, ValueError):
             raise ProfileError("user_service_manager_unavailable") from None
@@ -196,9 +197,13 @@ class Services:
                 "source": source, "startup_supported": startup}
 
     def _source_definition(self, unit):
+        return self._interpret_source(self._call("cat", "--no-pager", "--", unit))
+
+    @staticmethod
+    def _interpret_source(text):
         sections = ("[Unit]", "[Service]", "[Install]")
         kept, section, startup = [], None, False
-        for row in self._call("cat", "--no-pager", "--", unit).splitlines():
+        for row in text.splitlines():
             line = row.strip()
             if not line or line.startswith(("#", ";")):
                 continue
@@ -268,12 +273,16 @@ class Services:
             require(type(value) is int and low <= value <= high)
             properties[native] = encode(value)
         before = self.inspect(unit)
+        authority = confirm()
         definition = self._definition(unit)
         identity = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
+        source = None
         if mode in ("enable", "disable"):
             require(definition["startup_supported"] and before["startup"] in ("enabled", "disabled"),
                     "service_startup_change_unsupported")
-        authority = confirm()
+            raw = self._call("cat", "--no-pager", "--", unit)
+            require(self._interpret_source(raw) == (definition["source"], True), "service_definition_changed")
+            source = (unit, hashlib.sha256(raw.encode("utf-8")).hexdigest())
         job = secrets.token_hex(16)
         with self.runs._tx() as db:
             require_enabled(db)
@@ -288,12 +297,15 @@ class Services:
         try:
             managed_activity.claim(self.state, ACTIVITY, job)
             helper = "stynpilot-service-change-" + job
+            dispatch = self._dispatch_directory(job)
+            dispatch.mkdir(mode=0o755, parents=True)
+            vault._write_atomic(dispatch, "dispatch", b"authorized\n", mode=0o444)
             if mode == "configure":
-                outcomes = self._configure(unit, properties, helper)
+                outcomes = self._configure(unit, properties, helper, dispatch)
             elif mode in ("enable", "disable"):
-                self._call(mode, "--no-reload", "--", unit, helper_unit=helper)
+                self._call(mode, "--no-reload", "--", unit, helper_unit=helper, dispatch_dir=dispatch, source=source)
             else:
-                self._call("--job-mode=fail", mode, "--", unit, helper_unit=helper)
+                self._call("--job-mode=fail", mode, "--", unit, helper_unit=helper, dispatch_dir=dispatch)
             after = self.inspect(unit)
             if mode in ("enable", "disable"):
                 entry = self._call("list-unit-files", "--no-pager", "--no-legend", "--", unit).split()
@@ -320,6 +332,10 @@ class Services:
             row = db.execute("SELECT unit FROM service_history WHERE id=?", (claim["job_id"],)).fetchone()
         if row is None:
             return
+        dispatch = self._dispatch_directory(claim["job_id"])
+        if dispatch.is_dir():
+            (dispatch / "dispatch").unlink(missing_ok=True)
+            vault._fsync_dir(dispatch)
         helper = "stynpilot-service-change-" + claim["job_id"]
         if any(not proven_stopped(helper + suffix, self.manager, trusted_pattern=HELPER)
                for suffix in (".service", "-restore.service")):
@@ -334,10 +350,15 @@ class Services:
             time.sleep(.05)
             if first == self._show(row["unit"], keys):
                 managed_activity.finish(self.state, ACTIVITY, claim["job_id"])
+                if dispatch.is_dir():
+                    dispatch.rmdir()
         except (OSError, ProfileError):
             pass
 
-    def _configure(self, unit, requested, helper):
+    def _dispatch_directory(self, job):
+        return self.state / "service-launch" / job
+
+    def _configure(self, unit, requested, helper, dispatch):
         names = ("MemoryHigh", "MemoryMax", "MemorySwapMax", "TasksMax", "CPUQuotaPerSecUSec")
         before = self._show(unit, names)
         try:
@@ -348,7 +369,7 @@ class Services:
 
         def apply(settings, name):
             self._call("set-property", "--", unit, *(key + "=" + value for key, value in settings.items()),
-                       helper_unit=name)
+                       helper_unit=name, dispatch_dir=dispatch)
 
         try:
             apply(requested, helper)

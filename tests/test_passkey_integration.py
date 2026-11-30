@@ -109,6 +109,9 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         self.assertEqual(self.machine.changes(), [])
 
     def test_owner_pause_spans_profiles_and_survives_a_new_broker(self):
+        from stynpilot import root_restore
+        from stynpilot.broker.service import BrokerService
+
         client = "chatgpt-connector"
         self.software_admin("grant", 1)
 
@@ -122,7 +125,17 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
                         self.proof(payload, challenge), challenge)
             return self.executor.runner_admin(payload, proof_for(self.phone, payload, challenge), challenge)
 
-        self.assertTrue(decide("pause")["paused"])
+        broker = BrokerService(socket_path=self.tmp / "installer.sock", executor=self.executor, allowed_uid=1000)
+        with root_restore.admission(self.executor.dir, exclusive=True):
+            status = broker.handle({"op": "runner", "call": "automation_status", "args": {}})
+            payload = {"kind": "runner", "action": "automation_pause", "name": "delegated-automation",
+                       "owner": OWNER, "device": DEVICE, "mode": "pause", "revision": status["result"]["revision"],
+                       "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            issued = broker.handle({"op": "challenge", "decision": "approve", "payload": payload})
+            challenge = issued["challenge"]["challenge"]
+            action = broker.handle({"op": "runner_admin", "payload": payload, "challenge": challenge,
+                                    "proof": proof_for(self.phone, payload, challenge)})
+            self.assertTrue(action["result"]["paused"])
         self.executor = Executor(state_dir=self.executor.dir, owner=OWNER, device=DEVICE, verifier=self.executor.verifier,
                                  run=self.machine, require_root=False, sources_root=self.root / "etc/apt",
                                  file_root=self.root, passkeys=self.store_pk)

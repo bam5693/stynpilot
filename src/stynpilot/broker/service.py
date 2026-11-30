@@ -119,6 +119,14 @@ class BrokerService:
             return self._handle(message, confirm=confirm)
         msg = message if isinstance(message, dict) else {}
         payload = msg.get("payload")
+        pause_control = ((msg.get("op") == "runner" and msg.get("call") == "automation_status")
+                         or (msg.get("op") in ("challenge", "runner_admin", "deny", "passkey_precheck")
+                             and type(payload) is dict and payload.get("kind") == "runner"
+                             and (payload.get("action"), payload.get("mode")) == ("automation_pause", "pause")))
+        if pause_control and not root_restore.held(state):
+            # The automation and approval journal is outside the restored ledger and snapshot trees.
+            # Reading or pausing it must remain available while an already-admitted operation settles.
+            return self._handle(message, confirm=confirm)
         approving = isinstance(payload, dict) and (
             (msg.get("op") == "backup_admin" and payload.get("action") == "restore_root")
             or (msg.get("op") == "runner_admin" and payload.get("action") in

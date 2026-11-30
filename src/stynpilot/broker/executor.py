@@ -1920,7 +1920,10 @@ class Executor:
                     if not any(row["path"] == path for row in jobs.workspaces()) or not visible(path):
                         raise ExecutionDenied("workspace_not_authorized")
                     files, npmrc = jobs.dependency_files(path)
-                    return self.npm_plans.start(os.path.basename(path), client, files, npmrc)
+                    with self.runs._tx() as db:
+                        if automation_policy.current(db)["paused"]:
+                            raise ExecutionDenied("delegated_automation_paused")
+                        return self.npm_plans.start(os.path.basename(path), client, files, npmrc)
                 if set(args) != {"job_id", "client"} or type(args["job_id"]) is not str:
                     raise ExecutionDenied("npm_fetch_invalid")
                 return (self.npm_plans.status if call == "deps_fetch_status" else self.npm_plans.cancel)(

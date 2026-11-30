@@ -157,7 +157,7 @@ class BrokerService:
             if op == "challenge":
                 payload = message.get("payload")
                 if isinstance(payload, dict) and payload.get("kind") == "runner" and (
-                        payload.get("action") in ("software_profile", "service_profile")
+                        payload.get("action") in ("software_profile", "service_profile", "automation_pause")
                         or payload.get("action") == "software_publisher" and payload.get("mode") == "revoke"):
                     return {"ok": True, "challenge": self.executor.challenge(payload, message.get("decision"))}
                 if not self._busy.acquire(blocking=False):
@@ -245,7 +245,7 @@ class BrokerService:
             if op in ("install", "rollback", "upgrade", "release", "deny", "runner_admin", "passkey_admin", "backup_admin"):
                 payload = message.get("payload")
                 if (op in ("runner_admin", "deny") and isinstance(payload, dict) and payload.get("kind") == "runner"
-                        and (payload.get("action") in ("software_profile", "service_profile")
+                        and (payload.get("action") in ("software_profile", "service_profile", "automation_pause")
                              or payload.get("action") == "software_publisher" and payload.get("mode") == "revoke")):
                     method = self.executor.runner_admin if op == "runner_admin" else self.executor.deny
                     return {"ok": True, "result": method(payload, message.get("proof"), message.get("challenge"))}
@@ -358,7 +358,7 @@ class BrokerService:
         runs; the ``_busy`` lock still allows only ONE change (and no new decisions) at a time."""
         sock = self._sock or self.bind()
         lab = getattr(self.executor, "lab", None)
-        if lab is not None or getattr(self.executor, "jobs", None) is not None:
+        if lab is not None or getattr(self.executor, "jobs", None) is not None or getattr(self.executor, "services", None) is not None:
             self._lab_boot_pending = True
             threading.Thread(target=self._watch_lab, args=(sock, lab), name="stynpilot-lab-reconcile", daemon=True).start()
         last_repository_cleanup = 0
@@ -424,6 +424,9 @@ class BrokerService:
                             self.executor.jobs.reconcile_deckplay_checkout()
                         if lab is not None:
                             lab.reconcile(startup=startup)
+                        services = getattr(self.executor, "services", None)
+                        if services is not None:
+                            services.reconcile()
                         archive_jobs = getattr(self.executor, "archive_jobs", None)
                         if archive_jobs is not None:
                             archive_jobs.reconcile()

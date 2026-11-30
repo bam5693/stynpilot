@@ -60,7 +60,7 @@ from .. import backup, release, vault
 from . import apt
 from .. import runner as runner_policy
 from .jobs import JobError
-from . import archive_jobs, batch, gitlab_service, lab, repository_auth, service_profiles
+from . import archive_jobs, automation_policy, batch, gitlab_service, lab, repository_auth, service_profiles
 from .selftest import clean_diagnostics
 from .passkeys import PasskeyError
 from .release_authority import AuthorityError, _write_private
@@ -109,6 +109,7 @@ class Runs:
                 challenge TEXT PRIMARY KEY, request_id TEXT NOT NULL, decision TEXT NOT NULL,
                 expires REAL NOT NULL, used REAL)""")
             db.execute("CREATE TABLE IF NOT EXISTS package_reviews (challenge TEXT PRIMARY KEY, files TEXT NOT NULL)")
+            automation_policy.bootstrap(db)
 
     @contextmanager
     def _tx(self):
@@ -531,6 +532,8 @@ class Executor:
             return self._check_service_profile(payload)
         if payload.get("kind") == "runner" and payload.get("action") == APT_RECOVERY:
             return self._check_apt_recovery(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == automation_policy.ACTION:
+            return self._check_automation_pause(payload)
         self._settle_upgrades()
         if any(self.upgrader.is_job(r) for r in self.runs.running()):
             raise ExecutionDenied("an_upgrade_is_still_running")
@@ -599,6 +602,8 @@ class Executor:
                 raise ExecutionDenied("service_profile_requires_passkey")
             if payload.get("action") == APT_RECOVERY:
                 raise ExecutionDenied("apt_recovery_requires_passkey")
+            if payload.get("action") == automation_policy.ACTION:
+                raise ExecutionDenied("automation_pause_requires_passkey")
             if payload.get("action") == "software_publisher":
                 raise ExecutionDenied("software_publisher_requires_passkey")
             if payload.get("action") == "settle_inference":
@@ -1299,6 +1304,17 @@ class Executor:
             return result
         if type(payload) is dict and payload.get("action") == APT_RECOVERY:
             return self._recover_apt_request(payload, proof_token, challenge)
+        if type(payload) is dict and payload.get("action") == automation_policy.ACTION:
+            self._check_automation_pause(payload)
+            rid = self._decide(payload, proof_token, challenge, "approve", "runner")
+            try:
+                result = automation_policy.apply(self.runs, payload, rid)
+                if result["paused"] and self.npm_plans is not None:
+                    result["npm_cancel_requested"] = self.npm_plans.cancel_active()
+            except service_profiles.ProfileError as denied:
+                result = {"ok": False, "stopped": denied.code, "changed_anything": False}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
         if type(payload) is dict and payload.get("action") == "software_publisher" and payload.get("mode") == "revoke":
             from .software_profiles import ProfileError
             self._check_payload(payload)
@@ -1618,6 +1634,15 @@ class Executor:
         """GREEN runner operations (owner-only socket, no approval): refused while an upgrade runs."""
         if type(call) is not str or type(args) is not dict:
             raise ExecutionDenied("runner_call_invalid")
+        if call == "automation_status":
+            if args:
+                raise ExecutionDenied("automation_pause_invalid")
+            return automation_policy.status(self.runs)
+        if call in {"user_service_change", "software_install_routine", "software_artifact_change",
+                    "deps_fetch_npm", "lab_fetch", "lab_start", "coding_run", "inference_claim"}:
+            with self.runs._tx() as db:
+                if automation_policy.current(db)["paused"]:
+                    raise ExecutionDenied("delegated_automation_paused")
         if call == "apt_recovery_status":
             if set(args) != {"failed_request"}:
                 raise ExecutionDenied("apt_recovery_invalid")
@@ -2469,6 +2494,18 @@ class Executor:
             raise ExecutionDenied(error.code) from None
         if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
             raise ExecutionDenied("already_decided_or_used")
+        return payload
+
+    def _check_automation_pause(self, payload):
+        if self.passkeys is None:
+            raise ExecutionDenied("automation_pause_requires_passkey")
+        try:
+            automation_policy.check(payload, self.owner, self.device, self.runs.clock())
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        with self.runs._tx() as db:
+            if automation_policy.current(db)["revision"] != payload["revision"]:
+                raise ExecutionDenied("automation_pause_changed")
         return payload
 
     def _user_services(self, call, args, confirm):

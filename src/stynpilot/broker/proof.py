@@ -83,6 +83,9 @@ def render_summary(payload):
     if payload.get("kind") == "runner" and payload.get("action") == "service_profile":
         from .service_profiles import summary
         return summary(payload)
+    if payload.get("kind") == "runner" and payload.get("action") == "automation_pause":
+        from .automation_policy import summary
+        return summary(payload)
     if payload.get("kind") == "runner" and payload.get("action") == "apt_recovery":
         return ["Recover the interrupted Ubuntu software transaction %s." % payload["failed_request"][:12],
                 "Restore the saved package versions and marks for %s." % ", ".join(payload["packages"]),

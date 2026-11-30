@@ -26,12 +26,14 @@ _QUOTA = re.compile(r"(?:infinity|([0-9]{1,6})(?:\.([0-9]{1,6}))?(s|ms|us))\Z")
 _CONTROLS = ("memory.high", "memory.max", "memory.swap.max", "pids.max", "cpu.max", "memory.current")
 
 
-def owner_systemctl(uid, argv, *, timeout=20):
+def owner_systemctl(uid, argv, *, timeout=20, helper_unit=None):
     """``systemctl --user`` as the owner, in the same fixed transient helper the settlement uses."""
     if type(uid) is not int or uid <= 0:
         raise ActivityError("inference_owner_invalid")
     account = pwd.getpwuid(uid)
-    unit = "stynpilot-ollama-contain-" + secrets.token_hex(8)
+    if helper_unit is not None and not re.fullmatch(r"stynpilot-service-change-[a-f0-9]{32}(?:-restore)?", helper_unit):
+        raise ActivityError("invalid_service_helper")
+    unit = helper_unit or "stynpilot-ollama-contain-" + secrets.token_hex(8)
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
     cmd = ["/usr/bin/systemd-run", "--pipe", "--wait", "--collect", "--quiet", "--unit", unit,
            "--uid=" + str(uid), "--gid=" + str(account.pw_gid),

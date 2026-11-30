@@ -108,6 +108,33 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         self.denied("software_profile_authority_changed", self.routine, "chatgpt-connector", ["htop"])
         self.assertEqual(self.machine.changes(), [])
 
+    def test_owner_pause_spans_profiles_and_survives_a_new_broker(self):
+        client = "chatgpt-connector"
+        self.software_admin("grant", 1)
+
+        def decide(mode):
+            state = self.executor.runner_call("automation_status", {})
+            payload = {"kind": "runner", "action": "automation_pause", "name": "delegated-automation",
+                       "owner": OWNER, "device": DEVICE, "mode": mode, "revision": state["revision"],
+                       "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            challenge = self.challenge(payload)
+            self.denied("automation_pause_requires_passkey", self.executor.runner_admin, payload,
+                        self.proof(payload, challenge), challenge)
+            return self.executor.runner_admin(payload, proof_for(self.phone, payload, challenge), challenge)
+
+        self.assertTrue(decide("pause")["paused"])
+        self.executor = Executor(state_dir=self.executor.dir, owner=OWNER, device=DEVICE, verifier=self.executor.verifier,
+                                 run=self.machine, require_root=False, sources_root=self.root / "etc/apt",
+                                 file_root=self.root, passkeys=self.store_pk)
+        for action in ("software_install_routine", "software_artifact_change", "user_service_change",
+                       "lab_fetch", "deps_fetch_npm", "coding_run", "inference_claim"):
+            self.denied("delegated_automation_paused", self.executor.runner_call, action, {})
+        self.denied("delegated_automation_paused", self.routine, client, ["htop"])
+        self.assertEqual(self.machine.changes(), [])
+        self.assertFalse(decide("resume")["paused"])
+        self.assertTrue(self.routine(client, ["htop"])["ok"])
+        self.assertEqual([row["paused"] for row in self.executor.runner_call("automation_status", {})["history"]], [0, 1])
+
     def test_package_recovery_requires_phone_approval_and_unchanged_unrelated_packages(self):
         client = "chatgpt-connector"
         self.software_admin("grant", 1)

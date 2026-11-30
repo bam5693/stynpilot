@@ -133,7 +133,9 @@ class Profiles:
 
     def dispatch(self, client, revision, operation, plan, hashes, rollback_id, *, authority, apt_policy):
         """Linearize admission against grant changes and journal before the package manager runs."""
+        from .automation_policy import require_enabled
         with self.runs._tx() as db:
+            require_enabled(db)
             state, grant = self._read(db, client)
             now = self.runs.clock()
             if (state["revision"] != revision or state["suspended"] or grant is None or grant["expires"] <= now):

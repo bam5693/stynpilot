@@ -1324,6 +1324,19 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("software.request-recovery", device_id, work, write=True)
 
+    def request_automation_pause(device_id, mode):
+        def work(owner):
+            status = broker.runner("automation_status")
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "automation_pause", "name": "delegated-automation", "owner": owner,
+                       "device": device_id, "mode": mode, "revision": status["revision"],
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="delegated-automation", device=device_id, owner=owner,
+                                     proposer=ctx.proposer, payload=payload, summary=checked["summary"], expires=expires.timestamp())
+            return receipt(result)
+        return run("automation.request-pause", device_id, work, write=True)
+
     def request_software_publisher(device_id, publisher, mode, host, prefix, key, formats, days):
         def work(owner):
             proposer = ctx.proposer
@@ -1346,6 +1359,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     def change_software_artifact(device_id, **arguments):
         def work(_):
             header, client = bearer(), ctx.client
+            manifest = arguments.get("manifest")
+            if type(manifest) is dict and manifest.get("entrypoint") is None:
+                manifest.pop("entrypoint", None)
             return broker.change_artifact(client, arguments, confirm=lambda: software_authority(header, device_id, client))
         return run("software.artifact-change", device_id, work, write=True)
 
@@ -1472,6 +1488,11 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                    "apt_recovery_status", {"failed_request": failed_request}), write=True)),
         capabilities.Operation("software.request-recovery", 1, "YELLOW", "workspace.propose", capabilities.AptRecoveryInput,
                                request_apt_recovery),
+        capabilities.Operation("automation.status", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("automation.status", device_id,
+                                                     lambda _: broker.runner("automation_status"), write=True)),
+        capabilities.Operation("automation.request-pause", 1, "YELLOW", "workspace.propose", capabilities.AutomationPauseInput,
+                               request_automation_pause),
         capabilities.Operation("services.discover", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
                                lambda device_id: run("services.discover", device_id,
                                                      lambda _: broker.runner("user_service_list"), write=True)),

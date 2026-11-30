@@ -153,6 +153,10 @@ class AptRecoveryInput(EmptyInput):
     failed_request: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class AutomationPauseInput(EmptyInput):
+    mode: Literal["pause", "resume"]
+
+
 UserServiceUnit = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}\.service$")]
 UserServiceOperation = Literal["start", "stop", "restart", "enable", "disable", "configure"]
 
@@ -180,7 +184,7 @@ class SoftwarePublisherRequest(EmptyInput):
     host: str = Field(default="", max_length=253)
     prefix: str = Field(default="", max_length=512)
     key: str = Field(default="", max_length=64)
-    formats: list[Literal["appimage", "linux-binary", "gguf"]] = Field(default_factory=list, max_length=3)
+    formats: list[Literal["appimage", "linux-binary", "gguf", "linux-tar"]] = Field(default_factory=list, max_length=4)
     days: int = Field(default=0, ge=0, le=30)
 
 
@@ -192,11 +196,12 @@ class SoftwareArtifactName(EmptyInput):
 class SoftwareManifest(SoftwareArtifactName):
     version: str = Field(min_length=1, max_length=64)
     sequence: StrictInt = Field(ge=1, lt=2**53)
-    format: Literal["appimage", "linux-binary", "gguf"]
+    format: Literal["appimage", "linux-binary", "gguf", "linux-tar"]
     arch: Literal["x86_64", "aarch64", "any"]
     url: str = Field(min_length=10, max_length=2048)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     size: StrictInt = Field(ge=1, le=4 << 30)
+    entrypoint: str | None = Field(default=None, min_length=1, max_length=240)
 
 
 class SoftwareArtifactChange(SoftwareArtifactName):

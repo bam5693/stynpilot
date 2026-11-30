@@ -227,6 +227,14 @@ class Plans:
             job["cancel"].set()
         return {"job_id": job_id, "cancel_requested": True}
 
+    def cancel_active(self):
+        with self.lock:
+            job = self.jobs.get(self.active)
+            if job is None or job["state"] != "running":
+                return False
+            job["cancel"].set()
+            return True
+
     def _fetch(self, job, integrities, reservation):
         scratch = self.store / (".tmp-" + job["job_id"])
         proc, canary, outcome = None, None, ("failed", "npm_fetch_failed")

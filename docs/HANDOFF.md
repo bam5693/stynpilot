@@ -2,6 +2,14 @@
 
 ## Dev44 software management work branch
 
+### Ryzen KVM qualification and follow-up
+
+An installed disposable Ryzen guest completed the real KVM provisioning and nested claimed-path confinement check for `03ec1d99db20648ba5e13a624bbe362e89b8387c`. The signed Ubuntu virtualization helper was installed via the generic passkey-reviewed APT path. The installer recorded a qualification receipt tied to that package's confinement fingerprint. The host continues to run Dev43 and autonomous worker admission remains gated.
+
+The follow-up requires a locked APT acknowledgement for manual and delegated installs. Recovery now checks exact reviewed package versions and journals the original failed request and snapshot before a recovery attempt. Fetch recovery uses an inherited launcher lease and exact systemd quiescence before reclaiming an abandoned reservation. The generic service adapter binds the unit sources and eligible lifecycle dependencies, checks startup effects separately and retains an activity claim until its exact helpers and the user unit's pending jobs are clear.
+
+The publisher adapter can install signed gzip and supported Zstandard Linux archives into a content-addressed portable library. It validates the entry point and architecture, confines extraction to the library, fingerprints the installed tree, and retains previous bytes for rollback. `automation.request-pause` lets the owner pause new delegated package, artifact, service, download, lab and local AI work with one approved request. It preserves existing grants and requests cancellation of an active asynchronous npm download. Work already admitted to APT or systemd may settle safely.
+
 ### Native authorization and user service lifecycle
 
 APT's guarded hook requests the current delegated authority only once the native package manager holds its frontend lock and presents the exact reviewed transaction. The installer records the rollback snapshot before any package changes. The Ubuntu recovery request can restore an interrupted transaction whose package database is clean and whose installed versions still match the reviewed plan. It requires a new owner passkey decision for the exact failed request and snapshot. Recovery preserves unrelated package state and requires native review if the outcome includes ambiguous changes.

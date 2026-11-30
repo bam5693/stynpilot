@@ -144,6 +144,8 @@ class ApprovalFlow:
             required = "service_profile_requires_passkey"
         if payload.get("action") == "apt_recovery":
             required = "apt_recovery_requires_passkey"
+        if payload.get("action") == "automation_pause":
+            required = "automation_pause_requires_passkey"
         if payload.get("action") == "software_publisher":
             required = "software_publisher_requires_passkey"
         if approve.get("elevated"):

@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import secrets
+import shutil
 import socket
 import stat
 import time
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 
-from ..lab_guest_fetch import pinned_opener
+from ..lab_guest_fetch import pinned_opener, public_ipv4
+from . import software_bundles
+from .automation_policy import require_enabled
 from .software_profiles import CLIENT, SHA256, ProfileError
 
 ACTION = "software_publisher"
@@ -23,7 +25,8 @@ NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
 VERSION = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,63}\Z")
 HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}\Z")
 PATH = re.compile(r"/(?:[a-zA-Z0-9._+-]+/)*[a-zA-Z0-9._+-]*\Z")
-FORMATS = {"appimage": "AppImage", "linux-binary": "Linux executable", "gguf": "GGUF model"}
+FORMATS = {"appimage": "AppImage", "linux-binary": "Linux executable", "gguf": "GGUF model",
+           "linux-tar": "Portable Linux archive"}
 MAX_BYTES = 4 << 30
 LIBRARY_BYTES = 16 << 30
 
@@ -75,8 +78,10 @@ def _manifest(manifest, signature, publisher):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    if (type(manifest) is not dict or set(manifest) != {"publisher", "name", "version", "sequence", "format",
-                                                       "arch", "url", "sha256", "size"}
+    fields = {"publisher", "name", "version", "sequence", "format", "arch", "url", "sha256", "size"}
+    if type(manifest) is dict and manifest.get("format") == "linux-tar":
+        fields.add("entrypoint")
+    if (type(manifest) is not dict or set(manifest) != fields
             or manifest["publisher"] != publisher["name"] or not _matches(manifest["name"], NAME)
             or not _matches(manifest["version"], VERSION) or not _matches(manifest["sha256"], SHA256)
             or type(manifest["sequence"]) is not int or not 1 <= manifest["sequence"] < 2**53
@@ -85,6 +90,8 @@ def _manifest(manifest, signature, publisher):
             or type(manifest["url"]) is not str or len(manifest["url"]) > 2048
             or type(manifest["format"]) is not str or manifest["format"] not in publisher["formats"]):
         raise ProfileError("software_artifact_manifest_invalid")
+    if "entrypoint" in fields and not software_bundles.relative(manifest["entrypoint"]):
+        raise ProfileError("software_bundle_entrypoint_invalid")
     url = urlsplit(manifest["url"])
     if (url.scheme != "https" or url.netloc != publisher["host"] or not _path(url.path)
             or not url.path.startswith(publisher["prefix"]) or url.query or url.fragment
@@ -103,8 +110,12 @@ def _manifest(manifest, signature, publisher):
 def _open_https(url):
     host = urlsplit(url).hostname
     addresses = sorted({info[4][0] for info in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)})
-    if not addresses or any(not ipaddress.IPv4Address(address).is_global for address in addresses):
-        raise ProfileError("software_artifact_source_not_public")
+    try:
+        if not addresses:
+            raise ValueError
+        addresses = tuple(public_ipv4(address) for address in addresses)
+    except ValueError:
+        raise ProfileError("software_artifact_source_not_public") from None
     return pinned_opener(addresses, host).open(url, timeout=30)
 
 
@@ -157,13 +168,17 @@ def _verify(path, manifest):
     kind = manifest["format"]
     if kind == "gguf":
         valid = header[:4] == b"GGUF"
+    elif kind == "linux-tar":
+        valid = header[:2] == b"\x1f\x8b" or header[:4] == b"\x28\xb5\x2f\xfd"
     else:
-        arch = {"x86_64": 62, "aarch64": 183}.get(manifest["arch"])
-        valid = (len(header) == 20 and header[:6] == b"\x7fELF\x02\x01"
-                 and int.from_bytes(header[18:20], "little") == arch
-                 and (kind != "appimage" or header[8:11] == b"AI\x02"))
+        valid = _linux_elf(header, manifest["arch"]) and (kind != "appimage" or header[8:11] == b"AI\x02")
     if not valid:
         raise ProfileError("software_artifact_format_mismatch")
+
+
+def _linux_elf(header, architecture):
+    arch = {"x86_64": 62, "aarch64": 183}.get(architecture)
+    return len(header) == 20 and header[:6] == b"\x7fELF\x02\x01" and int.from_bytes(header[18:20], "little") == arch
 
 
 class Library:
@@ -205,6 +220,7 @@ class Library:
             return self._revision(db, publisher)
 
     def _publisher(self, db, publisher, client):
+        require_enabled(db)
         row = db.execute("SELECT grant FROM software_publishers WHERE name=?", (publisher,)).fetchone()
         grant = json.loads(row[0]) if row else {}
         if grant.get("client") != client or grant.get("expires", 0) <= self.runs.clock():
@@ -220,8 +236,26 @@ class Library:
                           (publisher, name)).fetchone()
 
     def _path(self, manifest):
-        suffix = {"gguf": ".gguf", "appimage": ".AppImage", "linux-binary": ""}[manifest["format"]]
+        suffix = {"gguf": ".gguf", "appimage": ".AppImage", "linux-binary": "", "linux-tar": ".archive"}[manifest["format"]]
         return self.root / (manifest["sha256"] + suffix)
+
+    def _tree(self, manifest):
+        return self.root / (manifest["sha256"] + ".tree")
+
+    def _verify_installation(self, record):
+        path = self._path(record)
+        _verify(path, record)
+        if record["format"] == "linux-tar":
+            tree = self._tree(record)
+            if software_bundles.fingerprint(tree) != record["tree_sha256"]:
+                raise ProfileError("software_bundle_digest_mismatch")
+            return tree / record["entrypoint"]
+        return path
+
+    def _headroom(self):
+        usage = sum(p.lstat().st_size for p in self.root.rglob("*") if stat.S_ISREG(p.lstat().st_mode))
+        disk = os.statvfs(self.root)
+        return min(LIBRARY_BYTES - usage, disk.f_bavail * disk.f_frsize - (2 << 30))
 
     def status(self, publisher, name):
         if not _matches(publisher, NAME) or not _matches(name, NAME):
@@ -234,8 +268,7 @@ class Library:
         record = json.loads(row["current"]) if row and row["current"] else None
         if record is None:
             return {"installed": False, "can_rollback": bool(row and row["previous"]), "history": audit}
-        path = self._path(record)
-        _verify(path, record)
+        path = self._verify_installation(record)
         return {"installed": True, "path": str(path), "manifest": record, "can_rollback": bool(row["previous"]), "history": audit}
 
     def change(self, mode, client, publisher, name, confirm, *, manifest=None, signature=None, fetch=_fetch):
@@ -243,7 +276,7 @@ class Library:
             raise ProfileError("software_artifact_request_invalid")
         with self.runs._tx() as db:
             grant = self._publisher(db, publisher, client)
-        temporary = None
+        temporary = stage = tree_digest = None
         try:
             if mode == "install":
                 _manifest(manifest, signature, grant)
@@ -257,15 +290,19 @@ class Library:
                 if target.exists():
                     _verify(target, manifest)
                 else:
-                    usage = sum(entry.stat().st_size for entry in self.root.iterdir() if entry.is_file())
-                    disk = os.statvfs(self.root)
-                    if (usage + manifest["size"] > LIBRARY_BYTES
-                            or disk.f_bavail * disk.f_frsize - manifest["size"] < 2 << 30):
+                    if self._headroom() < manifest["size"]:
                         raise ProfileError("software_artifact_capacity")
                     temporary = self.root / (".staging-" + secrets.token_hex(16))
                     fetch(manifest, temporary)
                     _verify(temporary, manifest)
-                    temporary.chmod(0o444 if manifest["format"] == "gguf" else 0o555)
+                    temporary.chmod(0o444 if manifest["format"] in ("gguf", "linux-tar") else 0o555)
+                if manifest["format"] == "linux-tar":
+                    stage = self.root / (".bundle-" + secrets.token_hex(16))
+                    tree_digest = software_bundles.unpack(temporary or target, stage, manifest["entrypoint"],
+                                                         usable_bytes=min(self._headroom(), software_bundles.MAX_EXPANDED))
+                    with (stage / manifest["entrypoint"]).open("rb") as program:
+                        if not _linux_elf(program.read(20), manifest["arch"]):
+                            raise ProfileError("software_bundle_entrypoint_incompatible")
             elif manifest is not None or signature is not None:
                 raise ProfileError("software_artifact_request_invalid")
             authority = confirm()
@@ -276,12 +313,21 @@ class Library:
                 row = self._row(db, publisher, name)
                 current, previous, watermark = tuple(row) if row else (None, None, 0)
                 if mode == "install":
-                    encoded = json.dumps({**manifest, "enrolled_key": grant["key"]}, sort_keys=True)
+                    encoded = json.dumps({**manifest, "enrolled_key": grant["key"],
+                                          **({"tree_sha256": tree_digest} if stage is not None else {})}, sort_keys=True)
                     if encoded != current:
                         if manifest["sequence"] <= watermark:
                             raise ProfileError("software_artifact_version_not_newer")
                         if temporary is not None:
                             os.replace(temporary, self._path(manifest))
+                        if stage is not None:
+                            destination = self._tree(manifest)
+                            if destination.exists():
+                                if software_bundles.fingerprint(destination) != tree_digest:
+                                    raise ProfileError("software_bundle_digest_mismatch")
+                            else:
+                                os.replace(stage, destination)
+                        if temporary is not None or stage is not None:
                             fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
                             try:
                                 os.fsync(fd)
@@ -297,7 +343,7 @@ class Library:
                     saved = json.loads(previous)
                     if saved["enrolled_key"] != grant["key"]:
                         raise ProfileError("software_artifact_rollback_signer_changed")
-                    _verify(self._path(saved), saved)
+                    self._verify_installation(saved)
                     current, previous = previous, current
                 db.execute("INSERT OR REPLACE INTO software_artifacts VALUES (?,?,?,?,?)",
                            (publisher, name, current, previous, watermark))
@@ -307,3 +353,5 @@ class Library:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)

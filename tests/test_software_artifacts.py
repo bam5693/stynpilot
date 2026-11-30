@@ -1,6 +1,9 @@
 import hashlib
+import io
 import json
 from pathlib import Path
+import platform
+import tarfile
 import tempfile
 import unittest
 
@@ -80,3 +83,38 @@ class PortableSoftwareTests(unittest.TestCase):
             self.change("install", manifest=original, signature=signature, fetch=revoke_while_fetching)
         self.assertFalse(self.library.status("synthetic", "model")["installed"])
         self.assertEqual(list(self.library.root.iterdir()), [])
+
+    def test_linux_bundle_install_and_verify_limits_and_relative_links(self):
+        self.library.grant({**self.grant, "revision": 1, "formats": ["linux-tar"]}, "c" * 64)
+
+        def bundle(sequence, link):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
+                binary = tarfile.TarInfo("bin/tool")
+                program = Path("/usr/bin/true").read_bytes()
+                binary.mode, binary.size = 0o755, len(program)
+                tar.addfile(binary, io.BytesIO(program))
+                alias = tarfile.TarInfo("bin/alias")
+                alias.type, alias.linkname = tarfile.SYMTYPE, link
+                tar.addfile(alias)
+            data = out.getvalue()
+            manifest = {"publisher": "synthetic", "name": "model", "version": str(sequence), "sequence": sequence,
+                        "format": "linux-tar", "arch": platform.machine(), "entrypoint": "bin/tool",
+                        "url": f"https://downloads.example.test/releases/{sequence}.tgz", "size": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest()}
+            signature = self.signer.sign(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hex()
+            return self.change("install", manifest=manifest, signature=signature,
+                               fetch=lambda _, path: self.store(path, data))
+
+        first = bundle(1, "tool")
+        entry = Path(first["path"])
+        self.assertEqual((entry.parent / "alias").resolve(), entry)
+        self.assertTrue(entry.stat().st_mode & 0o111)
+        with self.assertRaisesRegex(ProfileError, "link_unsafe"):
+            bundle(2, "/outside")
+        self.assertEqual(self.library.status("synthetic", "model")["manifest"]["sequence"], 1)
+        self.assertFalse(self.change("remove")["installed"])
+        self.assertEqual(self.change("rollback")["path"], str(entry))
+        entry.chmod(0o644)
+        with self.assertRaisesRegex(ProfileError, "bundle_digest_mismatch"):
+            self.library.status("synthetic", "model")

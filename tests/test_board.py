@@ -694,3 +694,49 @@ class Dev48NoteTests(unittest.TestCase):
             with self.assertRaises(Denied) as full:
                 self.board.note_put("claude-client", "app", "c", "3")
             self.assertEqual(full.exception.code, "too_many_notes")
+
+
+class Dev48RoutingTests(unittest.TestCase):
+    """Dev48: assignee='auto' delegates to the local worker or the least-loaded other assistant, never the creator."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.chmod(self.tmp, 0o700)
+        self.board = Board(self.tmp / "b.sqlite3")
+        self.board.enroll_assistant("chatgpt-client", "chatgpt", "chatgpt", ["app"], can_assign=True)
+        self.board.enroll_assistant("claude-client", "claude", "claude", ["app"])
+        self.board.enroll_assistant("codex-client", "codex", "codex", ["app"])
+        self.board.enroll_assistant("stynpilot-local-coder", "local-coder", "local", ["app"])
+
+    def auto(self, title, claims=("path:src/a.py",), who="chatgpt-client"):
+        return self.board.create(who, "app", title, assignee="auto", claims=list(claims))
+
+    def test_local_worker_first_for_bounded_tasks_when_it_can_start(self):
+        self.board.local_ready = lambda: True
+        task = self.auto("Fix parser")
+        self.assertEqual((task["assignee"], task["routed"]), ("local-coder", "local_worker_ready"))
+        other = self.auto("Update branch", claims=("branch:feature-x",))          # not path-only: a cloud assistant
+        self.assertEqual((other["assignee"], other["routed"]), ("claude", "least_loaded_assistant"))
+
+    def test_least_loaded_cloud_assistant_when_local_is_not_ready_or_unknown(self):
+        for ready in (None, lambda: False, lambda: 1 / 0):
+            self.board.local_ready = ready
+            names = [self.auto("Task %s %d" % (id(ready), i), claims=("path:f%d_%s.py" % (i, id(ready)),))["assignee"]
+                     for i in range(2)]
+            self.assertNotIn("local-coder", names)
+            self.assertNotIn("chatgpt", names)                                     # never the creator
+        counts = {}
+        for t in self.board.list_tasks("chatgpt-client", "app"):
+            counts[t["assignee"]] = counts.get(t["assignee"], 0) + 1
+        self.assertEqual(counts, {"claude": 3, "codex": 3})                        # spread evenly
+
+    def test_only_assigners_route_and_an_empty_pool_is_refused(self):
+        with self.assertRaises(Denied) as e:
+            self.auto("Not mine", who="claude-client")
+        self.assertEqual(e.exception.code, "not_allowed_to_assign")
+        for cid in ("claude-client", "codex-client", "stynpilot-local-coder"):
+            self.board.revoke_assistant(cid)
+        with self.assertRaises(Denied) as none:
+            self.auto("Nobody")
+        self.assertEqual(none.exception.code, "no_assistant_available")

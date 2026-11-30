@@ -1792,6 +1792,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.runner("job_output", {"job_id": jid, "offset": start, "limit": 2000,
                                                 "client": client}).get("text", "")
 
+        task_board.local_ready = can_start                         # Dev48: automatic routing may pick the local worker
         dispatcher = Dispatcher(
             task_board, can_start=can_start, coding_job=coding_job,
             job_cancel=lambda jid, client: broker.runner("coding_job_settle", {"job_id": jid}),

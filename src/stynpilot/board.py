@@ -146,7 +146,15 @@ def _overlap(a, b):
     return a[1] == b[1]
 
 
+AUTO = "auto"
+LOCAL_KIND = "local"
+
+
 class Board:
+    # Dev48 routing: the owner service sets this to a callable that says whether the local worker could start a job now
+    # (containment, model pin and memory). Unset means local workers are never chosen automatically.
+    local_ready = None
+
     def __init__(self, path, *, clock=time.time):
         if not callable(clock):
             raise ValueError("Clock required")
@@ -367,6 +375,28 @@ class Board:
                     pass
             raise
 
+    def _route(self, db, proj, creator, parsed, local_ok):
+        """Dev48 automatic delegation for ``assignee='auto'`` work tasks. Never the creator. A local worker first when the
+        task is bounded (path claims only) and the local worker can start now; otherwise the enrolled cloud assistant in
+        this project with the fewest open tasks (name order breaks ties). Returns (client id, reason)."""
+        open_counts = dict(db.execute("SELECT assignee,COUNT(*) FROM tasks WHERE state IN ('queued','running') "
+                                      "GROUP BY assignee").fetchall())
+        candidates = []
+        for row in db.execute("SELECT * FROM assistants WHERE enabled=1 AND client_id<>? ORDER BY name", (creator,)):
+            if proj not in json.loads(row["projects"]) or open_counts.get(row["client_id"], 0) >= row["max_open"]:
+                continue
+            candidates.append(row)
+        bounded = bool(parsed) and all(c[0] == "path" for c in parsed)
+        if bounded and local_ok:
+            local = [r for r in candidates if r["kind"] == LOCAL_KIND]
+            if local:
+                return local[0]["client_id"], "local_worker_ready"
+        cloud = [r for r in candidates if r["kind"] != LOCAL_KIND]
+        if not cloud:
+            raise Denied("no_assistant_available")
+        best = min(cloud, key=lambda r: (open_counts.get(r["client_id"], 0), r["name"]))
+        return best["client_id"], "least_loaded_assistant"
+
     def _lineage(self, db, proj, kind, parent_task_id, target_id, ref):
         """Return (depth, review_round) for a new task, enforcing the review and nesting rules."""
         if parent_task_id is None:
@@ -409,6 +439,14 @@ class Board:
     # -- assistant operations -------------------------------------------------------------
     def create(self, client_id, project, title, *, description="", assignee=None, claims=(), priority=3,
                ref=None, kind="work", parent_task_id=None, role="code"):
+        # Asked before the transaction: the readiness probe may take a moment and must not hold the board lock.
+        local_ok = False
+        if assignee == AUTO and kind == "work" and callable(self.local_ready):
+            try:
+                local_ok = self.local_ready() is True
+            except Exception:                                    # noqa: BLE001 - unknown readiness = not ready
+                local_ok = False
+
         def body(db):
             proj = _name(project)
             me = self._me(db, client_id, proj)
@@ -425,7 +463,14 @@ class Board:
             if type(claims) not in (list, tuple) or len(claims) > 8:
                 raise Denied("bad_claim")
             parsed = [_claim(c) for c in claims]
-            target_id = assignee if assignee is not None else client_id
+            routed = None
+            if assignee == AUTO:
+                if kind != "work" or not me["can_assign"]:
+                    raise Denied("not_allowed_to_assign")
+                self._recover(db)
+                target_id, routed = self._route(db, proj, client_id, parsed, local_ok)
+            else:
+                target_id = assignee if assignee is not None else client_id
             if target_id != client_id and not me["can_assign"]:
                 raise Denied("not_allowed_to_assign")
             try:
@@ -458,8 +503,12 @@ class Board:
                 VALUES(?,?,?,?,?,?,?,?,'queued',?,?,0,?,?,?,?,?,?,?)""",
                        (task_id, proj, head, norm, text, client_id, target_id, level, json.dumps(stored), ref,
                         now, now, kind, parent_task_id, review_round, depth, role))
-            self._event(db, client_id, "create", task_id, "assignee=%s kind=%s role=%s" % (target["name"], kind, role))
-            return self._view(db, self._row(db, task_id))
+            self._event(db, client_id, "create", task_id, "assignee=%s kind=%s role=%s" % (target["name"], kind, role)
+                        + (" routed=" + routed if routed else ""))
+            view = self._view(db, self._row(db, task_id))
+            if routed:
+                view["routed"] = routed
+            return view
         return self._run(client_id, "create", body)
 
     def claim(self, client_id, *, hold=False):
@@ -853,7 +902,9 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
             ("commander_task_create", "Add a task to the shared board",
              "Add a work task, or a review task (kind='review' with parent_task_id) for a different assistant "
              "to check another task. Claims (path:, branch:, mr:, pr:, issue:) must not overlap active work. "
-             "role (work tasks): code, debug, test or security-review; it changes the worker's instructions, never its permissions."
+             "role (work tasks): code, debug, test or security-review; it changes the worker's instructions, never its permissions. "
+             "assignee_client_id='auto' delegates: the local worker for path-only tasks when it can start now, otherwise the "
+             "least-loaded other assistant in the project."
              + note, create, BOARD_WRITE),
             ("commander_task_claim", "Take your next assigned task",
              "Claim your highest-priority queued task and receive a lease id." + note, claim, BOARD_WRITE),

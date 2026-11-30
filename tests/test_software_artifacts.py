@@ -52,6 +52,8 @@ class PortableSoftwareTests(unittest.TestCase):
         second = self.install(2, b"GGUF2")
         self.assertNotEqual(first["path"], second["path"])
         self.assertTrue(self.library.status("synthetic", "model")["can_rollback"])
+        Path(second["path"]).unlink()
+        self.assertEqual(self.install(2, b"GGUF2")["path"], second["path"])
         self.assertEqual(self.change("rollback")["manifest"]["version"], "1")
         self.assertFalse(self.change("remove")["installed"])
         self.assertEqual(self.change("rollback")["manifest"]["version"], "1")

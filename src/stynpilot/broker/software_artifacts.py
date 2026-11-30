@@ -295,7 +295,6 @@ class Library:
                     temporary = self.root / (".staging-" + secrets.token_hex(16))
                     fetch(manifest, temporary)
                     _verify(temporary, manifest)
-                    temporary.chmod(0o444 if manifest["format"] in ("gguf", "linux-tar") else 0o555)
                 if manifest["format"] == "linux-tar":
                     stage = self.root / (".bundle-" + secrets.token_hex(16))
                     tree_digest = software_bundles.unpack(temporary or target, stage, manifest["entrypoint"],
@@ -315,24 +314,26 @@ class Library:
                 if mode == "install":
                     encoded = json.dumps({**manifest, "enrolled_key": grant["key"],
                                           **({"tree_sha256": tree_digest} if stage is not None else {})}, sort_keys=True)
+                    if encoded != current and manifest["sequence"] <= watermark:
+                        raise ProfileError("software_artifact_version_not_newer")
+                    if temporary is not None:
+                        temporary.chmod(0o444 if manifest["format"] in ("gguf", "linux-tar") else 0o555)
+                        os.replace(temporary, self._path(manifest))
+                    if stage is not None:
+                        destination = self._tree(manifest)
+                        if os.path.lexists(destination):
+                            if software_bundles.fingerprint(destination) != tree_digest:
+                                raise ProfileError("software_bundle_digest_mismatch")
+                        else:
+                            stage.chmod(0o755)
+                            os.replace(stage, destination)
+                    if temporary is not None or stage is not None:
+                        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
                     if encoded != current:
-                        if manifest["sequence"] <= watermark:
-                            raise ProfileError("software_artifact_version_not_newer")
-                        if temporary is not None:
-                            os.replace(temporary, self._path(manifest))
-                        if stage is not None:
-                            destination = self._tree(manifest)
-                            if destination.exists():
-                                if software_bundles.fingerprint(destination) != tree_digest:
-                                    raise ProfileError("software_bundle_digest_mismatch")
-                            else:
-                                os.replace(stage, destination)
-                        if temporary is not None or stage is not None:
-                            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-                            try:
-                                os.fsync(fd)
-                            finally:
-                                os.close(fd)
                         current, previous, watermark = encoded, current, manifest["sequence"]
                 elif mode == "remove":
                     if current:

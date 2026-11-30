@@ -131,7 +131,8 @@ def unpack(archive, directory, entrypoint, *, usable_bytes):
         if entrypoint not in files or not (directory / entrypoint).stat().st_mode & 0o111:
             raise ProfileError("software_bundle_entrypoint_missing")
         for parent, _, _ in os.walk(directory, followlinks=False):
-            Path(parent).chmod(0o755)
+            if Path(parent) != directory:
+                Path(parent).chmod(0o755)
         return fingerprint(directory)
     except ProfileError:
         raise

@@ -1638,8 +1638,16 @@ class Executor:
             if args:
                 raise ExecutionDenied("automation_pause_invalid")
             return automation_policy.status(self.runs)
+        if call == "inference_fence_identity":
+            if args or self.inference_settlement_fence is None:
+                raise ExecutionDenied("inference_fence_unavailable")
+            from .. import inference_fence
+            try:
+                return inference_fence.attest(self.owner_uid)
+            except (OSError, KeyError, managed_activity.ActivityError) as error:
+                raise ExecutionDenied(getattr(error, "code", "inference_fence_unavailable")) from None
         if call in {"user_service_change", "software_install_routine", "software_artifact_change",
-                    "deps_fetch_npm", "lab_fetch", "lab_start", "coding_run", "inference_claim"}:
+                    "deps_fetch_npm", "lab_fetch", "lab_start", "run", "coding_run", "inference_claim"}:
             with self.runs._tx() as db:
                 if automation_policy.current(db)["paused"]:
                     raise ExecutionDenied("delegated_automation_paused")
@@ -2025,9 +2033,14 @@ class Executor:
                     raise ExecutionDenied("runner_call_invalid")
                 self._require_guest_confinement()
                 extras = {k: v for k, v in (("writable", writable), ("job_id", job_id)) if v is not None}
-                started = jobs.run(path, recipe, extra, relay_id=relay_id, **extras)
             else:
-                started = jobs.run(path, recipe, extra)
+                extras = {}
+            with self.runs._tx() as db:
+                if automation_policy.current(db)["paused"]:
+                    raise ExecutionDenied("delegated_automation_paused")
+                if call == "coding_run":
+                    extras["relay_id"] = relay_id
+                started = jobs.run(path, recipe, extra, **extras)
             return {"job_id": started["job_id"], "argv": started["argv"], "limits": started["limits"]}
         if call == "jobs":
             ws = args.get("workspace")

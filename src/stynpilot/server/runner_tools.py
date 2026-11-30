@@ -335,10 +335,11 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         if type(result) is not dict or result.get("ok") is not True:
             raise local_ai.LocalAIError("local_ai_activity_unverified")
 
+    lease_worker = inference_worker_lease or (lambda: inference_fence.worker(broker.runner("inference_fence_identity", {})))
     inference = local_ai.Jobs(
         reserve=lambda jid: activity_call("inference_claim", jid),
         finish=lambda jid: activity_call("inference_finish", jid),
-        worker_lease=inference_worker_lease or inference_fence.worker)
+        worker_lease=lease_worker)
     readiness_probe = inference_readiness_probe or (lambda: local_ai_readiness.inspect(
         evidence=lambda pid: broker.runner("local_ai_process_evidence", {"pid": pid})))
 

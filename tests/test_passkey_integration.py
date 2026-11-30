@@ -140,7 +140,7 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
                                  run=self.machine, require_root=False, sources_root=self.root / "etc/apt",
                                  file_root=self.root, passkeys=self.store_pk)
         for action in ("software_install_routine", "software_artifact_change", "user_service_change",
-                       "lab_fetch", "deps_fetch_npm", "coding_run", "inference_claim"):
+                       "lab_fetch", "deps_fetch_npm", "run", "coding_run", "inference_claim"):
             self.denied("delegated_automation_paused", self.executor.runner_call, action, {})
         self.denied("delegated_automation_paused", self.routine, client, ["htop"])
         self.assertEqual(self.machine.changes(), [])

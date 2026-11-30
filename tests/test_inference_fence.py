@@ -45,6 +45,15 @@ class WorkerFenceTests(unittest.TestCase):
         path.symlink_to("/dev/null")
         with self.assertRaises(activity.ActivityError):
             with self.lock(True):pass
+    def test_attestation_binds_an_unmapped_authority_to_both_exact_inodes(self):
+        identity = fence._attest(self.folder, self.gid, self.uid)
+        with fence._lease(self.folder, self.gid, self.uid + 1, exclusive=False, attestation=identity):
+            pass
+        for key in identity:
+            changed = {**identity, key: [identity[key][0], identity[key][1] + 1]}
+            with self.assertRaisesRegex(activity.ActivityError, "inference_fence_untrusted"):
+                with fence._lease(self.folder, self.gid, self.uid + 1, exclusive=False, attestation=changed):
+                    pass
     def test_child_death_releases_kernel_lease(self):
         root=str(Path(fence.__file__).resolve().parent.parent)
         script="""import sys,os

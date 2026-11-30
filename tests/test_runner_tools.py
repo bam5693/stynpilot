@@ -102,6 +102,19 @@ class FakeBroker:
                     getattr(self, "inference_claim", None) != {"kind": "inference", "job_id": args["job_id"]}):
                 raise Refused("activity_claim_changed")
             return {"ok": True}
+        if call == "local_ai_runtime_capture":
+            if args["source"] != "/opt/ollama":
+                raise Refused("local_ai_runtime_path_invalid")
+            return {"tree_sha256": "e" * 64, "executable_sha256": "f" * 64, "files": 49, "bytes": 123456}
+        if call == "local_ai_runtime_start":
+            self.runtime_starts = getattr(self, "runtime_starts", 0) + 1
+            return {"started": True, "already_running": False}
+        if call == "inference_idle_probe":
+            if getattr(self, "inference_claim", None) != {"kind": "inference", "job_id": args["job_id"]}:
+                raise Refused("activity_claim_changed")
+            if getattr(self, "idle_refusal", None):
+                raise Refused(self.idle_refusal)
+            return {"ok": True, "evidence": {"reason": None, "outcome": "idle"}}
         if call == "inference_finish":
             self.inference_claim = None
             return {"ok": True}
@@ -542,7 +555,7 @@ class RunnerToolTests(unittest.TestCase):
         original = self.broker.runner
 
         def runner(call, args=None):
-            if call in ("inference_claim", "inference_validate", "inference_finish"):
+            if call in ("inference_claim", "inference_validate", "inference_idle_probe", "inference_finish"):
                 self.broker.calls.append((call, dict(args)))
                 return {"ok": True}
             if call == "coding_run":
@@ -569,6 +582,8 @@ class RunnerToolTests(unittest.TestCase):
         calls = [c for c, _ in self.broker.calls]
         self.assertLess(calls.index("inference_claim"), calls.index("coding_run"))
         run_args = dict(self.broker.calls)["coding_run"]
+        claim_args = next(a for c, a in self.broker.calls if c == "inference_claim")
+        self.assertEqual(claim_args["coding_job_id"], run_args["job_id"])        # review B1: bound before launch
         self.assertEqual((run_args["recipe"], run_args["args"], run_args["workspace"]), ("opencode-run", ["tasks/TASK.md"], "app"))
         self.assertTrue(state["socket_seen"])
         self.assertEqual(invoke({"workspace": "app", "task_file": "x.md"})["error"], "local_ai_busy")   # one at a time
@@ -1077,6 +1092,151 @@ class RunnerToolTests(unittest.TestCase):
         self.assertEqual((payload["kind"], payload["action"], payload["name"]),
                          ("runner", "settle_inference", "a"*32))
         self.assertTrue(all(call == "inference_claim_status" for call, args in self.broker.calls))
+
+    def test_dev45_green_settlement_reverify_clears_only_on_positive_evidence(self):
+        def invoke(operation, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments={}, version=1), token)
+        from stynpilot import local_ai
+        self.broker.workspaces, self.broker.enabled, self.broker.gate = [local_ai.WORKSPACE], True, True
+        status = invoke("local-ai.settlement-status")
+        self.assertTrue(status["ok"], status)
+        self.assertFalse(status["result"]["reserved"])
+        self.assertTrue(invoke("local-ai.settlement-verify")["result"]["already_idle"])
+        self.broker.inference_claim = {"kind": "inference", "job_id": "a"*32}
+        self.broker.idle_refusal = "inference_quiescence_unverified"
+        refused = invoke("local-ai.settlement-verify")
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["error"], "inference_quiescence_unverified")
+        self.assertEqual(self.broker.inference_claim, {"kind": "inference", "job_id": "a"*32})   # kept
+        self.assertNotIn("inference_finish", [c for c, _ in self.broker.calls])
+        self.assertFalse(invoke("local-ai.settlement-verify", "readonly")["ok"])
+        self.assertFalse(invoke("local-ai.settlement-verify", "stranger")["ok"])
+        self.broker.idle_refusal = None
+        self.broker.workspaces = []
+        self.assertFalse(invoke("local-ai.settlement-verify")["ok"])                   # pilot workspace required
+        self.assertIsNotNone(self.broker.inference_claim)
+        self.broker.workspaces = [local_ai.WORKSPACE]
+        done = self.call("local_ai_settlement_verify", self.d())
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(done["result"], {"settled": True, "claim_job_id": "a"*32, "reserved": False})
+        calls = [c for c, _ in self.broker.calls]
+        self.assertLess(calls.index("inference_idle_probe"), calls.index("inference_finish"))
+        self.assertIsNone(self.broker.inference_claim)
+        self.assertIn("local-ai.settlement-verify", [op["name"] for op in self.call(
+            "stynpilot_capabilities", self.d())["result"]["operations"]])
+
+    def test_dev45_automatic_reconciler_settles_only_on_positive_evidence(self):
+        import time as clock
+        self.broker.inference_claim = {"kind": "inference", "job_id": "d"*32}
+        self.broker.idle_refusal = "inference_quiescence_unverified"
+        server = self.make_server(inference_reconcile=0.05)
+        self.addCleanup(server.stynpilot_reconcile_stop.set)
+        clock.sleep(0.3)
+        self.assertEqual(self.broker.inference_claim, {"kind": "inference", "job_id": "d"*32})
+        self.assertIn("inference_idle_probe", [c for c, _ in self.broker.calls])
+        self.broker.idle_refusal = None
+        deadline = clock.monotonic() + 5
+        while self.broker.inference_claim is not None and clock.monotonic() < deadline:
+            clock.sleep(0.02)
+        self.assertIsNone(self.broker.inference_claim)
+
+    def test_dev45_application_discovery_is_read_only_and_owner_home_scoped(self):
+        apps = self.tmp / ".local/share/applications"
+        apps.mkdir(parents=True)
+        (apps / "org.example.Unfamiliar.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Unfamiliar Tool\nExec=unfamiliar --key=abc %U\n")
+        out = self.call("stynpilot_invoke", self.d(operation="software.discover-applications", arguments={}, version=1),
+                        "readonly")
+        self.assertTrue(out["ok"], out)
+        found = {a["id"]: a for a in out["result"]["applications"]}
+        self.assertEqual(found["org.example.Unfamiliar"]["program"], "unfamiliar")
+        self.assertEqual(found["org.example.Unfamiliar"]["source"], "user")
+        self.assertNotIn("abc", json.dumps(out))
+        self.assertFalse(self.call("stynpilot_invoke", self.d(operation="software.discover-applications",
+                                                               arguments={"include_hidden": "yes"}, version=1))["ok"])
+
+    def test_dev45_system_service_inventory_through_the_stable_interface(self):
+        from unittest.mock import patch
+        def fake(argv, timeout=10):
+            if argv[2] == "show":
+                return 0, "Id=ssh.service\nActiveState=active\nLoadState=loaded\nSubState=running\n"
+            return 0, "ssh.service loaded active running SSH\n" if argv[2] == "list-units" else "ssh.service enabled enabled\n"
+        with patch("stynpilot.system_services.run_fixed", side_effect=fake):
+            listed = self.call("stynpilot_invoke", self.d(operation="services.discover-system", arguments={}, version=1),
+                               "readonly")
+            one = self.call("stynpilot_invoke", self.d(operation="services.system-status",
+                                                        arguments={"unit": "ssh.service"}, version=1), "readonly")
+            bad = self.call("stynpilot_invoke", self.d(operation="services.system-status",
+                                                        arguments={"unit": "--root.service"}, version=1))
+        self.assertTrue(listed["ok"], listed)
+        self.assertEqual(listed["result"]["services"][0]["startup"], "enabled")
+        self.assertEqual(one["result"]["active"], "active")
+        self.assertFalse(bad["ok"])
+
+    def test_dev45_runtime_policy_request_and_green_start(self):
+        from stynpilot import local_ai
+        def invoke(operation, arguments, token="chatgpt"):
+            return self.call("stynpilot_invoke", self.d(operation=operation, arguments=arguments, version=1), token)
+        filed = invoke("local-ai.request-runtime", {"mode": "grant", "source": "/opt/ollama"})
+        self.assertTrue(filed["ok"], filed)
+        self.assertEqual(filed["result"]["state"], "pending")
+        payload = self.store.payload(filed["result"]["request_id"])
+        self.assertEqual((payload["action"], payload["mode"], payload["tree_sha256"], payload["executable_sha256"],
+                          payload["files"]), ("local_ai_runtime", "grant", "e" * 64, "f" * 64, 49))
+        self.assertNotIn("source", payload)                                # content, not a path, is approved
+        self.assertFalse(invoke("local-ai.request-runtime", {"mode": "grant", "source": "/tmp/x"})["ok"])
+        self.assertFalse(invoke("local-ai.request-runtime", {"mode": "grant", "source": "/opt/o llama"})["ok"])
+        self.assertFalse(invoke("local-ai.request-runtime", {"mode": "grant", "source": "/opt/ollama"}, "readonly")["ok"])
+        revoke = invoke("local-ai.request-runtime", {"mode": "revoke"})
+        self.assertTrue(revoke["ok"], revoke)
+        self.broker.workspaces, self.broker.enabled, self.broker.gate = [], True, True
+        self.assertFalse(invoke("local-ai.runtime-start", {})["ok"])                     # pilot workspace required
+        self.broker.workspaces = [local_ai.WORKSPACE]
+        started = invoke("local-ai.runtime-start", {})
+        self.assertTrue(started["ok"], started)
+        self.assertEqual(self.broker.runtime_starts, 1)
+
+    def test_dev45_reconciler_restarts_only_an_approved_stopped_runtime(self):
+        import time as clock
+        state = {"approved": False, "unit": {"active": "inactive"}}
+        original = self.broker.runner
+        def runner(call, args=None):
+            if call == "local_ai_runtime_status":
+                return dict(state)
+            return original(call, args)
+        self.broker.runner = runner
+        server = self.make_server(inference_reconcile=0.05)
+        self.addCleanup(server.stynpilot_reconcile_stop.set)
+        clock.sleep(0.3)
+        self.assertFalse(getattr(self.broker, "runtime_starts", 0))               # not approved: nothing started
+        state["approved"] = True
+        deadline = clock.monotonic() + 3
+        while not getattr(self.broker, "runtime_starts", 0) and clock.monotonic() < deadline:
+            clock.sleep(0.02)
+        self.assertGreaterEqual(self.broker.runtime_starts, 1)
+        state["unit"] = {"active": "active"}
+        clock.sleep(0.15)
+        before = self.broker.runtime_starts
+        clock.sleep(0.3)
+        self.assertEqual(self.broker.runtime_starts, before)                     # running: left alone
+
+    def test_dev45_readiness_inventory_through_the_stable_interface(self):
+        from stynpilot import local_ai
+        self.broker.workspaces, self.broker.enabled, self.broker.gate = [local_ai.WORKSPACE], True, True
+        self.broker.inference_claim = {"kind": "inference", "job_id": "a"*32}
+        out = self.call("stynpilot_invoke", self.d(operation="capabilities.readiness", arguments={}, version=1))
+        self.assertTrue(out["ok"], out)
+        got = {row["capability"]: row for row in out["result"]["capabilities"]}
+        self.assertTrue(got["runner"]["ready"])
+        self.assertEqual(got["local_ai_inference"]["reserved"], True)
+        self.assertFalse(got["containers"]["supported"])
+        direct = self.call("stynpilot_readiness", self.d())
+        self.assertEqual([r["capability"] for r in direct["result"]["capabilities"]], list(got))
+        self.assertFalse(self.call("stynpilot_readiness", self.d(), "stranger")["ok"])
+        before = list(self.broker.calls)
+        self.call("stynpilot_readiness", self.d())
+        changed = [c for c, _ in self.broker.calls[len(before):]]
+        self.assertFalse({"inference_finish", "inference_idle_probe", "inference_claim"} & set(changed))
 
     def test_active_inference_withdrawal_is_observed_without_status_polling(self):
         import threading

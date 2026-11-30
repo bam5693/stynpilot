@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -390,6 +391,148 @@ class ApprovalBoundaryTests(unittest.TestCase):
             idle.assert_called_once_with(self.ex.owner_uid)
         self.assertTrue(self.decide()["result"]["pending"])
         self.assertFalse(self.inference_call("inference_claim")["ok"])
+
+    def test_dev45_idle_probe_records_typed_evidence_and_never_clears(self):
+        from stynpilot import managed_activity, inference_settlement as settle
+        self.enable_inference_fixture()
+        self.assertTrue(self.inference_call("inference_claim")["ok"])
+        refused = settle.IdleUnverified({"reason": "resident_memory_high", "samples": 4, "memory_resident": 3 << 30})
+        with mock.patch("stynpilot.inference_settlement.verify_idle", side_effect=refused) as idle:
+            self.assertEqual(self.inference_call("inference_idle_probe")["error"], "inference_quiescence_unverified")
+            self.assertEqual(idle.call_args.kwargs["deadline"], settle.PROBE_DEADLINE)
+        self.assertTrue(managed_activity.held(self.ex.dir))
+        status = self.door.handle({"op": "runner", "call": "inference_claim_status", "args": {}})["result"]
+        self.assertEqual(status["claim"], {"kind": "inference", "job_id": "a"*32})
+        self.assertEqual(status["settlement_evidence"]["reason"], "resident_memory_high")
+        self.assertEqual(status["settlement_evidence"]["memory_resident"], 3 << 30)
+        self.assertFalse(self.inference_call("inference_idle_probe", "b"*32)["ok"])          # exact claim only
+        with mock.patch("stynpilot.inference_settlement.verify_idle", return_value={"reason": None, "outcome": "idle",
+                                                                                     "samples": 2}):
+            self.assertTrue(self.inference_call("inference_idle_probe")["ok"])
+            self.assertTrue(managed_activity.held(self.ex.dir))                              # probe never clears
+            self.assertTrue(self.inference_call("inference_finish")["ok"])
+        self.assertFalse(managed_activity.held(self.ex.dir))
+        status = self.door.handle({"op": "runner", "call": "inference_claim_status", "args": {}})["result"]
+        self.assertIsNone(status["claim"])
+        self.assertEqual(status["settlement_evidence"]["outcome"], "idle")
+
+    def test_dev45_claim_from_a_previous_boot_settles_without_idle_proof(self):
+        from stynpilot import managed_activity, inference_settlement as settle
+        self.enable_inference_fixture()
+        with mock.patch("stynpilot.inference_settlement.boot_id", return_value="11111111-2222-3333-4444-555555555555"):
+            self.assertTrue(self.inference_call("inference_claim")["ok"])
+        self.assertTrue(os.path.lexists(os.path.join(self.ex.dir, settle.BINDING)))
+        with mock.patch("stynpilot.inference_settlement.boot_id", return_value="11111111-2222-3333-4444-555555555555"), \
+                mock.patch("stynpilot.inference_settlement.verify_idle",
+                           side_effect=settle.IdleUnverified({"reason": "model_worker_present"})):
+            self.assertFalse(self.inference_call("inference_finish")["ok"])         # same boot: proof still required
+        self.assertTrue(managed_activity.held(self.ex.dir))
+        with mock.patch("stynpilot.inference_settlement.boot_id", return_value="99999999-2222-3333-4444-555555555555"), \
+                mock.patch("stynpilot.inference_settlement.verify_idle") as idle:
+            self.assertTrue(self.inference_call("inference_idle_probe")["ok"])
+            self.assertTrue(self.inference_call("inference_finish")["ok"])
+            idle.assert_not_called()
+        self.assertFalse(managed_activity.held(self.ex.dir))
+        self.assertFalse(os.path.lexists(os.path.join(self.ex.dir, settle.BINDING)))
+        status = self.door.handle({"op": "runner", "call": "inference_claim_status", "args": {}})["result"]
+        self.assertEqual(status["settlement_evidence"]["outcome"], "previous_boot")
+
+    def coding_claim(self, coding="c" * 32):
+        return self.door.handle({"op": "runner", "call": "inference_claim",
+                                 "args": {"job_id": "a" * 32, "coding_job_id": coding}})
+
+    def test_dev45_coding_claim_needs_the_bound_coding_job_proven_stopped(self):
+        """Review B1: idle Ollama alone never settles a coding reservation."""
+        from stynpilot import managed_activity
+        from stynpilot.broker.jobs import JobError
+        self.enable_inference_fixture()
+        self.assertTrue(self.coding_claim()["ok"])
+        idle = {"reason": None, "outcome": "idle", "samples": 2}
+        running = {"job_id": "c" * 32, "state": "running", "stopped": False}
+        with mock.patch("stynpilot.inference_settlement.verify_idle", return_value=idle), \
+                mock.patch.object(self.ex.jobs, "coding_state", create=True, return_value=running), \
+                mock.patch.object(self.ex.jobs, "settle", create=True) as settle:
+            for call in ("inference_idle_probe", "inference_finish"):
+                self.assertEqual(self.inference_call(call)["error"], "coding_job_not_proven_stopped")
+            settle.assert_not_called()                                           # never force-stopped
+        self.assertTrue(managed_activity.held(self.ex.dir))
+        cancelled = {"job_id": "c" * 32, "state": "cancelled", "stopped": False}  # cancel written, unit not yet gone
+        with mock.patch("stynpilot.inference_settlement.verify_idle", return_value=idle), \
+                mock.patch.object(self.ex.jobs, "coding_state", create=True, return_value=cancelled):
+            self.assertFalse(self.inference_call("inference_finish")["ok"])
+        stopped = {"job_id": "c" * 32, "state": "done", "stopped": True}
+        with mock.patch("stynpilot.inference_settlement.verify_idle", return_value=idle), \
+                mock.patch.object(self.ex.jobs, "coding_state", create=True, return_value=stopped), \
+                mock.patch.object(self.ex.jobs, "settle", create=True) as settle:
+            self.assertTrue(self.inference_call("inference_finish")["ok"])
+            settle.assert_not_called()
+        self.assertFalse(managed_activity.held(self.ex.dir))
+        # Lost start reply / never started: recorded settled ONLY at the exclusive finish, then cleared.
+        self.assertTrue(self.coding_claim("d" * 32)["ok"])
+        with mock.patch("stynpilot.inference_settlement.verify_idle", return_value=idle), \
+                mock.patch.object(self.ex.jobs, "coding_state", create=True, side_effect=JobError("unknown_job")), \
+                mock.patch.object(self.ex.jobs, "settle", create=True,
+                                  return_value={"job_id": "d" * 32, "state": "abandoned", "stopped": True}) as settle:
+            self.assertTrue(self.inference_call("inference_idle_probe")["ok"])
+            settle.assert_not_called()                                           # the probe writes nothing
+            self.assertTrue(self.inference_call("inference_finish")["ok"])
+            settle.assert_called_once_with("d" * 32)
+
+    def test_dev45_unbound_legacy_claim_and_mismatched_coding_start_are_refused(self):
+        from stynpilot import managed_activity
+        self.enable_inference_fixture()
+        managed_activity.claim(self.ex.dir, "inference", "a" * 32)              # a Dev44 claim: no binding
+        with mock.patch("stynpilot.inference_settlement.verify_idle") as idle:
+            for call in ("inference_idle_probe", "inference_finish"):
+                self.assertEqual(self.inference_call(call)["error"], "inference_claim_unbound_needs_owner_settlement")
+            idle.assert_not_called()
+        self.assertTrue(managed_activity.held(self.ex.dir))
+        managed_activity.finish(self.ex.dir, "inference", "a" * 32)
+        self.assertTrue(self.coding_claim()["ok"])
+        reply = self.door.handle({"op": "runner", "call": "coding_run", "args": {
+            "workspace": "local-ai-pilot", "recipe": "opencode-run", "args": ["t.md"], "relay_id": "a" * 32,
+            "job_id": "e" * 32}})
+        self.assertFalse(reply["ok"])
+        self.assertIn(reply["error"], ("coding_job_not_bound_to_the_inference_claim", "workspace_not_authorized"))
+
+    def test_dev45_claim_binding_failure_leaves_no_claim(self):
+        from stynpilot import managed_activity
+        self.enable_inference_fixture()
+        with mock.patch("stynpilot.inference_settlement.bind", side_effect=OSError("disk")):
+            self.assertEqual(self.inference_call("inference_claim")["error"], "inference_claim_binding_failed")
+        self.assertFalse(managed_activity.held(self.ex.dir))
+
+    def test_dev45_readers_wait_briefly_for_a_settlement_check(self):
+        import threading
+        from stynpilot import root_restore
+        self.enable_inference_fixture()
+        held = threading.Event()
+        release = threading.Event()
+        def holder():
+            with root_restore.admission(self.ex.dir, exclusive=True):
+                held.set()
+                release.wait(5)
+        thread = threading.Thread(target=holder)
+        thread.start()
+        held.wait(5)
+        threading.Timer(0.3, release.set).start()
+        try:
+            reply = self.door.handle({"op": "runner", "call": "inference_claim_status", "args": {}})
+        finally:
+            release.set()
+            thread.join()
+        self.assertTrue(reply["ok"], reply)
+
+    def test_dev45_approval_paths_still_refuse_immediately_while_busy(self):
+        from stynpilot import root_restore
+        from stynpilot.broker import service
+        with root_restore.admission(self.ex.dir, exclusive=False):
+            start = time.monotonic()
+            with self.assertRaises(Exception) as caught:
+                with service._admitted(self.ex.dir, True, 0):
+                    pass
+            self.assertEqual(getattr(caught.exception, "code", None), "restore_admission_busy")
+            self.assertLess(time.monotonic() - start, 1)
 
     def test_inference_and_recovery_admission_race(self):
         import threading

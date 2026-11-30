@@ -49,7 +49,7 @@ def _error(code):
 
 def register(server, *, router, clients, store, bearer, broker, projects_dir, approval_url=None, clock=None, limiter=None,
              vault=None, lab_probe=None, inference_readiness_probe=None, inference_worker_lease=None, archive_store=None,
-             task_board=None, relay_dir=None, coding_poll=2.0, local_worker=False):
+             task_board=None, relay_dir=None, coding_poll=2.0, local_worker=False, inference_reconcile=None):
     gate = ProposeGate(router=router, clients=clients)
     limiter = limiter or RateLimit(per_minute=120)
     now = clock or (lambda: datetime.now(timezone.utc))
@@ -330,15 +330,21 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
     # A narrow, owner-side inference bridge, not a network exception for the project runner.
     from .. import local_ai, local_ai_readiness, inference_fence
-    def activity_call(call, jid):
-        result = broker.runner(call, {"job_id": jid})
+    def activity_call(call, jid, **extra):
+        result = broker.runner(call, {"job_id": jid, **extra})
         if type(result) is not dict or result.get("ok") is not True:
             raise local_ai.LocalAIError("local_ai_activity_unverified")
+
+    def settle_claim(jid):
+        """Dev45: wait (read-only, shared admission) for the exact claim's service to become idle, then clear it
+        under exclusive admission with a fresh re-check. Any failure keeps the claim and its typed evidence."""
+        activity_call("inference_idle_probe", jid)
+        activity_call("inference_finish", jid)
 
     lease_worker = inference_worker_lease or (lambda: inference_fence.worker(broker.runner("inference_fence_identity", {})))
     inference = local_ai.Jobs(
         reserve=lambda jid: activity_call("inference_claim", jid),
-        finish=lambda jid: activity_call("inference_finish", jid),
+        finish=settle_claim,
         worker_lease=lease_worker)
     readiness_probe = inference_readiness_probe or (lambda: local_ai_readiness.inspect(
         evidence=lambda pid: broker.runner("local_ai_process_evidence", {"pid": pid})))
@@ -370,6 +376,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
         return inference.submit(caller, prompt, authorize=still_authorized)
 
+    unquiet_relays = set()
     relay_root = Path(relay_dir) if relay_dir else Path(os.path.dirname(projects)) / ".local/state/stynpilot/relay"
     coding_lock = threading.Lock()
 
@@ -414,7 +421,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         relay = None
         asked = False
         try:
-            activity_call("inference_claim", relay_id)
+            activity_call("inference_claim", relay_id, coding_job_id=job_id)     # bound before anything starts
             relay_root.mkdir(mode=0o711, parents=True, exist_ok=True)
             os.chmod(relay_root, 0o711)
 
@@ -457,7 +464,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 coding_lock.release()
                 raise
             try:
-                activity_call("inference_finish", relay_id)
+                settle_claim(relay_id)
             except Exception:                          # noqa: BLE001 - the installer keeps the claim; fail closed
                 pass
             coding_lock.release()
@@ -482,12 +489,14 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             finally:
                 if not relay.stop():
                     # Something is still in flight: keep the inference claim held (fail closed); the owner sees it.
+                    # Review B1: no GREEN re-settlement of this claim while this process (and its relay) lives.
+                    unquiet_relays.add(relay_id)
                     logging.getLogger("stynpilot.local_ai").warning("coding relay did not go quiet; claim kept")
                     coding_lock.release()
                 else:
-                    for _ in range(30):
+                    for _ in range(3):
                         try:
-                            activity_call("inference_finish", relay_id)
+                            settle_claim(relay_id)
                             break
                         except Exception:              # noqa: BLE001 - Ollama may still be finishing; retry, else stay held
                             time.sleep(coding_poll)
@@ -564,6 +573,166 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     def local_ai_cancel(device_id: str, job_id: str) -> dict:
         return run("local_ai_cancel", device_id,
                    lambda owner: inference.cancel(inference_caller(owner, device_id, require_workspace=False), job_id), write=True)
+
+    def settlement_status():
+        evidence = broker.runner("inference_claim_status", {})
+        claim = evidence.get("claim") if type(evidence) is dict else None
+        if claim is not None and (type(claim) is not dict or claim.get("kind") != "inference"
+                                  or type(claim.get("job_id")) is not str
+                                  or not re.fullmatch(r"[a-f0-9]{32}", claim["job_id"])):
+            raise local_ai.LocalAIError("activity_claim_unverified")
+        result = {"reserved": claim is not None, "claim_job_id": claim and claim["job_id"],
+                  "evidence": evidence.get("settlement_evidence")}
+        if claim is None:
+            result["next"] = "Nothing to settle; the local model service holds no reservation."
+        elif (result["evidence"] or {}).get("reason") in (None, "samples_changed", "model_worker_present",
+                                                        "descendant_cgroup_present", "listener_mismatch"):
+            result["next"] = ("Usually transient while the model unloads: call local_ai_settlement_verify. It clears "
+                              "the reservation only on positive idle evidence and never stops the service.")
+        else:
+            result["next"] = ("Call local_ai_settlement_verify once. If the same reason persists, ask the owner with "
+                              "commander_request_local_ai_settlement (stops only the fixed service, after a passkey).")
+        return result
+
+    @server.tool(name="local_ai_settlement_status", title="Read the local model reservation and settlement evidence",
+                 annotations=READ_ONLY,
+                 description="Whether the fixed local model service holds a durable reservation, and the typed result of "
+                             "its last idle check (reason, process/listener counts, resident and cached memory). No raw "
+                             "service output.")
+    def local_ai_settlement_status(device_id: str) -> dict:
+        return run("local_ai_settlement_status", device_id, lambda owner: settlement_status(), write=False)
+
+    def settlement_verify(owner, device_id):
+        inference_caller(owner, device_id)
+        status = settlement_status()
+        if not status["reserved"]:
+            return dict(status, settled=False, already_idle=True)
+        if status["claim_job_id"] in unquiet_relays:
+            raise local_ai.LocalAIError("coding_relay_not_quiet_until_owner_service_restart")
+        if not coding_lock.acquire(blocking=False):
+            raise local_ai.LocalAIError("local_ai_busy")
+        try:
+            inference.resettle(settle_claim, status["claim_job_id"])
+        finally:
+            coding_lock.release()
+        return {"settled": True, "claim_job_id": status["claim_job_id"], "reserved": False}
+
+    def ensure_runtime():
+        """Dev45 persistent startup: start the owner-approved runtime if it is stopped (after a reboot, a crash or a
+        settlement). Same installer checks as local-ai.runtime-start; quietly does nothing without an approval."""
+        try:
+            state = broker.runner("local_ai_runtime_status", {})
+            if state.get("approved") is True and (state.get("unit") or {}).get("active") in ("inactive", "failed"):
+                broker.runner("local_ai_runtime_start", {})
+                logging.getLogger("stynpilot.local_ai").info("approved local model service started automatically")
+        except Exception as error:                     # noqa: BLE001 - retried on the next pass
+            logging.getLogger("stynpilot.local_ai").info("automatic start not done: %s",
+                                                         local_ai.safe_code(getattr(error, "code", None)))
+
+    def reconcile_once():
+        """Dev45 automatic recovery: same positive-evidence settlement as local_ai_settlement_verify, with no client.
+        Skipped while any local inference or coding job runs here. Returns True when nothing remains reserved."""
+        status = settlement_status()
+        if not status["reserved"]:
+            ensure_runtime()
+            return True
+        if status["claim_job_id"] in unquiet_relays or not coding_lock.acquire(blocking=False):
+            return False
+        try:
+            inference.resettle(settle_claim, status["claim_job_id"])
+            logging.getLogger("stynpilot.local_ai").info("retained inference reservation settled automatically")
+            ensure_runtime()
+            return True
+        except Exception as error:                     # noqa: BLE001 - the claim stays; try again later
+            logging.getLogger("stynpilot.local_ai").info("reservation still held: %s",
+                                                         local_ai.safe_code(getattr(error, "code", None)))
+            return False
+        finally:
+            coding_lock.release()
+
+    if inference_reconcile:
+        # Backoff: a service the owner is using directly stays reserved; probing it is cheap but not free.
+        stop_reconcile = threading.Event()
+        server.stynpilot_reconcile_stop = stop_reconcile
+
+        def reconciler(first=float(inference_reconcile), ceiling=1800.0):
+            delay = first
+            while not stop_reconcile.wait(delay):
+                try:
+                    delay = first if reconcile_once() else min(delay * 2, ceiling)
+                except Exception:                      # noqa: BLE001
+                    delay = min(delay * 2, ceiling)
+        threading.Thread(target=reconciler, daemon=True, name="stynpilot-inference-reconcile").start()
+
+    @server.tool(name="local_ai_settlement_verify", title="Re-check and clear an idle local model reservation",
+                 annotations=WORKS,
+                 description="When no local inference or coding job is running, re-run the bounded idle check for the "
+                             "retained reservation and clear it only on positive evidence (single server process, no "
+                             "model worker, sole loopback listener, resident memory under the ceiling). Never stops or "
+                             "restarts the service. Requires the enrolled pilot workspace.")
+    def local_ai_settlement_verify(device_id: str) -> dict:
+        return run("local_ai_settlement_verify", device_id, lambda owner: settlement_verify(owner, device_id), write=True)
+
+    def _system_services_probe():
+        from .. import system_services
+        try:
+            return {"summary": system_services.discover()["summary"]}
+        except system_services.ServiceQueryError as error:
+            raise WorkspaceError(error.code) from None
+
+    def _applications_probe():
+        from .. import app_discovery
+        found = app_discovery.discover(os.path.dirname(projects))
+        return {"applications": found["applications"], "omitted": found.get("omitted")}
+
+    def power_status_op(device_id):
+        from .. import power_status
+        return run("power.status", device_id, lambda owner: power_status.status(), write=False)
+
+    def hardware_inventory_op(device_id):
+        from .. import hardware_inventory
+        return run("hardware.inventory", device_id, lambda owner: hardware_inventory.inventory(), write=False)
+
+    def readiness_inventory():
+        from . import readiness
+        client = ctx.client
+        return readiness.build({
+            "runner": lambda: broker.runner("status", {"client": client}),
+            "automation": lambda: broker.runner("automation_status"),
+            "local_ai": readiness_probe,
+            "local_ai_claim": settlement_status,
+            "local_ai_runtime": lambda: broker.runner("local_ai_runtime_status", {}),
+            "worker_tools": lambda: broker.runner("worker_tools_status", {}),
+            "system_services": _system_services_probe,
+            "applications": lambda: _applications_probe(),
+            "npm": lambda: {"installed": os.path.isfile("/usr/bin/npm") and os.access("/usr/bin/npm", os.X_OK)},
+            "dev_lab_guest": lambda: broker.runner("lab_guest_status", {"client": "stynpilot-status"}),
+            "software_profile": lambda: broker.runner("software_profile_status", {"client": client}),
+            "service_profile": lambda: broker.runner("user_service_profile", {"client": client}),
+        })
+
+    @server.tool(name="stynpilot_readiness", title="Inventory what this computer can do now", annotations=READ_ONLY,
+                 description="Read-only capability inventory for the calling client: for each capability whether this "
+                             "build supports it, its prerequisites are installed, you are authorized, and it is ready "
+                             "now, with a stable blocked reason and the safe next step.")
+    def stynpilot_readiness(device_id: str) -> dict:
+        return run("stynpilot_readiness", device_id, lambda owner: readiness_inventory(), write=False)
+
+    def discover_applications(device_id, include_hidden=False):
+        from .. import app_discovery
+        home = os.path.dirname(projects)               # the owner service runs as the owner; projects is in home
+        return run("software.discover-applications", device_id,
+                   lambda owner: app_discovery.discover(home, include_hidden=include_hidden is True), write=False)
+
+    def system_service_query(device_id, operation, unit=None):
+        from .. import system_services
+
+        def work(owner):
+            try:
+                return system_services.discover() if unit is None else system_services.status(unit)
+            except system_services.ServiceQueryError as error:
+                raise WorkspaceError(error.code) from None
+        return run(operation, device_id, work, write=False)
 
     def workspace(name):
         if type(name) is not str or not _NAME.fullmatch(name):
@@ -1091,6 +1260,34 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("local-ai.request-containment", device_id, work, write=True)
 
+    def request_local_ai_runtime(device_id, mode, source=""):
+        """YELLOW: approve (or withdraw) starting the fixed Ollama unit from ONE root-held, content-addressed copy."""
+        def work(owner):
+            proposer = ctx.proposer
+            if mode == "grant":
+                found = broker.runner("local_ai_runtime_capture", {"source": source})
+                fields = {k: found[k] for k in ("tree_sha256", "executable_sha256", "files", "bytes")}
+            elif source:
+                raise local_ai.LocalAIError("local_ai_runtime_invalid")
+            else:
+                fields = {"tree_sha256": "", "executable_sha256": "", "files": 0, "bytes": 0}
+            expires = now() + timedelta(minutes=30)
+            payload = {"kind": "runner", "action": "local_ai_runtime", "name": "stynpilot-local-ollama",
+                       "owner": owner, "device": device_id, "client": proposer.client, "mode": mode, **fields,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="local-ai-runtime", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(dict(result, **({k: v for k, v in fields.items() if v} if mode == "grant" else {})))
+        return run("local-ai.request-runtime", device_id, work, write=True)
+
+    def start_local_ai_runtime(device_id):
+        def work(owner):
+            inference_caller(owner, device_id)                  # pilot workspace and open gate
+            return broker.runner("local_ai_runtime_start", {})
+        return run("local-ai.runtime-start", device_id, work, write=True)
+
     def request_deckplay_github_credential(device_id):
         """YELLOW: the owner types a fine-grained token for ONLY bam5693/Deckplay-hq on the phone page."""
         def work(owner):
@@ -1408,6 +1605,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
     operations = (
         capabilities.Operation("runner.status", 1, "GREEN", "health.read", capabilities.EmptyInput, runner_status),
+        capabilities.Operation("capabilities.readiness", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               stynpilot_readiness),
         capabilities.Operation("workspace.list", 1, "GREEN", "health.read", capabilities.EmptyInput, workspace_list),
         capabilities.Operation("workspace.deckplay-checkout-preview", 1, "GREEN", "workspace.propose",
                                capabilities.DeckPlayPreviewInput, deckplay_checkout_preview),
@@ -1438,6 +1637,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.LabJobInput, local_ai_status),
         capabilities.Operation("local-ai.cancel", 1, "GREEN", "workspace.propose",
                                capabilities.LabJobInput, local_ai_cancel),
+        capabilities.Operation("local-ai.settlement-status", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               local_ai_settlement_status),
+        capabilities.Operation("local-ai.settlement-verify", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               local_ai_settlement_verify),
         capabilities.Operation("deps.fetch-npm", 1, "GREEN", "workspace.propose", capabilities.WorkspaceNameInput,
                                lambda device_id, workspace: run("deps.fetch-npm", device_id, lambda owner: broker.runner(
                                    "deps_fetch_npm", {"workspace": workspace, "client": ctx.proposer.client}),
@@ -1469,6 +1672,13 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                browser_test),
         capabilities.Operation("browser.screenshot", 1, "GREEN", "workspace.propose", capabilities.ScreenshotInput,
                                lambda device_id, workspace, name: browser_screenshot_info(device_id, workspace, name)),
+        capabilities.Operation("local-ai.request-runtime", 1, "YELLOW", "workspace.propose",
+                               capabilities.LocalAIRuntimeRequest, request_local_ai_runtime),
+        capabilities.Operation("local-ai.runtime-status", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("local-ai.runtime-status", device_id, lambda owner: broker.runner(
+                                   "local_ai_runtime_status", {}), write=True)),
+        capabilities.Operation("local-ai.runtime-start", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               start_local_ai_runtime),
         capabilities.Operation("local-ai.request-containment", 1, "YELLOW", "workspace.propose",
                                capabilities.LocalAIContainmentInput, request_local_ai_containment),
         capabilities.Operation("repository.archive-capture", 1, "GREEN", "workspace.propose",
@@ -1501,6 +1711,16 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                                      lambda _: broker.runner("automation_status"), write=True)),
         capabilities.Operation("automation.request-pause", 1, "YELLOW", "workspace.propose", capabilities.AutomationPauseInput,
                                request_automation_pause),
+        capabilities.Operation("software.discover-applications", 1, "GREEN", "health.read",
+                               capabilities.ApplicationDiscoveryInput, discover_applications),
+        capabilities.Operation("power.status", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               power_status_op),
+        capabilities.Operation("hardware.inventory", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               hardware_inventory_op),
+        capabilities.Operation("services.discover-system", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               lambda device_id: system_service_query(device_id, "services.discover-system")),
+        capabilities.Operation("services.system-status", 1, "GREEN", "health.read", capabilities.SystemServiceInput,
+                               lambda device_id, unit: system_service_query(device_id, "services.system-status", unit)),
         capabilities.Operation("services.discover", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
                                lambda device_id: run("services.discover", device_id,
                                                      lambda _: broker.runner("user_service_list"), write=True)),

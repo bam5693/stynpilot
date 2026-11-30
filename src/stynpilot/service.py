@@ -524,7 +524,7 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
         except (OSError, repo_archive.ArchiveError) as error:
             logging.getLogger("stynpilot.archive").warning("archive recovery held: %s", getattr(error, "code", type(error).__name__))
         runner_tools = dict(broker=broker, projects_dir=os.path.join(home, "StyNpilot-Projects"), vault=service.vault,
-                            archive_store=archives)
+                            archive_store=archives, inference_reconcile=30)
         # An existing private board is provisioned by the owner. The service
         # never derives board grants from the general workspace or token grants.
         # Dev40: the board always exists (an empty board admits nobody). Identities come ONLY from completed,

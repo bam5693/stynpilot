@@ -282,3 +282,52 @@ class LocalAITests(unittest.TestCase):
                 jobs.submit(CALLER,"test")
             self.assertEqual(claims,[])
             transport.assert_not_called()
+
+
+class Dev45ResettleTests(unittest.TestCase):
+    def test_resettle_holds_the_lease_refuses_while_busy_and_reports_typed_finish_errors(self):
+        import contextlib
+        from stynpilot import local_ai
+        events = []
+
+        @contextlib.contextmanager
+        def lease():
+            events.append("lease")
+            yield
+            events.append("release")
+
+        class Refused(Exception):
+            code = "inference_quiescence_unverified"
+
+        def finish(jid):
+            raise Refused()
+        jobs = local_ai.Jobs(transport=lambda body, stop: "ok", reserve=lambda jid: None, finish=finish,
+                             worker_lease=lease)
+        started = jobs.submit("me", "hello")
+        for _ in range(200):
+            if jobs.status("me", started["job_id"])["state"] != "running":
+                break
+            import time; time.sleep(0.01)
+        status = jobs.status("me", started["job_id"])
+        self.assertEqual((status["state"], status["error"], status["settlement_error"]),
+                         ("failed", "local_ai_activity_unsettled", "inference_quiescence_unverified"))
+        self.assertIn("local_ai_settlement_verify", status["next"])
+        events.clear()
+        with self.assertRaises(Refused):
+            jobs.resettle(finish, started["job_id"])
+        self.assertEqual(events, ["lease", "release"])
+        self.assertEqual(jobs.status("me", started["job_id"])["settlement_error"], "inference_quiescence_unverified")
+        verified = []
+        self.assertEqual(jobs.resettle(verified.append, started["job_id"]), {"settled": True, "claim": started["job_id"]})
+        self.assertEqual(verified, [started["job_id"]])
+        self.assertNotIn("settlement_error", jobs.status("me", started["job_id"]))
+        jobs._active = "x"
+        with self.assertRaises(local_ai.LocalAIError) as busy:
+            jobs.resettle(verified.append, started["job_id"])
+        self.assertEqual(busy.exception.code, "local_ai_busy")
+
+    def test_only_machine_codes_leave_the_boundary(self):
+        from stynpilot.local_ai import safe_code
+        self.assertEqual(safe_code("inference_quiescence_unverified"), "inference_quiescence_unverified")
+        for bad in (None, "Has Spaces", "x" * 80, 7, "path/../x"):
+            self.assertEqual(safe_code(bad), "settlement_unverified")

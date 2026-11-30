@@ -321,15 +321,28 @@ export function isPlaywrightConfig(rel) {
   return typeof rel === "string" && /(^|\/)playwright[A-Za-z0-9_.-]{0,60}\.config\.(js|cjs|mjs|ts|cts|mts)$/.test(rel);
 }
 
-export async function run(workspace, specRel, { tool = TOOL, filter = null, runPageImpl = runPage } = {}) {
-  if (isPlaywrightConfig(specRel)) return runPlaywright(workspace, specRel, { tool, filter });
-  if (filter !== null) return { code: 2, report: { ok: false, complete: false, exit_code: 2, error: "filter_needs_a_playwright_config" } };
-  let spec;
-  try { spec = validate(readSpec(workspace, specRel)); }
-  catch (e) { return { code: 2, report: { ok: false, complete: false, exit_code: 2, error: e instanceof SpecError ? e.message : "spec_unreadable" } }; }
+// Dev48 (stale report, seen on Dev47): every run starts by replacing the results folder and always leaves its own
+// report.json. Before, a refused spec, config or filter returned before the folder was cleared, so the PREVIOUS run's
+// report.json (possibly ok:true) and screenshots stayed behind and were read as this run's result.
+export function freshResults(workspace) {
   const outDir = path.join(workspace, RESULTS);
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { mode: 0o755 });
+  return outDir;
+}
+function refused(outDir, report) {
+  const full = { ok: false, complete: false, exit_code: 2, ...report, version: 1 };
+  try { fs.writeFileSync(path.join(outDir, "report.json"), JSON.stringify(full, null, 1), { mode: 0o644 }); } catch {}
+  return { code: 2, report: full };
+}
+
+export async function run(workspace, specRel, { tool = TOOL, filter = null, runPageImpl = runPage } = {}) {
+  const outDir = freshResults(workspace);
+  if (isPlaywrightConfig(specRel)) return runPlaywright(workspace, specRel, { tool, filter });
+  if (filter !== null) return refused(outDir, { kind: "spec", error: "filter_needs_a_playwright_config" });
+  let spec;
+  try { spec = validate(readSpec(workspace, specRel)); }
+  catch (e) { return refused(outDir, { kind: "spec", error: e instanceof SpecError ? e.message : "spec_unreadable" }); }
   let server, browser, code = 3;
   // ``ok`` is only ever true in the written report when every page/layout ran and the exit code is 0.
   const report = { ok: false, complete: false, version: 1, kind: "spec", layouts: spec.layouts, results: [] };
@@ -566,11 +579,9 @@ export async function runPlaywright(workspace, configRel, { tool = TOOL, filter 
     configFile = workspaceFile(workspace, configRel, "playwright_config_invalid");
     if (filter !== null) filterPath = workspaceFile(workspace, filter, "test_filter_invalid", { dir: true });
     runner = findPlaywrightCli(workspace, path.dirname(configFile));
-  } catch (e) { report.error = e instanceof SpecError ? e.message : "playwright_config_invalid"; return { code: 2, report }; }
+  } catch (e) { return refused(freshResults(workspace), { ...report, error: e instanceof SpecError ? e.message : "playwright_config_invalid" }); }
   report.playwright_test = runner.version;
-  const outDir = path.join(workspace, RESULTS), outputDir = path.join(outDir, "playwright-output");
-  fs.rmSync(outDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { mode: 0o755 });
+  const outDir = freshResults(workspace), outputDir = path.join(outDir, "playwright-output");
   const tmp = scratch || fs.mkdtempSync("/tmp/stynpilot-playwright-");
   fs.chmodSync(tmp, 0o700);
   const jsonReport = path.join(tmp, "report.json"), notesFile = path.join(tmp, "notes.json"), log = path.join(outDir, "playwright.log");
@@ -645,6 +656,7 @@ export function summary(report) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.length < 1 || args.length > 2) {
+    refused(freshResults(process.cwd()), { error: "one spec or Playwright config expected" });
     process.stdout.write(JSON.stringify({ ok: false, error: "one spec or Playwright config expected" }) + "\n"); return 2;
   }
   const { code, report } = await run(process.cwd(), args[0], { filter: args.length === 2 ? args[1] : null });

@@ -100,38 +100,7 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         return request_id(payload)[0]
 
     def routine(self, client, packages):
-        from stynpilot.broker import apt
-        original = apt.install
-        current = None
-
-        class NativeHook:
-            address = "stynpilot-apt-" + "b" * 48
-            error = None
-            committed = False
-
-            def __init__(self, authorize):
-                self.authorize = authorize
-
-            def __enter__(self):
-                nonlocal current
-                current = self
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-        def install(*args, **kwargs):
-            if current is not None:
-                try:
-                    current.authorize()
-                except Exception as error:
-                    current.error = error
-                    return False
-                current.committed = True
-            return original(*args, **kwargs)
-
-        with patch.object(apt, "LockedDispatch", NativeHook), patch.object(apt, "install", install):
-            return self.executor.install_routine(client, packages, confirm=lambda: self.authority)
+        return self.executor.install_routine(client, packages, confirm=lambda: self.authority)
 
     def test_dispatch_rechecks_the_current_authority_before_mutation(self):
         self.software_admin("grant", 1)
@@ -157,10 +126,19 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         challenge = self.challenge(payload)
         self.denied("apt_recovery_requires_passkey", self.executor.runner_admin, payload,
                     self.proof(payload, challenge), challenge)
-        result = self.executor.runner_admin(payload, proof_for(self.phone, payload, challenge), challenge)
-        self.assertTrue(result["ok"], result)
+        receipt = request_id(payload)[0]
+        with patch.object(self.executor.runs, "finish", side_effect=OSError("simulated process loss after audit write")):
+            with self.assertRaises(OSError):
+                self.executor.runner_admin(payload, proof_for(self.phone, payload, challenge), challenge)
+        saved = self.executor.runs.status(receipt)
+        self.assertEqual(saved["state"], "running")
+        self.assertEqual(saved["result"], {"rollback_id": installed["rollback_id"], "failed_request": failed})
+        restarted = Executor(state_dir=self.executor.dir, owner=OWNER, device=DEVICE, verifier=self.executor.verifier,
+                             run=self.machine, require_root=False, sources_root=self.root / "etc/apt",
+                             file_root=self.root, passkeys=self.store_pk)
+        self.assertTrue(restarted.runs.status(receipt)["result"]["reconciled"])
         self.assertNotIn("htop", self.machine.installed)
-        self.assertFalse(self.executor.needs_attention())
+        self.assertFalse(restarted.needs_attention())
         self.assertTrue((self.executor.dir / "attention-resolved" / (failed + ".json")).is_file())
         self.denied("apt_recovery_snapshot_unavailable", self.executor.runner_call,
                     "apt_recovery_status", {"failed_request": failed})

@@ -518,6 +518,21 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(self.machine.installed, {"bash": "5.2"})
         self.assertEqual(self.executor.needs_attention(), [])
 
+    def test_native_refusal_preserves_a_concurrent_version_of_the_requested_package(self):
+        payload = self.plan()
+        original = self.executor._backup
+
+        def concurrent_change(*args, **kwargs):
+            backup = original(*args, **kwargs)
+            self.machine.installed["htop"] = "99.9"
+            return backup
+
+        self.executor._backup = concurrent_change
+        result = self.install(payload)
+        self.assertEqual(result["stopped"], "apt_locked_dispatch_not_reached")
+        self.assertEqual(self.machine.installed["htop"], "99.9")
+        self.assertEqual(self.machine.changes(), [])
+
     def test_ledger_failure_after_install_is_recovered_automatically(self):
         payload = self.plan()
 

@@ -4,6 +4,9 @@ Models what the safety checks depend on: package origins, a download cache that 
 must honour, old versions that may or may not still be downloadable, conffiles on disk,
 auto/manual marks, and packages that depend on others (so removing could cascade).
 """
+import json
+import shlex
+import socket
 from pathlib import Path
 
 
@@ -67,7 +70,8 @@ class FakeMachine:
         return [(n, pins.get(n) or self.available.get(n)) for n in order]
 
     def __call__(self, argv):
-        self.commands.append(list(argv))
+        recorded = list(argv)
+        self.commands.append(recorded)
         tool = argv[0]
         if argv == ["dpkg", "--audit"]:
             return 0, ""
@@ -179,6 +183,21 @@ class FakeMachine:
                     origin = self.sim_origin.get(name, "Ubuntu:24.04/noble")
                     lines.append("Inst %s%s (%s %s [amd64])\n" % (name, " [%s]" % old if old else "", version, origin))
             return 0, "".join(lines) + "".join("Remv %s [1]\n" % r for r in self.removes_on_install)
+        for flag in argv:
+            if flag.startswith("DPkg::Pre-Install-Pkgs::="):
+                record_path = shlex.split(flag.split("=", 1)[1])[-1]
+                record = json.loads(Path(record_path).read_text())
+                if record["dispatch"]:
+                    allowed = self.installed == record["before"]
+                    if allowed:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hook:
+                            hook.settimeout(5)
+                            hook.connect("\0" + record["dispatch"])
+                            hook.sendall(b"A")
+                            allowed = hook.recv(1) == b"Y"
+                    if not allowed:
+                        self.commands.remove(recorded)
+                        return 100, "E: transaction hook refused before dpkg\n"
         if self.pause is not None:
             self.paused.set()
             self.pause.wait(20)

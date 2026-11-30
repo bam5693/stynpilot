@@ -109,7 +109,7 @@ class LockedDispatch:
                 conn.settimeout(2)
                 try:
                     _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                    if uid != 0 or conn.recv(1) != b"A":
+                    if uid != os.geteuid() or conn.recv(1) != b"A":
                         continue
                     self.authorize()
                     self.committed = True

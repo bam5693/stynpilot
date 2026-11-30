@@ -146,7 +146,7 @@ class Runs:
                 raise ExecutionDenied("package_review_expired_reopen_request")
             return json.loads(row[0])
 
-    def consume(self, *, challenge, request_id, decision, proof, kind, restore_payload=None):
+    def consume(self, *, challenge, request_id, decision, proof, kind, restore_payload=None, initial_result=None):
         """Atomically: the challenge is ours, fresh, unused and matches; record the run. Else refuse."""
         try:
             with self._tx() as db:
@@ -162,8 +162,9 @@ class Runs:
                 state = "denied" if decision == "deny" else "running"
                 if restore_payload is not None:
                     state = "restore_queued"
+                record = restore_payload if restore_payload is not None else initial_result
                 db.execute("INSERT INTO runs (request_id,proof,kind,state,started,result) VALUES (?,?,?,?,?,?)",
-                           (request_id, proof, kind, state, self.clock(), json.dumps(restore_payload) if restore_payload else None))
+                           (request_id, proof, kind, state, self.clock(), json.dumps(record) if record is not None else None))
         except sqlite3.IntegrityError:
             raise ExecutionDenied("already_used") from None
 
@@ -314,6 +315,9 @@ class Executor:
         # An UPGRADE run is different: its worker runs on its own and outlives this installer's restart, so it is
         # settled from its job folder (or left running while its worker is alive), never blamed on this restart.
         for rid, kind in self.runs.running_operations():
+            if kind == APT_RECOVERY:
+                self._reconcile_apt_recovery(rid)
+                continue
             if self.upgrader.is_job(rid):
                 self._settle(rid)
                 continue
@@ -568,7 +572,8 @@ class Executor:
             except Exception:
                 raise ExecutionDenied("passkey_record_failed_nothing_was_approved") from None
 
-    def _decide(self, payload, proof_token, challenge, decision, kind, *, credential_sha256=None, package_review=False):
+    def _decide(self, payload, proof_token, challenge, decision, kind, *, credential_sha256=None, package_review=False,
+                initial_result=None):
         rid, _ = payload_hash(payload)
         if (payload.get("action") in gitlab_service.SECRET_ACTIONS and decision == "approve") != (credential_sha256 is not None):
             raise ExecutionDenied("repository_credential_invalid")
@@ -621,7 +626,8 @@ class Executor:
             if payload.get("action") == "tool_install":
                 raise ExecutionDenied("tool_install_requires_passkey")
         self._used_passkey(passkey, rid, decision)
-        self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind)
+        self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind,
+                          initial_result=initial_result)
         return rid
 
     # -- passkey proofs --------------------------------------------------------------------------------------------
@@ -2848,34 +2854,38 @@ class Executor:
         if apt_policy is not None and apt.policy_fingerprint(self.run) != apt_policy:
             shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
             raise ExecutionDenied("apt_policy_changed_since_review")
-        native_changed = False
         dispatch = None
         try:
             if routine is None:
                 self.runs.checkpoint_running(approval_run or rid, {"rollback_id": rollback_id, "package_request": rid})
-                guard = apt.transaction_guard(cache, before, installs=expected, hashes=hashes,
-                                              absent=(str(self.file_root / path.lstrip("/"))
-                                                      for path in manifest.get("created_hooks", {})))
-                native_changed = True
-                installed = apt.install(pins, self.run, cache=cache, no_download=True, guard=guard)
+
+                def authorize():
+                    if apt_policy is not None and apt.policy_fingerprint(self.run) != apt_policy:
+                        raise ExecutionDenied("apt_policy_changed_since_review")
+                    self.runs.checkpoint_running(approval_run or rid, {"rollback_id": rollback_id,
+                                                                       "package_request": rid, "native_admitted": True})
             else:
                 if upgraded:
                     self._check_routine_rollback(rollback_id, manifest)
                 if not apt.audit_clean(self.run):
                     raise ExecutionDenied("package_database_requires_owner_repair")
-                with apt.LockedDispatch(lambda: routine(hashes, rollback_id)) as dispatch:
-                    guard = apt.transaction_guard(cache, before, installs=expected, hashes=hashes,
-                                                  dispatch=dispatch.address)
-                    installed = apt.install(pins, self.run, cache=cache, no_download=True, guard=guard)
-                native_changed = dispatch.committed
-                if not native_changed:
-                    if dispatch.error is not None:
-                        raise dispatch.error
-                    raise ExecutionDenied("apt_locked_dispatch_not_reached")
+
+                def authorize():
+                    routine(hashes, rollback_id)
+
+            with apt.LockedDispatch(authorize) as dispatch:
+                guard = apt.transaction_guard(cache, before, installs=expected, hashes=hashes, dispatch=dispatch.address,
+                                              absent=(str(self.file_root / path.lstrip("/"))
+                                                      for path in manifest.get("created_hooks", {})))
+                installed = apt.install(pins, self.run, cache=cache, no_download=True, guard=guard)
+            if not dispatch.committed:
+                if dispatch.error is not None:
+                    raise dispatch.error
+                raise ExecutionDenied("apt_locked_dispatch_not_reached")
             return self._change_and_record(rid, rollback_id, manifest, pins, wanted, expected, before, cache,
                                            content, installed)
         except Exception as error:
-            if not native_changed and not (dispatch and dispatch.committed):
+            if not (dispatch and dispatch.committed):
                 shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
                 raise
             return self._recover(rid, rollback_id, manifest, before, "post_change_failure_%s" % type(error).__name__)
@@ -2920,8 +2930,11 @@ class Executor:
                 if outside:
                     detail = "unattributed_package_changes: %s" % ", ".join(sorted(outside))
                     left = changes
+                elif any(manifest["transaction"]["expected"].get(name) != version for name, version in changes.items()):
+                    detail = "package_versions_outside_review"
+                    left = changes
             if detail is None:
-                restored = self._restore(manifest)
+                restored = self._restore(manifest, strict_recovery=True)
                 left = self._diff(before, apt.state(self.run))
             if detail is None and not left and (not restored or not apt.audit_clean(self.run)):
                 # Package versions match but a settings file or an auto/manual mark did not come back.
@@ -3145,7 +3158,8 @@ class Executor:
                     raise ExecutionDenied("managed_activity_busy")
                 self._check_apt_recovery(payload)
                 path, manifest, status = self._apt_recovery_context(payload["failed_request"])
-                rid = self._decide(payload, proof, challenge, "approve", "runner")
+                rid = self._decide(payload, proof, challenge, "approve", APT_RECOVERY,
+                                   initial_result={"failed_request": status["failed_request"], "rollback_id": status["snapshot"]})
                 try:
                     if (not self._restore(manifest, strict_recovery=True) or not apt.audit_clean(self.run)
                             or apt.state(self.run) != manifest["transaction"]["before"]):
@@ -3171,10 +3185,37 @@ class Executor:
                 except Exception as error:
                     result = {"ok": False, **status, "needs_owner_intervention": True,
                               "stopped": getattr(error, "code", "apt_recovery_unverified")}
-                self._record_result(rid, "done" if result["ok"] else "needs_owner_intervention", result)
+                self.runs.finish(rid, "done" if result["ok"] else "needs_owner_intervention", result)
                 return result
         except (statelock.Busy, managed_activity.ActivityError) as error:
             raise ExecutionDenied(error.code) from None
+
+    def _reconcile_apt_recovery(self, rid):
+        saved = self.runs.status(rid).get("result") or {}
+        failed, snapshot = saved.get("failed_request"), saved.get("rollback_id")
+        if (type(failed) is not str or not re.fullmatch(r"[a-f0-9]{64}", failed)
+                or type(snapshot) is not str or not re.fullmatch(r"[a-f0-9]{32}", snapshot)):
+            self._attention(rid, None, "apt_recovery_journal_invalid", None)
+            self.runs.finish(rid, "needs_owner_intervention", {"ok": False, "stopped": "apt_recovery_journal_invalid"})
+            return
+        active = self.dir / "attention" / (failed + ".json")
+        resolved = self.dir / "attention-resolved" / active.name
+        try:
+            audit = json.loads(resolved.read_text())
+            manifest = self._verify_backup(snapshot)
+            if (audit["request_id"] != failed or audit["rollback_id"] != snapshot
+                    or audit["resolution"]["approval"] != rid or not apt.audit_clean(self.run)
+                    or apt.state(self.run) != manifest["transaction"]["before"]):
+                raise ValueError
+            active.unlink(missing_ok=True)
+            vault._fsync_dir(active.parent)
+        except (OSError, ValueError, KeyError, RuntimeError, ExecutionDenied):
+            if not os.path.lexists(active):
+                self._attention(failed, snapshot, "interrupted_apt_recovery", None)
+            self.runs.finish(rid, "needs_owner_intervention",
+                             {"ok": False, **saved, "stopped": "apt_recovery_interrupted_retry_original"})
+        else:
+            self.runs.finish(rid, "done", {"ok": True, **saved, "reconciled": True})
 
     # -- rollback -------------------------------------------------------------------------------
     def _check_rollback_payload(self, payload):

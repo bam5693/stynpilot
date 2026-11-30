@@ -53,6 +53,32 @@ EXPECTED_SECONDS = 1800
 _LOG = logging.getLogger("stynpilot.local_workers")
 
 
+# Dev48 resource admission for a 16 GB, CPU-only host (Ryzen 7900X, no GPU): the model runner is already resident and
+# capped by its own unit (MemoryMax 9G); a coding job may use up to 2 GiB more. A task is claimed only while the host
+# still has that much plus a 2 GiB reserve for the desktop. Below it the dispatcher simply waits (nothing is claimed,
+# no retry is spent); unreadable memory information also waits (fail closed).
+MIN_AVAILABLE_BYTES = 4 * 1024 ** 3
+
+
+def host_memory_ok(meminfo_text, need=MIN_AVAILABLE_BYTES):
+    """True only when /proc/meminfo's MemAvailable is present, well-formed and at least ``need`` bytes."""
+    if type(meminfo_text) is not str:
+        return False
+    for line in meminfo_text.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "MemAvailable:" and parts[2] == "kB" and parts[1].isdigit():
+            return int(parts[1]) * 1024 >= need
+    return False
+
+
+def read_host_memory_ok(path="/proc/meminfo", need=MIN_AVAILABLE_BYTES):
+    try:
+        with open(path, encoding="ascii") as f:
+            return host_memory_ok(f.read(8192), need)
+    except (OSError, UnicodeError):
+        return False
+
+
 def _definite_refusal(error):
     """A start that the installer (or the coordinator) refused with a reason: no job exists. A lost socket reply
     ('installer_unavailable') is NOT definite."""

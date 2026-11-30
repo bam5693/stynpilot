@@ -23,7 +23,9 @@ from typing import Any, Mapping
 
 SCHEMA = 1
 MAX_STEPS = 20
-MAX_PACKAGES = 32
+# Dev45: Ubuntu packages such as npm depend on several hundred small node-* packages; 32 made every such signed
+# package fail with plan_invalid. Each package is still exact-version pinned, archive-hashed and shown to the owner.
+MAX_PACKAGES = 512
 MAX_REQUESTED = 3
 MAX_HORIZON_SECONDS = 86400
 

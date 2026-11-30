@@ -78,6 +78,20 @@ class ScreenshotInput(WorkspaceNameInput):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,100}\.png$")
 
 
+class SystemServiceInput(EmptyInput):
+    unit: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@\\-]{0,127}\.service$", max_length=136)
+
+
+class LocalAIRuntimeRequest(EmptyInput):
+    mode: Literal["grant", "revoke"]
+    source: str = Field(default="", pattern=r"^(?:/[A-Za-z0-9._/+-]{1,380})?$", max_length=400,
+                        description="Ollama release folder containing bin/ollama (and lib/ollama); grant only")
+
+
+class ApplicationDiscoveryInput(EmptyInput):
+    include_hidden: bool = False
+
+
 class LocalAIContainmentInput(EmptyInput):
     rollback_request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 

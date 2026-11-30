@@ -48,6 +48,7 @@ RUNNER_WRITE_TOOLS = frozenset({"commander_prepare_stynpilot_release", "commande
                                 "commander_backup_now", "commander_backup_drill", "commander_request_backup_retention",
                                 "commander_request_backup_key_rotation", "commander_request_root_restore",
                                 "local_ai_submit", "local_ai_status", "local_ai_cancel", "commander_request_local_ai_settlement",
+                                "local_ai_settlement_verify",
                                 "commander_request_dev_lab_enrollment", "workspace_checkout_stynpilot", "workspace_fetch_stynpilot", "commander_request_stynpilot_push", "commander_request_stynpilot_credential_setup", "dev_lab_prepare", "dev_lab_start", "dev_lab_jobs",
                                 "dev_lab_job_status", "dev_lab_job_output", "dev_lab_cancel",
                                 "repository_archive_list", "repository_archive_refs", "repository_archive_history",
@@ -199,8 +200,9 @@ def register(server, *, router, clients, store, bearer, ledger=None, resolve_apt
                 out = {"ok": True, "already_installed": True, "result": {"already_installed": True},
                        "next": "Nothing to install: those packages are already installed. No request was filed."}
             return out
-        except PlanError:
-            return _error("plan_invalid")
+        except PlanError as error:
+            # Dev45: the fixed validator message is the actionable reason (it never contains caller text).
+            return {**_error("plan_invalid"), "reason": str(error)[:160]}
         except Exception as error:
             _LOG.warning("install request failed type=%s", type(error).__name__)
             return _error("request_refused")

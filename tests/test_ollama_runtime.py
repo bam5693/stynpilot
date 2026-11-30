@@ -63,6 +63,10 @@ class RuntimeTests(unittest.TestCase):
         self.tmp = Path(os.path.realpath(tmp.name))
         self.root = self.tmp / "store" / "ollama"
         self.src = release(self.tmp / "home" / "ollama")
+        # Synthetic tiny archives must not depend on the authority tmpfs capacity.
+        capacity = patch.object(rt, "_usable", return_value=16 * 1024 * 1024)
+        capacity.start()
+        self.addCleanup(capacity.stop)
         patcher = patch.object(rt.subprocess, "Popen", side_effect=local_popen)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -95,6 +99,13 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(ActivityError) as caught:
             rt.verify_tree(got["tree_sha256"], root=self.root, executable=got["executable_sha256"])
         self.assertEqual(caught.exception.code, "local_ai_runtime_bytes_changed")
+
+    def test_capture_refuses_low_disk_before_streaming(self):
+        with patch.object(rt, "_usable", return_value=0), patch.object(rt.subprocess, "Popen") as launch:
+            with self.assertRaises(ActivityError) as caught:
+                self.capture()
+            self.assertEqual(caught.exception.code, "local_ai_runtime_disk_low")
+            launch.assert_not_called()
 
     def test_capture_refusals(self):
         with self.assertRaises(ActivityError) as caught:
@@ -219,6 +230,9 @@ class ExecutorRuntimeTests(unittest.TestCase):
         self.addCleanup(lambda: os.close(self.executor._alive))
         self.service = BrokerService(socket_path=self.state / "socket", executor=self.executor, allowed_uid=1)
         self.src = release(self.root / "home" / "ollama")
+        capacity = patch.object(rt, "_usable", return_value=16 * 1024 * 1024)
+        capacity.start()
+        self.addCleanup(capacity.stop)
         self.manager = Manager()
 
         def owner_systemctl(uid, argv, launch=False, **kw):

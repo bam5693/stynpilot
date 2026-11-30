@@ -58,10 +58,12 @@ class ReceiveAndFetchUnitTests(unittest.TestCase):
                 lab_guest.receive(stream(bad), folder)
 
     def test_fetch_unit_is_confined_to_the_image_host(self):
-        props = [a.split("=", 1)[1] for a in lab_guest.fetch_command("u", ["203.0.113.7/32"]) if a.startswith("--property=")]
-        self.assertIn("RestrictAddressFamilies=AF_INET AF_INET6", props)
+        props = [a.split("=", 1)[1] for a in lab_guest.fetch_command("u", ["203.0.113.7/32"], 30000)
+                 if a.startswith("--property=")]
+        self.assertIn("RestrictAddressFamilies=AF_INET", props)
         self.assertIn("IPAddressDeny=any", props)
-        self.assertIn("IPAddressAllow=127.0.0.53/32 203.0.113.7/32", props)
+        self.assertIn("IPAddressAllow=203.0.113.7/32", props)
+        self.assertFalse(any("resolv.conf" in prop for prop in props))
         self.assertIn("DynamicUser=yes", props)
         self.assertIn("ProtectHome=yes", props)
         self.assertIn("LimitFSIZE=0", props)                     # it writes nothing: everything streams to root

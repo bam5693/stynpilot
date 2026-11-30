@@ -1237,6 +1237,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             payload = {"kind": "runner", "action": "software_profile", "name": "ubuntu-software", "owner": owner,
                        "device": device_id, "client": target, "mode": mode, "days": days, "updates": updates,
                        "revision": state["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["apt_policy"] = state["apt_policy"]
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="ubuntu-software", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"], expires=expires.timestamp())
@@ -1250,9 +1253,64 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.runner(call, {"client": ctx.client})
         return run(name, device_id, work, write=False)
 
+    def software_authority(header, device, client):
+        from ..archive_publication import lock
+        revocations = clients.revocations
+        grants = router.ownership.grants
+        if revocations is None or not hasattr(grants, "generation"):
+            raise ClientDenied("software_dispatch_authority_unavailable")
+
+        def marker(path):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return None
+            return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+        with lock(revocations.path.parent):
+            def generation():
+                return (grants.generation(), marker(revocations.path), marker(revocations._authority().path))
+
+            before = generation()
+            proposer, owner = gate.check(header, device)
+            if proposer.client != client or before != generation():
+                raise ClientDenied("software_dispatch_authority_changed")
+            return hashlib.sha256(json.dumps([owner, device, client, before]).encode()).hexdigest()
+
     def install_routine_software(device_id, packages):
-        return run("software.install-routine", device_id, lambda _: broker.runner(
-            "software_install_routine", {"client": ctx.client, "packages": packages}), write=True)
+        def work(_):
+            header, client = bearer(), ctx.client
+            return broker.install_routine(client, packages, confirm=lambda: software_authority(header, device_id, client))
+        return run("software.install-routine", device_id, work, write=True)
+
+    def request_software_publisher(device_id, publisher, mode, host, prefix, key, formats, days):
+        def work(owner):
+            proposer = ctx.proposer
+            data = broker.runner("software_publisher_revision", {"client": proposer.client, "publisher": publisher})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "software_publisher", "name": publisher, "owner": owner,
+                       "device": device_id, "client": proposer.client, "mode": mode,
+                       "revision": data["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload.update(host=host, prefix=prefix, key=key, formats=sorted(set(formats)), days=days,
+                               authority=software_authority(bearer(), device_id, proposer.client))
+            elif host or prefix or key or formats or days:
+                raise RequestError("software_publisher_invalid")
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="portable-software", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"], expires=expires.timestamp())
+            return receipt(result)
+        return run("software.request-publisher", device_id, work, write=True)
+
+    def change_software_artifact(device_id, **arguments):
+        def work(_):
+            header, client = bearer(), ctx.client
+            return broker.change_artifact(client, arguments, confirm=lambda: software_authority(header, device_id, client))
+        return run("software.artifact-change", device_id, work, write=True)
+
+    def status_software_artifact(device_id, publisher, name):
+        return run("software.artifact-status", device_id, lambda _: broker.runner(
+            "software_artifact_status", {"client": ctx.client, "publisher": publisher, "name": name}), write=True)
 
     # Treat these as public API contracts. New operations extend discovery
     # without changing either tool signature or exposing the registered MCP tool table.
@@ -1368,6 +1426,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                lambda device_id: software_profile_query(device_id, "software.profile-history", "software_profile_history")),
         capabilities.Operation("software.install-routine", 1, "GREEN", "workspace.propose",
                                capabilities.RoutineSoftwareInstall, install_routine_software),
+        capabilities.Operation("software.request-publisher", 1, "YELLOW", "workspace.propose",
+                               capabilities.SoftwarePublisherRequest, request_software_publisher),
+        capabilities.Operation("software.artifact-status", 1, "GREEN", "workspace.propose",
+                               capabilities.SoftwareArtifactName, status_software_artifact),
+        capabilities.Operation("software.artifact-change", 1, "GREEN", "workspace.propose",
+                               capabilities.SoftwareArtifactChange, change_software_artifact),
         capabilities.Operation("deckplay.request-publish", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayPublishRequest, request_deckplay_publish),
         capabilities.Operation("deckplay.request-github-credential", 1, "YELLOW", "workspace.propose",

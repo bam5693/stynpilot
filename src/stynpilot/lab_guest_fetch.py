@@ -1,28 +1,85 @@
 """Fetch-only worker for the installer's KVM lab guest image (Dev43 re-review 3).
 
-Runs in the same confinement as the npm fetch unit (dynamic user, no AF_UNIX, a private /run holding only the
-resolver file, IP egress limited by the installer to cloud-images.ubuntu.com's current addresses). It takes no
-input: it proves its egress confinement live, downloads exactly the three fixed files of the pinned Ubuntu
+The worker receives public IPv4 addresses from the installer and has no resolver access. It verifies the
+HTTPS certificate for cloud-images.ubuntu.com and downloads the three fixed files of the pinned Ubuntu
 release (signed checksum list, its signature, the image) over HTTPS without following redirects, and streams them
 to stdout as a tar. The installer verifies the signature and the image digest itself before using anything.
 Exit status: 0 ok, 4 egress not restricted, 5 fetch failed.
 """
 from __future__ import annotations
 
+import errno
+import http.client
+import ipaddress
+import socket
+import ssl
 import sys
 import tarfile
 import urllib.request
-
-from .npm_fetch_worker import egress_blocked
 
 BASE = "https://cloud-images.ubuntu.com/releases/resolute/release/"
 IMAGE = "ubuntu-26.04-server-cloudimg-amd64.img"
 FILES = (("SHA256SUMS", 1 << 20), ("SHA256SUMS.gpg", 64 << 10), (IMAGE, 2 << 30))
 
 
+def ipv4_cell(port):
+    """The installer keeps a verified listening canary alive outside this service's IP policy."""
+    for family in (socket.AF_UNIX, socket.AF_INET6):
+        try:
+            socket.socket(family, socket.SOCK_STREAM).close()
+            return False
+        except OSError as error:
+            if error.errno not in (errno.EAFNOSUPPORT, errno.EACCES, errno.EPERM):
+                return False
+    if type(port) is not int or not 1024 <= port <= 65535:
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(2)
+        try:
+            probe.connect(("127.0.0.1", port))
+        except TimeoutError:
+            return True
+        except OSError as error:
+            return error.errno in (errno.EACCES, errno.EPERM)
+    return False
+
+
+class PinnedHTTPS(urllib.request.HTTPSHandler):
+    def __init__(self, addresses, host="cloud-images.ubuntu.com"):
+        super().__init__(context=ssl.create_default_context())
+        self.host = host
+        self.addresses = tuple(ipaddress.IPv4Address(address) for address in addresses)
+        if not 1 <= len(self.addresses) <= 32 or any(not address.is_global for address in self.addresses):
+            raise ValueError("invalid download addresses")
+
+    def https_open(self, request):
+        if request.host != self.host:
+            raise ValueError("invalid download authority")
+
+        def open_connection(host, **kwargs):
+            connection = http.client.HTTPSConnection(host, **kwargs)
+
+            def connect(_address, timeout, _source):
+                for address in self.addresses:
+                    try:
+                        return socket.create_connection((str(address), 443), timeout)
+                    except OSError as error:
+                        last = error
+                raise last
+
+            connection._create_connection = connect
+            return connection
+
+        return self.do_open(open_connection, request, context=self._context)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
-        return None                                   # a redirect is a failure, never another host
+        return None
+
+
+def pinned_opener(addresses, host):
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, PinnedHTTPS(addresses, host))
 
 
 class _Capped:
@@ -36,12 +93,12 @@ class _Capped:
         return data
 
 
-def main(out=None, probe=egress_blocked, opener=None):
-    if not probe():
+def main(out=None, probe=None, opener=None, addresses=(), canary=None):
+    if not (ipv4_cell(canary) if probe is None else probe()):
         return 4
-    opener = opener or urllib.request.build_opener(_NoRedirect)
     out = out or sys.stdout.buffer
     try:
+        opener = opener or pinned_opener(addresses, "cloud-images.ubuntu.com")
         with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as archive:
             for name, limit in FILES:
                 with opener.open(BASE + name, timeout=60) as response:
@@ -59,4 +116,4 @@ def main(out=None, probe=egress_blocked, opener=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(canary=int(sys.argv[1]), addresses=sys.argv[2:]))

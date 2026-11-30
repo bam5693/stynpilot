@@ -9,6 +9,7 @@ import re
 ACTION = "software_profile"
 MODES = frozenset({"grant", "revoke", "suspend", "resume"})
 CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 MAX_DAYS = 30
 MAX_SIZE_KB = 200 * 1024
 MAX_REQUESTS_PER_DAY = 12
@@ -21,8 +22,10 @@ class ProfileError(ValueError):
 
 
 def check(payload, owner, device, now):
-    if (set(payload) != {"kind", "action", "name", "owner", "device", "client", "mode", "days", "updates",
-                         "revision", "expires_at"}
+    fields = {"kind", "action", "name", "owner", "device", "client", "mode", "days", "updates", "revision", "expires_at"}
+    if payload.get("mode") == "grant":
+        fields |= {"authority", "apt_policy"}
+    if (set(payload) != fields
             or payload["kind"] != "runner" or payload["action"] != ACTION or payload["name"] != "ubuntu-software"
             or (payload["owner"], payload["device"]) != (owner, device)
             or type(payload["mode"]) is not str or payload["mode"] not in MODES
@@ -33,6 +36,9 @@ def check(payload, owner, device, now):
     days = payload["days"]
     if (payload["mode"] == "grant" and not 1 <= days <= MAX_DAYS) or (
             payload["mode"] != "grant" and (days or payload["updates"])):
+        raise ProfileError("software_profile_invalid")
+    if payload["mode"] == "grant" and any(type(payload[key]) is not str or not SHA256.fullmatch(payload[key])
+                                           for key in ("authority", "apt_policy")):
         raise ProfileError("software_profile_invalid")
     try:
         deadline = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -53,6 +59,8 @@ def summary(payload):
                  "Routine updates also require a verified copy of the installed version for rollback."
                  if payload["updates"] else "Updates require separate approval.",
                  "Removals, package scripts, services and changes to protected paths require separate review.",
+                 "The grant is limited to the current enrolled authorities and APT configuration. Configuration changes "
+                 "can require a fresh grant.",
                  "You can revoke the grant or suspend routine software installation. Transactions already started are "
                  "allowed to settle to preserve the package database."]
     elif mode == "revoke":
@@ -72,6 +80,10 @@ class Profiles:
             db.execute("INSERT OR IGNORE INTO software_policy VALUES (1, 0, 0)")
             db.execute("CREATE TABLE IF NOT EXISTS software_grants (client TEXT PRIMARY KEY, expires REAL NOT NULL, "
                        "approval TEXT NOT NULL, updates INTEGER NOT NULL)")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(software_grants)")}
+            for column in ("authority", "apt_policy"):
+                if column not in columns:
+                    db.execute("ALTER TABLE software_grants ADD COLUMN " + column + " TEXT")
             db.execute("CREATE TABLE IF NOT EXISTS software_transactions (id TEXT PRIMARY KEY, client TEXT NOT NULL, "
                        "approval TEXT NOT NULL, started REAL NOT NULL, plan TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS software_transactions_by_client "
@@ -80,7 +92,8 @@ class Profiles:
     @staticmethod
     def _read(db, client):
         state = dict(db.execute("SELECT revision, suspended FROM software_policy WHERE id=1").fetchone())
-        grant = db.execute("SELECT expires, approval, updates FROM software_grants WHERE client=?", (client,)).fetchone()
+        grant = db.execute("SELECT expires, approval, updates, authority, apt_policy FROM software_grants WHERE client=?",
+                           (client,)).fetchone()
         return state, grant
 
     def status(self, client):
@@ -88,7 +101,8 @@ class Profiles:
             state, grant = self._read(db, client)
             return {"revision": state["revision"], "suspended": bool(state["suspended"]),
                     "grant": dict(grant) if grant is not None else None,
-                    "active": bool(grant and grant["expires"] > self.runs.clock() and not state["suspended"])}
+                    "active": bool(grant and grant["authority"] and grant["apt_policy"]
+                                   and grant["expires"] > self.runs.clock() and not state["suspended"])}
 
     def apply(self, payload, approval):
         client, mode = payload["client"], payload["mode"]
@@ -99,8 +113,8 @@ class Profiles:
             suspended = state["suspended"]
             if mode == "grant":
                 expires = self.runs.clock() + payload["days"] * 86400
-                db.execute("INSERT OR REPLACE INTO software_grants VALUES (?,?,?,?)",
-                           (client, expires, approval, int(payload["updates"])))
+                db.execute("INSERT OR REPLACE INTO software_grants VALUES (?,?,?,?,?,?)",
+                           (client, expires, approval, int(payload["updates"]), payload["authority"], payload["apt_policy"]))
             elif mode == "revoke":
                 db.execute("DELETE FROM software_grants WHERE client=?", (client,))
             else:
@@ -117,13 +131,15 @@ class Profiles:
                                       "state": row["state"], "result": json.loads(row["result"]) if row["result"] else None}
                                      for row in rows]}
 
-    def dispatch(self, client, revision, operation, plan, hashes, rollback_id):
+    def dispatch(self, client, revision, operation, plan, hashes, rollback_id, *, authority, apt_policy):
         """Linearize admission against grant changes and journal before the package manager runs."""
         with self.runs._tx() as db:
             state, grant = self._read(db, client)
             now = self.runs.clock()
             if (state["revision"] != revision or state["suspended"] or grant is None or grant["expires"] <= now):
                 raise ProfileError("software_profile_inactive_or_changed")
+            if not authority or authority != grant["authority"] or apt_policy != grant["apt_policy"]:
+                raise ProfileError("software_profile_authority_changed")
             count, = db.execute("SELECT COUNT(*) FROM software_transactions WHERE client=? AND started>?",
                                 (client, now - 86400)).fetchone()
             if count >= MAX_REQUESTS_PER_DAY:

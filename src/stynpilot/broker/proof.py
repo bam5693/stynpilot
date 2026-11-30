@@ -80,6 +80,9 @@ def render_summary(payload):
     if payload.get("kind") == "runner" and payload.get("action") == "software_profile":
         from .software_profiles import summary
         return summary(payload)
+    if payload.get("kind") == "runner" and payload.get("action") == "software_publisher":
+        from .software_artifacts import summary
+        return summary(payload)
     if payload.get("kind") == "release":
         i = payload.get("intent") or {}
         lines = ["Publish and install a new StyNpilot release, version %s, in ONE approval." % str(i.get("version")),

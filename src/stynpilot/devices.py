@@ -70,6 +70,9 @@ class PairingDeviceGrants:
     def __init__(self, path, *, clock=time.time):
         path = Path(path)
         _private_file(path)
+        self.path = path
+        info = path.stat()
+        self._identity = info.st_dev, info.st_ino
         self.clock = clock
         self._lock = threading.Lock()
         try:
@@ -84,6 +87,19 @@ class PairingDeviceGrants:
             self._db.close()
             raise DeviceStoreError("Unsupported pairing database version")
         self._has_consent = "device_permission_consent" in tables
+
+    def generation(self):
+        """Fingerprint the pairing store generation used for durable delegated authority."""
+        info = self.path.stat()
+        if (info.st_dev, info.st_ino) != self._identity:
+            raise DeviceStoreError("Pairing database changed; restart the owner service")
+        def version(path):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                return None
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+        return version(self.path), version(self.path.with_name(self.path.name + "-wal"))
 
     def get(self, *, owner_id, device_id):
         if (type(owner_id) is not str or not OWNER_ID.fullmatch(owner_id)

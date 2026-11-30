@@ -67,6 +67,9 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
 
     def setUp(self):
         ta.ApprovalTests.setUp(self)
+        self.authority = "b" * 64
+        (self.executor.sources_root / "sources.list").write_text(
+            "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu noble main\n")
         self.store_pk = self.new_store(self.tmp / "broker")
         self.executor.passkeys = self.store_pk
         self.executor.allow_remote_activation = True
@@ -88,10 +91,36 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         payload = {"kind": "runner", "action": "software_profile", "name": "ubuntu-software", "owner": OWNER,
                    "device": DEVICE, "client": client, "mode": mode, "days": days, "updates": updates, "revision": revision,
                    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if mode == "grant":
+            from stynpilot.broker import apt
+            payload.update(authority=self.authority, apt_policy=apt.policy_fingerprint(self.machine))
         challenge = self.challenge(payload)
         approval = proof_for(self.phone, payload, challenge)
         self.assertTrue(self.executor.runner_admin(payload, approval, challenge)["ok"])
         return request_id(payload)[0]
+
+    def routine(self, client, packages):
+        return self.executor.install_routine(client, packages, confirm=lambda: self.authority)
+
+    def test_dispatch_rechecks_the_current_authority_before_mutation(self):
+        self.software_admin("grant", 1)
+        self.authority = "c" * 64
+        self.denied("software_profile_authority_changed", self.routine, "chatgpt-connector", ["htop"])
+        self.assertEqual(self.machine.changes(), [])
+
+    def test_verified_hook_uses_exact_phone_approval(self):
+        from stynpilot.broker import apt
+        path = "/etc/apt/apt.conf.d/99-approved"
+        self.machine.deb_files["htop"] = "-rw-r--r-- root/root 10 2026-01-01 00:00 ." + path + "\n"
+        payload, rid = self.file()
+        with patch.object(apt, "reviewed_install_hooks", return_value={path: "/usr/bin/distribution-hook"}):
+            view = self.flow.page(rid)
+            self.assertTrue(view["passkey_required"])
+            self.assertFalse(view["owner_action_required"])
+            challenge = self.challenge(payload)
+            self.denied("elevated_install_requires_passkey", self.executor.install, payload,
+                        self.proof(payload, challenge), challenge)
+            self.assertTrue(self.executor.install(payload, proof_for(self.phone, payload, challenge), challenge)["ok"])
 
     def test_routine_install_uses_the_same_durable_grant_for_unknown_packages_and_dependencies(self):
         from stynpilot.broker.executor import Runs
@@ -100,13 +129,13 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         client = "chatgpt-connector"
         self.machine.available.update({"hello": "2.1", "libextra1": "1.0", "tiny-utils": "1.2"})
         self.machine.deps["hello"] = ["libextra1"]
-        self.denied("software_profile_inactive_or_changed", self.executor.install_routine, client, ["hello"])
+        self.denied("software_profile_inactive_or_changed", self.routine, client, ["hello"])
         approval = self.software_admin("grant", 1)
-        first = self.executor.install_routine(client, ["hello"])
+        first = self.routine(client, ["hello"])
         self.assertTrue(first["ok"], first)
         self.assertTrue(first["backup_verified"])
         self.executor.software_profiles = Profiles(Runs(self.executor.runs.path))
-        second = self.executor.install_routine(client, ["tiny-utils"])
+        second = self.routine(client, ["tiny-utils"])
         self.assertTrue(second["ok"], second)
         ledger = self.executor.software_profiles.history(client)["transactions"]
         self.assertEqual([row["grant_approval_id"] for row in ledger], [approval, approval])
@@ -114,7 +143,7 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         self.assertTrue(all(len(package["sha256"]) == 64 for package in ledger[1]["packages"]))
         self.assertFalse(self.executor.software_profiles.status("other-client")["active"])
         self.software_admin("revoke")
-        self.denied("software_profile_inactive_or_changed", self.executor.install_routine, client, ["htop"])
+        self.denied("software_profile_inactive_or_changed", self.routine, client, ["htop"])
 
     def test_suspension_during_preflight_fences_off_the_package_manager(self):
         client = "chatgpt-connector"
@@ -127,23 +156,23 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
             return result
 
         with patch.object(self.executor, "_backup", side_effect=suspend_after_backup):
-            self.denied("software_profile_inactive_or_changed", self.executor.install_routine, client, ["htop"])
+            self.denied("software_profile_inactive_or_changed", self.routine, client, ["htop"])
         self.assertEqual(self.machine.changes(), [])
         self.assertTrue(self.executor.software_profiles.status(client)["suspended"])
         self.software_admin("resume")
-        self.assertTrue(self.executor.install_routine(client, ["htop"])["ok"])
+        self.assertTrue(self.routine(client, ["htop"])["ok"])
 
     def test_routine_upgrade_requires_update_permission_and_a_verified_previous_version(self):
         client = "chatgpt-connector"
         self.machine.available["tiny-utils"] = "1.2"
         self.machine.installed["tiny-utils"] = "1.1"
         self.software_admin("grant", 1)
-        self.denied("software_requires_owner_review", self.executor.install_routine, client, ["tiny-utils"])
+        self.denied("software_requires_owner_review", self.routine, client, ["tiny-utils"])
         self.software_admin("grant", 1, updates=True)
-        self.denied("backup_not_possible_current_version_unavailable", self.executor.install_routine, client, ["tiny-utils"])
+        self.denied("backup_not_possible_current_version_unavailable", self.routine, client, ["tiny-utils"])
         self.assertEqual(self.machine.changes(), [])
         self.machine.archive["tiny-utils"] = {"1.1"}
-        result = self.executor.install_routine(client, ["tiny-utils"])
+        result = self.routine(client, ["tiny-utils"])
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["backup"]["saved_package_files"], 1)
         self.assertEqual(self.machine.installed["tiny-utils"], "1.2")
@@ -152,10 +181,10 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         self.software_admin("grant", 1)
         client = "chatgpt-connector"
         self.machine.deb_scripts["htop"] = "#!/bin/sh\nexit 0\n"
-        self.denied("software_requires_owner_review", self.executor.install_routine, client, ["htop"])
+        self.denied("software_requires_owner_review", self.routine, client, ["htop"])
         self.machine.deb_scripts.clear()
         self.machine.deb_files["htop"] = "-rw-r--r-- root/root 10 2026-01-01 00:00 ./etc/apt/apt.conf.d/99-virt.conf\n"
-        self.denied("software_requires_owner_review", self.executor.install_routine, client, ["htop"])
+        self.denied("software_requires_owner_review", self.routine, client, ["htop"])
         _, rid = self.file()
         view = self.flow.page(rid)
         self.assertEqual(view["choices"], ["deny"])

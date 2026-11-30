@@ -41,7 +41,7 @@ MIN_MEMORY = 6 << 30
 GUEST_MEMORY_MIB = 3072
 FETCH_TIMEOUT = 3600
 _ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';sys.path.insert(0,'/usr/lib/stynpilot/lib');"
-          "from stynpilot.lab_guest_fetch import main;raise SystemExit(main())")
+          "from stynpilot.lab_guest_fetch import main;raise SystemExit(main(canary=int(sys.argv[1]), addresses=sys.argv[2:]))")
 EXIT = {4: "lab_guest_fetch_egress_not_restricted", 5: "lab_guest_fetch_failed"}
 SCENARIO = "guest_claimed_paths"
 MARKER = dev_lab_policy.SCENARIOS[SCENARIO][2]
@@ -55,8 +55,10 @@ class GuestError(Exception):
 
 def addresses(resolve=socket.getaddrinfo):
     found = set()
-    for _family, _, _, _, address in resolve(HOST, 443, proto=socket.IPPROTO_TCP):
-        ip = ipaddress.ip_address(address[0])
+    for family, _, _, _, address in resolve(HOST, 443, family=socket.AF_INET, proto=socket.IPPROTO_TCP):
+        if family != socket.AF_INET:
+            raise GuestError("lab_guest_host_address_not_ipv4")
+        ip = ipaddress.IPv4Address(address[0])
         if not ip.is_global:
             raise GuestError("lab_guest_host_address_not_public")
         found.add("%s/%d" % (ip, ip.max_prefixlen))
@@ -65,22 +67,36 @@ def addresses(resolve=socket.getaddrinfo):
     return sorted(found)
 
 
-def fetch_command(unit, allowed):
+def fetch_command(unit, allowed, canary):
     properties = (
         "DynamicUser=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "PrivateDevices=yes",
         "PrivateIPC=yes", "NoNewPrivileges=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
         "ProtectControlGroups=yes", "ProtectProc=invisible", "RestrictNamespaces=yes", "LockPersonality=yes",
-        "RestrictAddressFamilies=AF_INET AF_INET6",                     # no UNIX sockets: no host services at all
-        "TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=8M",       # host /run is gone ...
-        "BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf",       # ... except the resolver file
-        "IPAddressDeny=any", "IPAddressAllow=127.0.0.53/32 " + " ".join(allowed),
+        "RestrictAddressFamilies=AF_INET",
+        "TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=8M",
+        "IPAddressDeny=any", "IPAddressAllow=" + " ".join(allowed),
         "RuntimeMaxSec=%ds" % FETCH_TIMEOUT, "TimeoutStopSec=5s", "MemoryMax=512M", "MemorySwapMax=0",
         "TasksMax=32", "CPUQuota=100%", "LimitCORE=0", "LimitFSIZE=0", "KillMode=control-group",
         "InaccessiblePaths=-/var/lib/stynpilot-installer -/etc/stynpilot -%s" % CACHE,
         "Environment=HOME=/tmp LC_ALL=C.UTF-8")
     cmd = ["/usr/bin/systemd-run", "--pipe", "--wait", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
     cmd += ["--property=" + p for p in properties]
-    return cmd + ["--", "/usr/bin/python3", "-IB", "-c", _ENTRY]
+    return cmd + ["--", "/usr/bin/python3", "-IB", "-c", _ENTRY, str(canary),
+                  *(value.removesuffix("/32") for value in allowed)]
+
+
+def loopback_canary():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        listener.settimeout(2)
+        with socket.create_connection(listener.getsockname(), 2), listener.accept()[0]:
+            pass
+        return listener
+    except OSError:
+        listener.close()
+        raise GuestError("lab_guest_loopback_canary_unavailable") from None
 
 
 def receive(stream, folder):
@@ -198,10 +214,11 @@ class GuestCache:
         self.cache.mkdir(mode=0o755, exist_ok=True)
         os.chmod(self.cache, 0o755)
         scratch = self.cache / (".tmp-" + job["id"])
-        state, error, proc = "failed", None, None
+        state, error, proc, canary = "failed", None, None, None
         try:
             scratch.mkdir(mode=0o700)
-            proc = self.popen(fetch_command(unit, addresses(self.resolve)), stdin=subprocess.DEVNULL,
+            canary = loopback_canary()
+            proc = self.popen(fetch_command(unit, addresses(self.resolve), canary.getsockname()[1]), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             try:
                 receive(proc.stdout, scratch)
@@ -242,6 +259,8 @@ class GuestCache:
         except (OSError, subprocess.SubprocessError):
             error = "lab_guest_fetch_failed"
         finally:
+            if canary is not None:
+                canary.close()
             if proc is not None and proc.poll() is None:
                 proc.kill()
             if proc is not None and not _stopped(unit, self.run):

@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import os
 import hashlib
+import json
+import shlex
 import re
 import subprocess
+import tarfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -64,6 +67,25 @@ def _pins(packages):
 
 def _cache_opts(cache):
     return [] if cache is None else ["-o", "Dir::Cache::archives=%s" % cache]
+
+
+def transaction_guard(folder, before, *, installs=None, removals=()):
+    """Give the installed APT hook a root-held description of the exact locked transaction."""
+    folder = Path(folder).resolve()
+    record = folder / ".stynpilot-transaction.json"
+    files = {}
+    for name, version in (installs or {}).items():
+        path, = folder.glob("%s_*.deb" % name)
+        with path.open("rb") as stream:
+            files[name] = [version, str(path), hashlib.file_digest(stream, "sha256").hexdigest()]
+    fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream, open("/var/lib/dpkg/status", "rb") as status_file:
+        json.dump({"before": before, "installs": files, "removals": list(removals),
+                   "status_sha256": hashlib.file_digest(status_file, "sha256").hexdigest()}, stream, sort_keys=True)
+    hook = str(Path(__file__).resolve().with_name("apt_transaction_guard.py"))
+    command = shlex.join([hook, str(record)])
+    return ["-o", "Debug::NoLocking=false", "-o", "DPkg::Pre-Install-Pkgs::=" + command,
+            "-o", "DPkg::Tools::options::" + hook + "::Version=2"]
 
 
 def parse_transaction(out):
@@ -160,6 +182,13 @@ def insecure_config(run=real_run):
                 and any(word in key.lower().replace("-", "") for word in _BAD_CONFIG):
             bad.append(key)
     return bad
+
+
+def policy_fingerprint(run=real_run):
+    code, out = run(["apt-config", "dump"])
+    if code or not out.strip():
+        raise RuntimeError("apt_config_unreadable")
+    return hashlib.sha256(out.encode("utf-8")).hexdigest()
 
 
 _QUERY = re.compile(r"[A-Za-z0-9][A-Za-z0-9 +._-]{0,39}\Z")
@@ -337,6 +366,96 @@ def ubuntu_archive_uri(uri):
             and source.path.rstrip("/") == expected_path and not (source.query or source.fragment))
 
 
+def archive_signer_pinned(sources_root):
+    """Require every configured Ubuntu archive locator to name the distribution archive keyring."""
+    root = Path(sources_root)
+    keyring = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+    pinned = False
+    for path in (root / "sources.list", *sorted((root / "sources.list.d").glob("*.list")),
+                 *sorted((root / "sources.list.d").glob("*.sources"))):
+        if not path.exists():
+            continue
+        try:
+            lines = [line for line in path.read_text(encoding="utf-8").splitlines()
+                     if not line.lstrip().startswith("#")]
+        except (OSError, UnicodeError):
+            return False
+        if path.suffix == ".sources":
+            for stanza in re.split(r"\n\s*\n", "\n".join(lines)):
+                fields = {}
+                field = None
+                for line in stanza.splitlines():
+                    if line.startswith((" ", "\t")) and field is not None:
+                        fields[field] += " " + line.strip()
+                    elif ":" in line:
+                        key, value = line.split(":", 1)
+                        field = key.lower()
+                        if field in fields:
+                            return False
+                        fields[field] = value.strip()
+                if fields.get("enabled", "yes").lower() == "no" or "deb" not in fields.get("types", "").split():
+                    continue
+                if any(ubuntu_archive_uri(uri) for uri in fields.get("uris", "").split()):
+                    if fields.get("signed-by") != keyring:
+                        return False
+                    pinned = True
+        else:
+            for line in lines:
+                match = re.match(r"^\s*deb\s+(?:\[([^\]]*)\]\s+)?([^\s]+)", line)
+                if match and ubuntu_archive_uri(match[2]):
+                    signers = [opt for opt in (match[1] or "").split() if opt.lower().startswith("signed-by")]
+                    if signers != ["signed-by=" + keyring]:
+                        return False
+                    pinned = True
+    return pinned
+
+
+_APT_HOOK_CONF = re.compile(r"/etc/apt/apt\.conf\.d/[0-9][A-Za-z0-9_.-]{1,95}\Z")
+_APT_HOOK_PROGRAM = r"/usr/bin/[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}"
+_APT_HOOK_BODY = re.compile(
+    r'DPkg::Pre-Install-Pkgs\s*\{\s*"(?P<program>' + _APT_HOOK_PROGRAM + r')(?: \|\| true)?";\s*\};'
+    r'(?:\s*DPkg::Tools::options::(?P=program)::Version\s+"[123]";)?\s*\Z'
+)
+
+
+def reviewed_install_hooks(archive, paths):
+    """Recognize declarative APT pre-install hooks that name executables in the same signed archive."""
+    wanted = set(paths)
+    if not wanted or any(not _APT_HOOK_CONF.fullmatch(path) for path in wanted):
+        return None
+    configs, programs, seen = {}, set(), set()
+    with subprocess.Popen(["/usr/bin/dpkg-deb", "--fsys-tarfile", archive], env=ENV,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as entries:
+                for member in entries:
+                    path = "/" + member.name.removeprefix("./").rstrip("/")
+                    if member.isdir():
+                        continue
+                    if path in seen:
+                        return None
+                    seen.add(path)
+                    secure_file = member.isfile() and member.uid == 0 and not member.mode & 0o7022
+                    if secure_file and path.startswith("/usr/bin/") and member.mode & 0o111:
+                        programs.add(path)
+                    if path in wanted:
+                        if not secure_file or not 0 < member.size <= 16384:
+                            return None
+                        raw = entries.extractfile(member).read().decode("ascii")
+                        body = "\n".join(line for line in raw.splitlines() if not line.lstrip().startswith("//")).strip()
+                        match = _APT_HOOK_BODY.fullmatch(body)
+                        if not match:
+                            return None
+                        configs[path] = match["program"]
+        except (OSError, UnicodeError, tarfile.TarError):
+            return None
+        finally:
+            proc.stdout.close()
+        if proc.wait(timeout=30):
+            return None
+    return configs if set(configs) == wanted and set(configs.values()) <= programs else None
+
+
 def fetch_verified_archive(name, folder, *, max_bytes, run=real_run, fetch=subprocess.run):
     """Fetch one signed Ubuntu archive without invoking dpkg or using the installed package state."""
     meta = package_info([name], run).get(name, {})
@@ -366,19 +485,20 @@ def download(packages, cache, run=real_run):
     return run(argv)[0] == 0
 
 
-def install(packages, run=real_run, *, cache=None, no_download=False, allow_downgrades=False):
+def install(packages, run=real_run, *, cache=None, no_download=False, allow_downgrades=False, guard=()):
     argv = ["apt-get", "install", "-q", "-y", "--no-remove", "--no-install-recommends",
             "-o", "Dpkg::Options::=--force-confold", *SAFE_OPTS, *_cache_opts(cache)]
     if no_download:
         argv.append("--no-download")
     if allow_downgrades:
         argv.append("--allow-downgrades")
-    return run(argv + ["--", *_pins(packages)])[0] == 0
+    return run(argv + [*guard, "--", *_pins(packages)])[0] == 0
 
 
-def remove(names, run=real_run):
+def remove(names, run=real_run, *, cache=None, guard=()):
     """Remove packages but KEEP their configuration files (retire, don't purge)."""
-    return run(["apt-get", "remove", "-q", "-y", "--", *_check_names(names)])[0] == 0
+    return run(["apt-get", "remove", "-q", "-y", "--no-download", "--no-auto-remove", *SAFE_OPTS,
+                *_cache_opts(cache), *guard, "--", *_check_names(names)])[0] == 0
 
 
 def state(run=real_run):

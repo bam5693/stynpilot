@@ -266,6 +266,9 @@ class Executor:
         self.runs = Runs(self.dir / "runs.sqlite3")
         from .software_profiles import Profiles
         self.software_profiles = Profiles(self.runs)
+        from .software_artifacts import Library
+        self.software_artifacts = Library(self.runs, Path("/var/lib/stynpilot-software")
+                                          if self.dir == Path("/var/lib/stynpilot-installer") else self.dir / "software")
         with self.runs._tx() as db:
             queued = db.execute("SELECT request_id,result FROM runs WHERE kind=? AND state='restore_queued'",
                                 (root_restore.KIND,)).fetchall()
@@ -444,6 +447,7 @@ class Executor:
         summary = render_summary(payload)
         files = None
         native_packages = []
+        elevated = False
         if payload.get("kind") == "runner" and payload.get("action") == batch.ACTION:
             manifest = batch.manifest_digest(payload["operations"])
             finished = [str(i + 1) for i in range(len(payload["operations"]))
@@ -458,21 +462,29 @@ class Executor:
                     if self.runs.batch_step(manifest, index)["state"] == "done":
                         continue
                     single = batch.step_payload(step, payload["expires_at"])
-                    notes, protected, hashes = self.package_impact(single)
-                    if protected:
+                    notes, protected, hashes, reviewed_hooks = self.package_impact(single)
+                    if protected and not reviewed_hooks:
                         raise ExecutionDenied("batch_step_requires_native_owner_review")
-                    files[str(index)] = hashes
+                    files[str(index)] = {"hashes": hashes, "elevated": bool(reviewed_hooks),
+                                         "apt_policy": apt.policy_fingerprint(self.run)}
                     summary += ["Step %d. %s" % (index + 1, line) for line in notes]
         if payload.get("kind") not in ("runner", "passkey", "release", "backup", "rollback"):
             try:
-                found, protected, files = self.package_impact(payload)
+                found, protected, hashes, reviewed_hooks = self.package_impact(payload)
             except ExecutionDenied:
                 raise
             except Exception:
                 raise ExecutionDenied("package_contents_unreadable") from None
             summary += (["What these packages would install (checked by StyNpilot before you decide):"]
                         + (["  - " + n for n in found] if found else ["  - no background services or privileged programs found."]))
-            if protected:
+            elevated = bool(reviewed_hooks)
+            files = {"hashes": hashes, "elevated": elevated, "apt_policy": apt.policy_fingerprint(self.run)}
+            if elevated:
+                summary += ["Approve this signed Ubuntu transaction with an enrolled passkey.",
+                            "It registers package-manager hooks that can run as root in later APT transactions.",
+                            "A rollback can remove a newly installed hook and its package. Effects from hooks and "
+                            "package scripts may require separate recovery."]
+            if protected and not elevated:
                 if catalog.is_generic(payload["software"]):
                     native_packages = payload["steps"][0]["requested"]
                 else:
@@ -484,14 +496,14 @@ class Executor:
                             "Review any optional recommendations the native package manager adds to the transaction.",
                             "Root package scripts and host configuration changes can have effects beyond package removal. "
                             "Recovery may require a verified system backup."]
-                summary += ["%s %s ships %s. %s" % (name, version, path, impact.affected_component(path))
-                            for name, version, path in protected[:24]]
-                if len(protected) > 24:
-                    summary.append("%d more protected files were found." % (len(protected) - 24))
+            summary += ["%s %s ships %s. %s" % (name, version, path, impact.affected_component(path))
+                        for name, version, path in protected[:24]]
+            if len(protected) > 24:
+                summary.append("%d more protected files were found." % (len(protected) - 24))
         challenge = self.runs.issue(rid, decision, files=files if decision == "approve" else None)
         return {"request_id": rid, "decision": decision, "challenge": challenge,
                 "nonce": decision_nonce(decision, rid, rid, challenge), "summary": summary,
-                "owner_action_required": bool(native_packages), "native_packages": native_packages,
+                "owner_action_required": bool(native_packages), "native_packages": native_packages, "elevated": elevated,
                 "summary_sha256": summary_hash(summary), "expires_in": CHALLENGE_LIFETIME}
 
     def _check_payload(self, payload):
@@ -542,7 +554,7 @@ class Executor:
             except Exception:
                 raise ExecutionDenied("passkey_record_failed_nothing_was_approved") from None
 
-    def _decide(self, payload, proof_token, challenge, decision, kind, *, credential_sha256=None):
+    def _decide(self, payload, proof_token, challenge, decision, kind, *, credential_sha256=None, package_review=False):
         rid, _ = payload_hash(payload)
         if (payload.get("action") in gitlab_service.SECRET_ACTIONS and decision == "approve") != (credential_sha256 is not None):
             raise ExecutionDenied("repository_credential_invalid")
@@ -554,9 +566,18 @@ class Executor:
             self.runs.peek(challenge=challenge, request_id=rid, decision=decision)
             fingerprint, passkey = self._prove(rid, proof_token, challenge, decision,
                                               credential_sha256=credential_sha256)
+        if decision == "approve" and package_review:
+            self.runs.peek(challenge=challenge, request_id=rid, decision=decision)
+            review = self.runs.package_review(challenge)
+            if set(review) != {"hashes", "elevated", "apt_policy"}:
+                raise ExecutionDenied("package_review_expired_reopen_request")
+            if review["elevated"] and passkey is None:
+                raise ExecutionDenied("elevated_install_requires_passkey")
         if decision == "approve" and payload.get("kind") == "runner" and passkey is None:
             if payload.get("action") == "software_profile":
                 raise ExecutionDenied("software_profile_requires_passkey")
+            if payload.get("action") == "software_publisher":
+                raise ExecutionDenied("software_publisher_requires_passkey")
             if payload.get("action") == "settle_inference":
                 raise ExecutionDenied("inference_settlement_requires_passkey")
             if payload.get("action") == "lab_enroll":
@@ -854,6 +875,20 @@ class Executor:
 
     def _check_runner_payload(self, payload):
         action = payload.get("action")
+        if action == "software_publisher":
+            from .software_artifacts import check_publisher
+            from .software_profiles import ProfileError
+            try:
+                check_publisher(payload, self.owner, self.device)
+                expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            except (ProfileError, TypeError, ValueError):
+                raise ExecutionDenied("software_publisher_invalid") from None
+            if (self.passkeys is None or not 0 < expires.timestamp() - self.runs.clock() <= 3600
+                    or self.runs.status(payload_hash(payload)[0])["state"] != "not_started"):
+                raise ExecutionDenied("software_publisher_decision_unavailable")
+            if self.software_artifacts.revision(payload["name"]) != payload["revision"]:
+                raise ExecutionDenied("software_publisher_changed")
+            return payload
         if action in gitlab_service.ACTIONS:
             return self._check_service_payload(payload)
         if action in repository_auth.ACTIONS:
@@ -1229,6 +1264,16 @@ class Executor:
         """Execute owner-approved runner changes through the single proof gate."""
         if type(payload) is dict and payload.get("action") == "software_profile":
             return self._software_profile_admin(payload, proof_token, challenge)
+        if type(payload) is dict and payload.get("action") == "software_publisher" and payload.get("mode") == "revoke":
+            from .software_profiles import ProfileError
+            self._check_payload(payload)
+            rid = self._decide(payload, proof_token, challenge, "approve", "runner")
+            try:
+                result = self._runner_do(payload)
+            except ProfileError as denied:
+                result = {"ok": False, "stopped": denied.code, "changed_anything": False}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
         if type(payload) is dict and payload.get("action") in gitlab_service.SECRET_ACTIONS:
             raise ExecutionDenied("repository_credential_requires_phone")
         fence = nullcontext()
@@ -1308,14 +1353,15 @@ class Executor:
                 raise ExecutionDenied("a_backup_or_restore_is_running_try_again") from None
         return self._batch_locked(payload, proof_token, challenge)
 
-    def _install_step(self, single, reviewed_hashes):
+    def _install_step(self, single, review):
         """One catalog install inside an approved batch: the single-install checks and change, under that step's own
         request ID (its download folder and rollback ledger entry). ``_install_apt`` raises only before the machine
         can change; every failure after that point is returned by ``_recover`` with its proven state."""
         content = self._check_install_payload(single)
         rid = payload_hash(single)[0]
         try:
-            result = self._install_apt(rid, content, reviewed_hashes=reviewed_hashes)
+            result = self._install_apt(rid, content, reviewed_hashes=review["hashes"],
+                                       elevated=review["elevated"], apt_policy=review["apt_policy"])
         except ExecutionDenied as stopped:
             return {"ok": False, "stopped": stopped.code, "changed_anything": False, "software": content["software"]}
         finally:
@@ -1428,6 +1474,8 @@ class Executor:
 
     def _runner_do(self, payload):
         action = payload["action"]
+        if action == "software_publisher":
+            return self.software_artifacts.grant(payload, payload_hash(payload)[0])
         if action == gitlab_service.REVOKE:
             return {"ok": True, "action": action,
                     **self.repositories.change_service(payload["purpose"], payload["generation"])}
@@ -1531,10 +1579,30 @@ class Executor:
                 "diagnostics": clean_diagnostics(state.get("diagnostics")),
                 "version": str(state.get("version", ""))[:40], "at": state.get("at")}
 
-    def runner_call(self, call, args):
+    def runner_call(self, call, args, *, confirm=None):
         """GREEN runner operations (owner-only socket, no approval): refused while an upgrade runs."""
         if type(call) is not str or type(args) is not dict:
             raise ExecutionDenied("runner_call_invalid")
+        if call in ("software_artifact_change", "software_artifact_status", "software_publisher_revision"):
+            from .software_profiles import CLIENT, ProfileError
+            client = args.get("client")
+            keys = {"client", "publisher"} if call == "software_publisher_revision" else {"client", "publisher", "name"}
+            if call == "software_artifact_change":
+                keys |= {"mode", "manifest", "signature"}
+            if set(args) != keys or type(client) is not str or not CLIENT.fullmatch(client):
+                raise ExecutionDenied("software_artifact_request_invalid")
+            try:
+                if call == "software_publisher_revision":
+                    return {"revision": self.software_artifacts.revision(args["publisher"])}
+                if call == "software_artifact_status":
+                    return self.software_artifacts.status(args["publisher"], args["name"])
+                if confirm is None:
+                    raise ExecutionDenied("software_dispatch_confirmation_required")
+                self._no_other_change()
+                fields = {key: args[key] for key in ("manifest", "signature")}
+                return self.software_artifacts.change(args["mode"], client, args["publisher"], args["name"], confirm, **fields)
+            except (ProfileError, OSError) as error:
+                raise ExecutionDenied(getattr(error, "code", "software_artifact_unavailable")) from None
         if call in ("software_install_routine", "software_profile_status", "software_profile_history"):
             from .software_profiles import CLIENT
             client = args.get("client")
@@ -1543,12 +1611,12 @@ class Executor:
                 raise ExecutionDenied("software_profile_invalid")
             if call == "software_install_routine":
                 try:
-                    return self.install_routine(client, args["packages"])
+                    return self.install_routine(client, args["packages"], confirm=confirm)
                 except statelock.Busy as error:
                     raise ExecutionDenied(error.code) from None
             if call == "software_profile_history":
                 return self.software_profiles.history(client)
-            return self.software_profiles.status(client)
+            return {**self.software_profiles.status(client), "apt_policy": apt.policy_fingerprint(self.run)}
         if call in lab.CALLS:
             return self._lab_call(call, args)
         if call in archive_jobs.CALLS:
@@ -2337,6 +2405,9 @@ class Executor:
             raise ExecutionDenied(error.code) from None
         if self.software_profiles.status(payload["client"])["revision"] != payload["revision"]:
             raise ExecutionDenied("software_profile_changed")
+        if payload["mode"] == "grant" and (not apt.archive_signer_pinned(self.sources_root)
+                                           or apt.policy_fingerprint(self.run) != payload["apt_policy"]):
+            raise ExecutionDenied("software_profile_apt_policy_changed_or_unpinned")
         if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
             raise ExecutionDenied("already_decided_or_used")
         return payload
@@ -2353,12 +2424,16 @@ class Executor:
         self._record_result(rid, "done" if result["ok"] else "failed", result)
         return result
 
-    def install_routine(self, client, packages):
+    def install_routine(self, client, packages, *, confirm=None):
         """Resolve and install within an active root-held grant, or return to the owner review route."""
         from . import software_profiles
         state = self.software_profiles.status(client)
         if not state["active"]:
             raise ExecutionDenied("software_profile_inactive_or_changed")
+        if confirm is None:
+            raise ExecutionDenied("software_dispatch_confirmation_required")
+        if not apt.archive_signer_pinned(self.sources_root):
+            raise ExecutionDenied("software_profile_apt_policy_changed_or_unpinned")
         with statelock.operation(self.dir):
             self._no_other_change()
             now = datetime.fromtimestamp(self.runs.clock(), timezone.utc)
@@ -2377,10 +2452,13 @@ class Executor:
             rid = secrets.token_hex(32)
 
             def dispatch(hashes, rollback_id):
-                self.software_profiles.dispatch(client, state["revision"], rid, content, hashes, rollback_id)
+                authority = confirm()
+                self.software_profiles.dispatch(client, state["revision"], rid, content, hashes, rollback_id,
+                                                authority=authority, apt_policy=apt.policy_fingerprint(self.run))
 
             try:
-                result = self._install_apt(rid, content, routine=dispatch, routine_updates=state["grant"]["updates"] == 1)
+                result = self._install_apt(rid, content, routine=dispatch, routine_updates=state["grant"]["updates"] == 1,
+                                           apt_policy=state["grant"]["apt_policy"])
             except software_profiles.ProfileError as denied:
                 raise ExecutionDenied(denied.code) from None
             finally:
@@ -2531,9 +2609,11 @@ class Executor:
     def _install_locked(self, payload, proof_token, challenge, *, now=None):
         self._no_other_change()
         content = self._check_install_payload(payload, now)
-        rid = self._decide(payload, proof_token, challenge, "approve", "install")
+        rid = self._decide(payload, proof_token, challenge, "approve", "install", package_review=True)
+        review = self.runs.package_review(challenge)
         try:
-            result = self._install_apt(rid, content, reviewed_hashes=self.runs.package_review(challenge))
+            result = self._install_apt(rid, content, reviewed_hashes=review["hashes"],
+                                       elevated=review["elevated"], apt_policy=review["apt_policy"])
         except ExecutionDenied as stopped:
             result = {"ok": False, "stopped": stopped.code, "changed_anything": False}
         except Exception as error:
@@ -2613,11 +2693,31 @@ class Executor:
         try:
             hashes = self._fetch_verified(pins, cache)
             notes, protected = self._inspect_downloads(pins, cache)
-            return notes, protected, hashes
+            hooks = self._reviewed_hooks(pins, protected, cache)
+            notes += ["%s ships APT hook %s, which starts %s." % hook for hook in hooks]
+            return notes, protected, hashes, hooks
         finally:
             shutil.rmtree(cache, ignore_errors=True)
 
-    def _install_apt(self, rid, content, *, routine=None, routine_updates=False, reviewed_hashes=None):
+    def _reviewed_hooks(self, pins, protected, cache):
+        if not protected or not apt.archive_signer_pinned(self.sources_root):
+            return []
+        if not all(apt.origin_is_ubuntu(name, version, self.run, canonical=True) for name, version in pins):
+            return []
+        if any(os.path.lexists(self.file_root / path.lstrip("/")) for _, _, path in protected):
+            return []
+        hooks = []
+        for name in sorted({name for name, _, _ in protected}):
+            archive, = cache.glob("%s_*.deb" % name)
+            paths = [path for owner, _, path in protected if owner == name]
+            found = apt.reviewed_install_hooks(archive, paths)
+            if found is None:
+                return []
+            hooks.extend((name, path, program) for path, program in sorted(found.items()))
+        return hooks
+
+    def _install_apt(self, rid, content, *, routine=None, routine_updates=False, reviewed_hashes=None, elevated=False,
+                     apt_policy=None):
         if not apt.audit_clean(self.run):
             raise ExecutionDenied("package_database_requires_owner_repair")
         wanted = {p["name"]: p["version"] for step in content["steps"] for p in step["packages"]}
@@ -2638,7 +2738,7 @@ class Executor:
         if routine is None and hashes != reviewed_hashes:
             raise ExecutionDenied("package_artifacts_changed_since_review")
         _, protected = self._inspect_downloads(pins, cache, routine=routine is not None)
-        if protected:
+        if protected and (not elevated or not self._reviewed_hooks(pins, protected, cache)):
             raise ExecutionDenied("blocked_package:package_touches_login_or_boot_files")
         try:
             would, removals, chosen = apt.simulate_install(apt._pins(pins), self.run, cache=cache, no_download=True,
@@ -2654,6 +2754,9 @@ class Executor:
 
         rollback_id = secrets.token_hex(16)
         manifest = self._backup(rollback_id, before, manual_before, upgraded, wanted)
+        if apt_policy is not None and apt.policy_fingerprint(self.run) != apt_policy:
+            shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
+            raise ExecutionDenied("apt_policy_changed_since_review")
         if routine is not None:
             try:
                 if upgraded:
@@ -2682,7 +2785,8 @@ class Executor:
         self._inspect_downloads(old, self.dir / "snapshots" / rollback_id / "debs", routine=True)
 
     def _change_and_record(self, rid, rollback_id, manifest, pins, wanted, expected, before, cache, content):
-        if not apt.install(pins, self.run, cache=cache, no_download=True):
+        guard = apt.transaction_guard(cache, before, installs=expected)
+        if not apt.install(pins, self.run, cache=cache, no_download=True, guard=guard):
             return self._recover(rid, rollback_id, manifest, before, "install_failed")
         after = apt.state(self.run)
         if self._diff(before, after) != expected or not apt.audit_clean(self.run):
@@ -2703,7 +2807,8 @@ class Executor:
             try:
                 now = apt.state(self.run)
             except RuntimeError:
-                now = None  # Restore can still inspect the exact affected package set separately.
+                now = None
+                detail = "package_baseline_unreadable"
             if now is not None:
                 changes = self._diff(before, now)
                 outside = changes.keys() - manifest["before"].keys()
@@ -2795,19 +2900,26 @@ class Executor:
         root = self.dir / "snapshots" / manifest["rollback_id"]
         before = manifest["before"]
         current = apt.installed_versions(sorted(before), self.run)
+        baseline = apt.state(self.run)
         added = sorted(n for n, v in before.items() if v is None and current[n] is not None)
         ok = True
         if added:
             if set(apt.simulate_remove(added, self.run)) != set(added):
                 return False
-            ok = apt.remove(added, self.run) and ok
+            guard = apt.transaction_guard(root / "debs", baseline, removals=added)
+            if not apt.remove(added, self.run, cache=root / "debs", guard=guard):
+                return False
+            baseline = {name: version for name, version in baseline.items() if name not in added}
+            if apt.state(self.run) != baseline:
+                return False
         olds = sorted((n, item["version"]) for n, item in manifest["debs"].items())
         if olds:
             would, removals = apt.simulate_install(apt._pins(olds), self.run, cache=root / "debs", no_download=True,
                                                    allow_downgrades=True)
             if removals or would != {name: version for name, version in olds if current[name] != version}:
                 return False
-            ok = apt.install(olds, self.run, cache=root / "debs", no_download=True, allow_downgrades=True) and ok
+            guard = apt.transaction_guard(root / "debs", baseline, installs=would)
+            ok = apt.install(olds, self.run, cache=root / "debs", no_download=True, allow_downgrades=True, guard=guard) and ok
         for path, item in manifest["files"].items():
             target = self.file_root / path.lstrip("/")
             try:

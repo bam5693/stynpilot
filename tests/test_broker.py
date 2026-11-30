@@ -493,15 +493,15 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(self.executor.runs.status(request_id(payload)[0])["state"], "failed")
 
     # --- ChatGPT round 3: failures AFTER packages changed must recover or leave a durable record ---------
-    def test_failure_to_verify_state_after_install_is_recovered_automatically(self):
+    def test_failure_to_verify_state_after_install_holds_recovery(self):
         payload = self.plan()
         self.machine.fail_state_while_installed = "htop"           # dpkg listing breaks once htop is in
         result = self.install(payload)
-        self.assertEqual((result["ok"], result["restored_from_backup"], result["changed_anything"]), (False, True, False))
+        self.assertEqual((result["ok"], result["restored_from_backup"], result["changed_anything"]), (False, False, True))
         self.assertTrue(result["stopped"].startswith("post_change_failure_"))
-        self.assertEqual(self.machine.installed, {"bash": "5.2"})
-        self.assertEqual(self.executor.needs_attention(), [])
-        self.assertEqual(self.executor.runs.status(request_id(payload)[0])["state"], "failed")
+        self.assertIn("htop", self.machine.installed)
+        self.assertTrue(self.executor.needs_attention())
+        self.assertEqual(self.executor.runs.status(request_id(payload)[0])["state"], "needs_owner_intervention")
 
     def test_manifest_write_failure_after_install_is_recovered_automatically(self):
         payload = self.plan()

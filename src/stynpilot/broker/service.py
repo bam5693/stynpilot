@@ -112,11 +112,11 @@ class BrokerService:
         self._transport = None
         self._lab_boot_pending = False
 
-    def handle(self, message):
+    def handle(self, message, *, confirm=None):
         from .. import root_restore, statelock
         state = getattr(self.executor, "dir", None)
         if state is None:
-            return self._handle(message)
+            return self._handle(message, confirm=confirm)
         msg = message if isinstance(message, dict) else {}
         payload = msg.get("payload")
         approving = isinstance(payload, dict) and (
@@ -141,11 +141,11 @@ class BrokerService:
                     runner = msg.get("op") == "runner" and msg.get("call") == "status"
                     if not read and not runner:
                         return {"ok": False, "error": "root_restore_in_progress"}
-                return self._handle(message)
+                return self._handle(message, confirm=confirm)
         except statelock.Busy as error:
             return {"ok": False, "error": error.code}
 
-    def _handle(self, message):
+    def _handle(self, message, *, confirm=None):
         op = message.get("op") if isinstance(message, dict) else None
         try:
             if op == "status":
@@ -155,7 +155,9 @@ class BrokerService:
                 return {"ok": True, "status": self.executor.status(rid)}
             if op == "challenge":
                 payload = message.get("payload")
-                if isinstance(payload, dict) and payload.get("kind") == "runner" and payload.get("action") == "software_profile":
+                if isinstance(payload, dict) and payload.get("kind") == "runner" and (
+                        payload.get("action") == "software_profile"
+                        or payload.get("action") == "software_publisher" and payload.get("mode") == "revoke"):
                     return {"ok": True, "challenge": self.executor.challenge(payload, message.get("decision"))}
                 if not self._busy.acquire(blocking=False):
                     return {"ok": False, "error": "busy"}          # no new decisions while a change is running
@@ -207,11 +209,14 @@ class BrokerService:
                         "vault_drill": lambda: vault.drill(manual=True)}[op]
                 return {"ok": True, "result": call()}
             if op == "runner":
-                if message.get("call") == "software_install_routine":
+                if message.get("call") in ("software_install_routine", "software_artifact_change"):
+                    if confirm is None:
+                        return {"ok": False, "error": "software_dispatch_confirmation_required"}
                     if not self._busy.acquire(blocking=False):
                         return {"ok": False, "error": "busy"}
                     try:
-                        return {"ok": True, "result": self.executor.runner_call(message["call"], message.get("args"))}
+                        return {"ok": True, "result": self.executor.runner_call(message["call"], message.get("args"),
+                                                                                confirm=confirm)}
                     finally:
                         self._busy.release()
                 if self._lab_boot_pending and message.get("call") in ("lab_start", "lab_prepare", "archive_capture_start"):
@@ -238,7 +243,9 @@ class BrokerService:
                 return {"ok": True, "result": result}
             if op in ("install", "rollback", "upgrade", "release", "deny", "runner_admin", "passkey_admin", "backup_admin"):
                 payload = message.get("payload")
-                if op in ("runner_admin", "deny") and isinstance(payload, dict) and payload.get("kind") == "runner" and payload.get("action") == "software_profile":
+                if (op in ("runner_admin", "deny") and isinstance(payload, dict) and payload.get("kind") == "runner"
+                        and (payload.get("action") == "software_profile"
+                             or payload.get("action") == "software_publisher" and payload.get("mode") == "revoke")):
                     method = self.executor.runner_admin if op == "runner_admin" else self.executor.deny
                     return {"ok": True, "result": method(payload, message.get("proof"), message.get("challenge"))}
                 if not self._busy.acquire(blocking=False):
@@ -324,7 +331,23 @@ class BrokerService:
                 except (ValueError, UnicodeError):
                     reply = {"ok": False, "error": "invalid_message"}
                 else:
-                    reply = self.handle(message)
+                    def confirm():
+                        nonce = secrets.token_hex(32)
+                        conn.settimeout(READ_TIMEOUT)
+                        try:
+                            conn.sendall(json.dumps({"software_dispatch": nonce}).encode() + b"\n")
+                            answer = json.loads(_read_line(conn))
+                            if (type(answer) is not dict or set(answer) != {"software_dispatch", "authority"}
+                                    or answer["software_dispatch"] != nonce
+                                    or type(answer["authority"]) is not str or not _HEX64.fullmatch(answer["authority"])):
+                                raise ExecutionDenied("software_dispatch_confirmation_required")
+                            return answer["authority"]
+                        except (OSError, ValueError):
+                            raise ExecutionDenied("software_dispatch_confirmation_required") from None
+                        finally:
+                            conn.settimeout(None)
+
+                    reply = self.handle(message, confirm=confirm)
             except ValueError as error:
                 reply = {"ok": False, "error": str(error)}
             conn.sendall(json.dumps(reply, sort_keys=True).encode() + b"\n")
@@ -434,7 +457,7 @@ class BrokerLedger:
                 "request_id": reply["request_id"], "snapshot_id": reply["snapshot_id"]}
 
 
-def call(socket_path, message, timeout=1800):
+def call(socket_path, message, timeout=1800, *, confirm=None):
     """Client side, used by the owner's StyNpilot service."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(timeout)
@@ -450,7 +473,15 @@ def call(socket_path, message, timeout=1800):
             if not hmac.compare_digest(_read_line(conn), _transport_proof(key, nonce)):
                 raise PermissionError("installer transport authentication failed")
         conn.sendall(json.dumps(message).encode() + b"\n")
-        return json.loads(_read_line(conn).decode("utf-8"))
+        reply = json.loads(_read_line(conn).decode("utf-8"))
+        if type(reply) is dict and set(reply) == {"software_dispatch"} and confirm is not None:
+            nonce = reply["software_dispatch"]
+            if type(nonce) is not str or not _HEX64.fullmatch(nonce):
+                raise ValueError("invalid installer dispatch challenge")
+            authority = confirm()
+            conn.sendall(json.dumps({"software_dispatch": nonce, "authority": authority}).encode() + b"\n")
+            reply = json.loads(_read_line(conn).decode("utf-8"))
+        return reply
 
 
 class BrokerRefused(Exception):
@@ -531,6 +562,22 @@ class BrokerClient:
         """GREEN runner operations on the owner-only socket (no approval): status, self-test, run, jobs, output, cancel."""
         timeout = {"inference_validate": 5, "software_install_routine": 300}.get(call, 45 if call in LAB_CALLS else 120)
         return self._ask({"op": "runner", "call": call, "args": args or {}}, timeout)["result"]
+
+    def install_routine(self, client, packages, *, confirm):
+        return self._delegated("software_install_routine", {"client": client, "packages": packages}, confirm)
+
+    def change_artifact(self, client, arguments, *, confirm):
+        return self._delegated("software_artifact_change", {**arguments, "client": client}, confirm)
+
+    def _delegated(self, operation, arguments, confirm):
+        try:
+            reply = call(self.socket_path, {"op": "runner", "call": operation, "args": arguments},
+                         timeout=1900, confirm=confirm)
+        except (OSError, ValueError):
+            raise BrokerRefused("installer_unavailable") from None
+        if not reply.get("ok"):
+            raise BrokerRefused(reply.get("error", "installer_refused"))
+        return reply["result"]
 
     def passkey_admin(self, payload, proof, challenge):
         return self._ask({"op": "passkey_admin", "payload": payload, "proof": proof, "challenge": challenge}, 60)["result"]

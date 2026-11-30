@@ -149,6 +149,37 @@ class RoutineSoftwareInstall(EmptyInput):
     packages: list[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9+.-]{0,127}$")]] = Field(min_length=1, max_length=3)
 
 
+class SoftwarePublisherRequest(EmptyInput):
+    publisher: str = Field(pattern=r"^[a-z][a-z0-9-]{0,47}$")
+    mode: Literal["grant", "revoke"]
+    host: str = Field(default="", max_length=253)
+    prefix: str = Field(default="", max_length=512)
+    key: str = Field(default="", max_length=64)
+    formats: list[Literal["appimage", "linux-binary", "gguf"]] = Field(default_factory=list, max_length=3)
+    days: int = Field(default=0, ge=0, le=30)
+
+
+class SoftwareArtifactName(EmptyInput):
+    publisher: str = Field(pattern=r"^[a-z][a-z0-9-]{0,47}$")
+    name: str = Field(pattern=r"^[a-z][a-z0-9-]{0,47}$")
+
+
+class SoftwareManifest(SoftwareArtifactName):
+    version: str = Field(min_length=1, max_length=64)
+    sequence: StrictInt = Field(ge=1, lt=2**53)
+    format: Literal["appimage", "linux-binary", "gguf"]
+    arch: Literal["x86_64", "aarch64", "any"]
+    url: str = Field(min_length=10, max_length=2048)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    size: StrictInt = Field(ge=1, le=4 << 30)
+
+
+class SoftwareArtifactChange(SoftwareArtifactName):
+    mode: Literal["install", "remove", "rollback"]
+    manifest: SoftwareManifest | None = None
+    signature: str | None = Field(default=None, pattern=r"^[a-f0-9]{128}$")
+
+
 class ArchiveCaptureInput(EmptyInput):
     repository: str = Field(pattern=r"^[a-z][a-z0-9-]{0,47}$", min_length=1, max_length=48)
     refs: dict[Annotated[str, Field(max_length=1024)], Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]] = Field(

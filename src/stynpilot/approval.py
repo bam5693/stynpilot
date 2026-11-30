@@ -111,6 +111,8 @@ class ApprovalFlow:
             raise ApprovalError("summary_altered_in_transit")
         if native_review and approve.get("native_packages") != deny.get("native_packages"):
             raise ApprovalError("summary_altered_in_transit")
+        if approve.get("elevated") != deny.get("elevated"):
+            raise ApprovalError("summary_altered_in_transit")
         view, csrf = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         adds = payload.get("kind") == "passkey" and payload.get("action") in ("enroll", "activate")
         passkey = None if adds or native_review else self._passkey_options(approve, deny)
@@ -138,6 +140,10 @@ class ApprovalFlow:
             required = "tool_install_requires_passkey"
         if payload.get("action") == "software_profile":
             required = "software_profile_requires_passkey"
+        if payload.get("action") == "software_publisher":
+            required = "software_publisher_requires_passkey"
+        if approve.get("elevated"):
+            required = "elevated_install_requires_passkey"
         if payload.get("action") == "mirror_destination":
             required = "repository_credential_requires_passkey"
         if payload.get("action") in ("local_ai_contain", "local_ai_contain_rollback"):

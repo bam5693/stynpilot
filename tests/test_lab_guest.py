@@ -48,6 +48,13 @@ class ReceiveAndFetchUnitTests(unittest.TestCase):
         self.folder = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(self.folder, True))
 
+    def test_guest_executor_does_not_require_offline_python_test_tools(self):
+        (self.folder / "cgroup.controllers").touch()
+        backend = lab.SystemdLab(cgroups=self.folder)
+        with patch.object(lab.os, "access", side_effect=lambda path, mode: path.startswith("/usr/bin/system")):
+            self.assertTrue(backend.guest_ready())
+            self.assertFalse(backend.ready())
+
     def test_exactly_the_three_fixed_files(self):
         lab_guest.receive(stream(GOOD), self.folder)
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), sorted(n for n, _, _ in GOOD))

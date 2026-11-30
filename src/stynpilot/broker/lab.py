@@ -53,8 +53,10 @@ class SystemdLab:
         self.unit_name = unit_name
 
     def ready(self):
-        return (all(os.access(path, os.X_OK) for path in
-                    ("/usr/bin/bwrap", "/usr/bin/pytest", "/usr/bin/systemd-run", "/usr/bin/systemctl"))
+        return self.guest_ready() and all(os.access(path, os.X_OK) for path in ("/usr/bin/bwrap", "/usr/bin/pytest"))
+
+    def guest_ready(self):
+        return (all(os.access(path, os.X_OK) for path in ("/usr/bin/systemd-run", "/usr/bin/systemctl"))
                 and (self.cgroups / "cgroup.controllers").is_file())
 
     def start(self, row, folder):
@@ -167,7 +169,10 @@ class LabJobs:
         self._scope(client)
         if self.guest is None:
             return {"launch_ready": False, "reason": "lab_guest_unavailable"}
-        return self.guest.status()
+        status = self.guest.status()
+        if status["launch_ready"] and not self.backend.guest_ready():
+            status.update(launch_ready=False, next="check systemd and cgroup v2")
+        return status
 
     def guest_confinement_passed(self):
         """A clean, quiescent KVM run must match the exact confinement code in this installation."""
@@ -256,7 +261,7 @@ class LabJobs:
                 image = self.guest.image()               # re-hashed against its verified record now
             except GuestError as error:
                 raise LabError(error.code) from None
-        if not self.backend.ready():
+        if not (self.backend.guest_ready() if guest else self.backend.ready()):
             raise LabError("lab_executor_unavailable")
         self.reconcile()
         if managed_activity.held(self.state):

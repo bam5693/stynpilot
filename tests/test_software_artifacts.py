@@ -10,6 +10,7 @@ import unittest
 from stynpilot.broker.executor import Runs
 from stynpilot.broker.software_artifacts import Library, ProfileError
 from stynpilot.broker.software_profiles import Profiles
+from stynpilot.broker.software_bundles import _checked_links
 
 
 class PortableSoftwareTests(unittest.TestCase):
@@ -118,3 +119,15 @@ class PortableSoftwareTests(unittest.TestCase):
         entry.chmod(0o644)
         with self.assertRaisesRegex(ProfileError, "bundle_digest_mismatch"):
             self.library.status("synthetic", "model")
+
+    def test_link_graph_checks_all_ancestors_before_assembly(self):
+        files = {"bin/tool"}
+        with self.assertRaisesRegex(ProfileError, "link_unsafe"):
+            _checked_links(files | {"bin/alias", "bin/alias/child"}, files,
+                           {"bin/alias": "tool", "bin/alias/child": "../tool"})
+        with self.assertRaisesRegex(ProfileError, "link_unsafe"):
+            _checked_links(files | {"bin/alias", "bin/other"}, files,
+                           {"bin/alias": "tool", "bin/other": "alias/../tool"})
+        self.assertEqual(_checked_links(files | {"bin/alias", "lib/shared"}, files,
+                                       {"bin/alias": "tool", "lib/shared": "../bin/alias"}),
+                         {"bin", "lib"})

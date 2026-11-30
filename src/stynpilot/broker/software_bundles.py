@@ -1,6 +1,7 @@
 """Extract a signed portable Linux bundle as immutable data."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import posixpath
 import re
 import stat
 import tarfile
+import time
 
 from .software_profiles import ProfileError
 
@@ -29,6 +31,53 @@ class BundleMember(tarfile.TarInfo):
         return super()._proc_member(archive)
 
 
+class BoundedStream:
+    def __init__(self, stream, cap):
+        self.stream, self.left = stream, cap
+        self.deadline = time.monotonic() + 180
+
+    def read(self, size):
+        if time.monotonic() > self.deadline:
+            raise ProfileError("software_bundle_extraction_timed_out")
+        data = self.stream.read(min(size, self.left + 1))
+        self.left -= len(data)
+        if self.left < 0:
+            raise ProfileError("software_bundle_invalid_or_too_large")
+        return data
+
+
+def _checked_links(entries, files, links):
+    """Resolve against a complete directory and link graph before publishing any physical link."""
+    parents = {parent.as_posix() for name in entries for parent in Path(name).parents if parent.as_posix() != "."}
+    directories = (entries - files - links.keys()) | parents
+    if directories.intersection(files | links.keys()):
+        raise ProfileError("software_bundle_link_unsafe")
+    destinations = {}
+    for name, text in links.items():
+        steps = Path(name).parts[:-1]
+        fragments = text.split("/")
+        for index, fragment in enumerate(fragments):
+            if fragment == "..":
+                if not steps:
+                    raise ProfileError("software_bundle_link_unsafe")
+                steps = steps[:-1]
+            elif fragment != ".":
+                steps += (fragment,)
+            if index < len(fragments) - 1 and steps and "/".join(steps) not in directories:
+                raise ProfileError("software_bundle_link_unsafe")
+        destinations[name] = "/".join(steps)
+    for name in links:
+        followed = set()
+        while name in destinations:
+            if name in followed:
+                raise ProfileError("software_bundle_link_unsafe")
+            followed.add(name)
+            name = destinations[name]
+        if name not in files:
+            raise ProfileError("software_bundle_link_unsafe")
+    return directories
+
+
 def unpack(archive, directory, entrypoint, *, usable_bytes):
     """Keep expansion confined to a private staging directory. Symlinks are assembled last."""
     files, links, seen = set(), {}, set()
@@ -36,20 +85,25 @@ def unpack(archive, directory, entrypoint, *, usable_bytes):
     try:
         with archive.open("rb") as stream:
             signature = stream.read(4)
-        encoding = "r|zst" if signature == b"\x28\xb5\x2f\xfd" else "r|gz"
-        with tarfile.open(archive, encoding, tarinfo=BundleMember) as tar:
-            for member in tar:
+        decode = gzip.open
+        if signature == b"\x28\xb5\x2f\xfd":
+            try:
+                from compression.zstd import open as decode
+            except ImportError:
+                raise ProfileError("software_bundle_zstd_unavailable") from None
+        with decode(archive, "rb") as stream, tarfile.open(
+                fileobj=BoundedStream(stream, usable_bytes + (8 << 20)), mode="r|", tarinfo=BundleMember) as tar:
+            for index, member in enumerate(tar, start=1):
+                if index > MAX_ENTRIES or not 0 <= member.size <= usable_bytes or (not member.isfile() and member.size):
+                    raise ProfileError("software_bundle_invalid_or_too_large")
                 name = member.name.removeprefix("./").rstrip("/")
                 if name in ("", ".") and member.isdir():
                     continue
-                if (not relative(name) or name in seen or len(seen) >= MAX_ENTRIES
-                        or not 0 <= member.size <= usable_bytes):
+                if not relative(name) or name in seen:
                     raise ProfileError("software_bundle_invalid_or_too_large")
                 seen.add(name)
                 target = directory / name
                 if member.isdir():
-                    if member.size:
-                        raise ProfileError("software_bundle_invalid_or_too_large")
                     target.mkdir(parents=True, exist_ok=True)
                 elif member.issym():
                     link = member.linkname
@@ -69,14 +123,11 @@ def unpack(archive, directory, entrypoint, *, usable_bytes):
                         os.fsync(out.fileno())
                     target.chmod(0o555 if member.mode & 0o111 else 0o444)
                     files.add(name)
+        for parent in sorted(_checked_links(seen, files, links)):
+            (directory / parent).mkdir(parents=True, exist_ok=True)
         for name, link in links.items():
             target = directory / name
-            target.parent.mkdir(parents=True, exist_ok=True)
             target.symlink_to(link)
-        for name in links:
-            target = (directory / name).resolve(strict=True)
-            if not target.is_relative_to(directory) or target.relative_to(directory).as_posix() not in files:
-                raise ProfileError("software_bundle_link_unsafe")
         if entrypoint not in files or not (directory / entrypoint).stat().st_mode & 0o111:
             raise ProfileError("software_bundle_entrypoint_missing")
         for parent, _, _ in os.walk(directory, followlinks=False):

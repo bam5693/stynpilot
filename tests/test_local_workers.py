@@ -521,3 +521,30 @@ class SystemdStoppedTests(unittest.TestCase):
         self.assertFalse(self.check("", code=4))
         with patch.object(jobs_mod.subprocess, "run", side_effect=OSError):
             self.assertFalse(jobs_mod.SystemdBackend().stopped("a" * 32))
+
+
+class Dev48RoleGuidanceTests(DispatcherCase):
+    def test_the_role_changes_the_instructions_never_the_writable_paths(self):
+        from stynpilot.server.local_workers import ROLE_GUIDANCE
+        self.delegate(claims=("path:reports/security.md",), title="Review the parser", role="security-review")
+        self.dispatcher.tick()
+        job = self.fx.started[0]
+        text = self.fx.files[("app", job["task_file"])]
+        self.assertIn(ROLE_GUIDANCE["security-review"], text)
+        self.assertIn("ONLY these paths", text)
+        self.assertEqual(job["writable"], ["reports/security.md"])
+
+
+class Dev48HostMemoryTests(unittest.TestCase):
+    def test_memory_admission_needs_well_formed_available_memory(self):
+        from stynpilot.server.local_workers import MIN_AVAILABLE_BYTES, host_memory_ok, read_host_memory_ok
+        kb = MIN_AVAILABLE_BYTES // 1024
+        self.assertTrue(host_memory_ok("MemTotal: 16000000 kB\nMemAvailable: %d kB\n" % kb))
+        self.assertFalse(host_memory_ok("MemTotal: 16000000 kB\nMemAvailable: %d kB\n" % (kb - 1)))
+        for bad in ("", "MemFree: 99999999 kB", "MemAvailable: lots kB", "MemAvailable: 9999999 MB", None, b"x"):
+            self.assertFalse(host_memory_ok(bad), bad)
+        self.assertFalse(read_host_memory_ok("/nonexistent/meminfo"))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        Path(tmp, "m").write_text("MemAvailable: %d kB\n" % (kb * 2))
+        self.assertTrue(read_host_memory_ok(os.path.join(tmp, "m")))

@@ -4,11 +4,14 @@ Simulated only: temporary SQLite files and a controlled clock. No ChatGPT, Claud
 Most tests are carried over unchanged from the GitLab prototype; ReviewTests are new.
 """
 import json
+import os
+import shutil
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from stynpilot import board as cc
 from stynpilot.board import Board, Denied
@@ -508,9 +511,9 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(set(self.server.tools), set(cc.TOOLS))
         for name in self.server.tools:
             self.assertFalse(FORBIDDEN & set(name.split("_")), name)
-        for name in ("commander_task_list", "commander_task_summary"):
+        for name in ("commander_task_list", "commander_task_summary", "commander_note_read"):
             self.assertTrue(self.server.annotations[name]["readOnlyHint"])
-        for name in set(cc.TOOLS) - {"commander_task_list", "commander_task_summary"}:
+        for name in set(cc.TOOLS) - {"commander_task_list", "commander_task_summary", "commander_note_read"}:
             note = self.server.annotations[name]
             self.assertFalse(note["readOnlyHint"] or note["destructiveHint"] or note["openWorldHint"], name)
 
@@ -602,3 +605,138 @@ class ToolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Dev48RoleTests(unittest.TestCase):
+    """Dev48: work tasks carry a role (code, debug, test, security-review); older boards are migrated in place."""
+
+    def setUp(self):
+        import sqlite3
+        self.sqlite3 = sqlite3
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.chmod(self.tmp, 0o700)
+
+    def enroll(self, board):
+        board.enroll_assistant("chatgpt-client", "chatgpt", "chatgpt", ["app"], can_assign=True)
+        board.enroll_assistant("claude-client", "claude", "claude", ["app"])
+
+    def test_roles_are_validated_stored_and_shown(self):
+        board = Board(self.tmp / "b.sqlite3")
+        self.enroll(board)
+        plain = board.create("chatgpt-client", "app", "Plain task", claims=["path:a.py"])
+        self.assertEqual(plain["role"], "code")
+        for role in ("debug", "test", "security-review"):
+            task = board.create("chatgpt-client", "app", "Task " + role, assignee="claude-client",
+                                claims=["path:%s.py" % role], role=role)
+            self.assertEqual(task["role"], role)
+        with self.assertRaises(Denied) as bad:
+            board.create("chatgpt-client", "app", "Bad", claims=["path:x.py"], role="root")
+        self.assertEqual(bad.exception.code, "bad_role")
+
+    def test_an_existing_board_without_roles_is_migrated_and_keeps_its_tasks(self):
+        path = self.tmp / "old.sqlite3"
+        board = Board(path)
+        self.enroll(board)
+        old = board.create("chatgpt-client", "app", "Made before Dev48", claims=["path:old.py"])
+        db = self.sqlite3.connect(path)          # simulate the pre-Dev48 table: no role column
+        ddl = cc.SCHEMA[cc.SCHEMA.index("CREATE TABLE IF NOT EXISTS tasks("):].split(";")[0]
+        ddl = ddl.replace(", role TEXT NOT NULL DEFAULT 'code')", ")").replace("IF NOT EXISTS tasks(", "tasks(")
+        self.assertNotIn("role", ddl)
+        cols = ",".join(c for c in [r[1] for r in db.execute("PRAGMA table_info(tasks)")] if c != "role")
+        db.executescript("ALTER TABLE tasks RENAME TO t_old; %s; INSERT INTO tasks SELECT %s FROM t_old; DROP TABLE t_old;"
+                         % (ddl, cols))
+        db.close()
+        again = Board(path)
+        tasks = again.list_tasks("chatgpt-client", "app", include_finished=True)
+        self.assertEqual([(t["task_id"], t["role"]) for t in tasks], [(old["task_id"], "code")])
+        self.assertEqual(again.create("chatgpt-client", "app", "After", claims=["path:new.py"], role="test")["role"], "test")
+
+
+class Dev48NoteTests(unittest.TestCase):
+    """Dev48: shared persistent project notes (memory and handoffs between assistants)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.chmod(self.tmp, 0o700)
+        self.board = Board(self.tmp / "b.sqlite3")
+        self.board.enroll_assistant("chatgpt-client", "chatgpt", "chatgpt", ["app"], can_assign=True)
+        self.board.enroll_assistant("claude-client", "claude", "claude", ["app", "other"])
+
+    def test_notes_are_shared_persistent_and_project_scoped(self):
+        self.board.note_put("claude-client", "app", "handoff", "Roles done; next: review chain.\nSee DEV48_HANDOFF.md")
+        again = Board(self.tmp / "b.sqlite3")                                # survives a restart
+        note = again.notes("chatgpt-client", "app", "handoff")
+        self.assertEqual((note["text"], note["author"], note["untrusted_text"]),
+                         ("Roles done; next: review chain.\nSee DEV48_HANDOFF.md", "claude", True))
+        self.assertEqual([n["key"] for n in again.notes("chatgpt-client", "app")["notes"]], ["handoff"])
+        with self.assertRaises(Denied) as no:
+            again.notes("chatgpt-client", "other")
+        self.assertEqual(no.exception.code, "project_not_authorized")
+        again.note_put("chatgpt-client", "app", "handoff", "")
+        with self.assertRaises(Denied) as gone:
+            again.notes("claude-client", "app", "handoff")
+        self.assertEqual(gone.exception.code, "note_not_found")
+
+    def test_keys_sizes_and_counts_are_bounded(self):
+        for bad in ("Handoff", "../x", "", "a" * 49, 7):
+            with self.assertRaises(Denied, msg=bad) as e:
+                self.board.note_put("claude-client", "app", bad, "x")
+            self.assertEqual(e.exception.code, "bad_note_key")
+        with self.assertRaises(Denied):
+            self.board.note_put("claude-client", "app", "big", "x" * 4001)
+        from stynpilot import board as board_mod
+        with patch.object(board_mod, "MAX_NOTES", 2):
+            self.board.note_put("claude-client", "app", "a", "1")
+            self.board.note_put("claude-client", "app", "b", "2")
+            self.board.note_put("claude-client", "app", "a", "updated")      # updating an existing key is fine
+            with self.assertRaises(Denied) as full:
+                self.board.note_put("claude-client", "app", "c", "3")
+            self.assertEqual(full.exception.code, "too_many_notes")
+
+
+class Dev48RoutingTests(unittest.TestCase):
+    """Dev48: assignee='auto' delegates to the local worker or the least-loaded other assistant, never the creator."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.chmod(self.tmp, 0o700)
+        self.board = Board(self.tmp / "b.sqlite3")
+        self.board.enroll_assistant("chatgpt-client", "chatgpt", "chatgpt", ["app"], can_assign=True)
+        self.board.enroll_assistant("claude-client", "claude", "claude", ["app"])
+        self.board.enroll_assistant("codex-client", "codex", "codex", ["app"])
+        self.board.enroll_assistant("stynpilot-local-coder", "local-coder", "local", ["app"])
+
+    def auto(self, title, claims=("path:src/a.py",), who="chatgpt-client"):
+        return self.board.create(who, "app", title, assignee="auto", claims=list(claims))
+
+    def test_local_worker_first_for_bounded_tasks_when_it_can_start(self):
+        self.board.local_ready = lambda: True
+        task = self.auto("Fix parser")
+        self.assertEqual((task["assignee"], task["routed"]), ("local-coder", "local_worker_ready"))
+        other = self.auto("Update branch", claims=("branch:feature-x",))          # not path-only: a cloud assistant
+        self.assertEqual((other["assignee"], other["routed"]), ("claude", "least_loaded_assistant"))
+
+    def test_least_loaded_cloud_assistant_when_local_is_not_ready_or_unknown(self):
+        for ready in (None, lambda: False, lambda: 1 / 0):
+            self.board.local_ready = ready
+            names = [self.auto("Task %s %d" % (id(ready), i), claims=("path:f%d_%s.py" % (i, id(ready)),))["assignee"]
+                     for i in range(2)]
+            self.assertNotIn("local-coder", names)
+            self.assertNotIn("chatgpt", names)                                     # never the creator
+        counts = {}
+        for t in self.board.list_tasks("chatgpt-client", "app"):
+            counts[t["assignee"]] = counts.get(t["assignee"], 0) + 1
+        self.assertEqual(counts, {"claude": 3, "codex": 3})                        # spread evenly
+
+    def test_only_assigners_route_and_an_empty_pool_is_refused(self):
+        with self.assertRaises(Denied) as e:
+            self.auto("Not mine", who="claude-client")
+        self.assertEqual(e.exception.code, "not_allowed_to_assign")
+        for cid in ("claude-client", "codex-client", "stynpilot-local-coder"):
+            self.board.revoke_assistant(cid)
+        with self.assertRaises(Denied) as none:
+            self.auto("Nobody")
+        self.assertEqual(none.exception.code, "no_assistant_available")

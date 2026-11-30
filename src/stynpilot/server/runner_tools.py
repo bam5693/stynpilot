@@ -1770,7 +1770,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     capabilities.register(server, operations=operations, run=run, bearer=bearer, router=router)
 
     if task_board is not None and local_worker:
-        from .local_workers import TASK_DIR, Dispatcher
+        from .local_workers import TASK_DIR, Dispatcher, read_host_memory_ok
 
         def visible(client, name):
             return name in [w["name"] for w in broker.runner("workspaces", {"client": client})["workspaces"]]
@@ -1781,7 +1781,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return rel
 
         def can_start():
-            if coding_lock.locked():
+            if coding_lock.locked() or not read_host_memory_ok():
                 return False
             ready = readiness_probe()
             return ready.get("resource_checks_passed") is True and ready.get("model_pin_verified") is True
@@ -1792,6 +1792,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.runner("job_output", {"job_id": jid, "offset": start, "limit": 2000,
                                                 "client": client}).get("text", "")
 
+        task_board.local_ready = can_start                         # Dev48: automatic routing may pick the local worker
         dispatcher = Dispatcher(
             task_board, can_start=can_start, coding_job=coding_job,
             job_cancel=lambda jid, client: broker.runner("coding_job_settle", {"job_id": jid}),

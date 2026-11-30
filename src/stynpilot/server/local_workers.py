@@ -36,9 +36,47 @@ from .. import board as board_mod
 LOCAL_CODER = "stynpilot-local-coder"
 LOCAL_NAME = "local-coder"
 TASK_DIR = "stynpilot-tasks"
+# Dev48 worker roles: fixed guidance for the local worker. Instructions only; the job's authority (claimed paths writable,
+# everything else read-only, no network, no shell beyond the sandbox) is the same for every role.
+ROLE_GUIDANCE = {
+    "code": "Role: coder. Make the requested change in the claimed paths and keep existing behaviour and tests working.",
+    "debug": ("Role: debugger. Find the cause of the described failure first, explain it briefly at the top of your "
+              "change, then make the smallest fix in the claimed paths. Add a regression test if a test path is claimed."),
+    "test": ("Role: tester. Write or extend automated tests in the claimed paths for the described behaviour, including "
+             "failure and edge cases. Do not change application code outside the claimed paths."),
+    "security-review": ("Role: security reviewer. Read the code relevant to the description and write findings to the "
+                        "claimed report path only, each labelled BLOCKER, SHOULD-FIX or NICE-TO-HAVE with file, line and a "
+                        "concrete fix. Do not change any other file."),
+}
 PROGRESS_EVERY = 60
 EXPECTED_SECONDS = 1800
 _LOG = logging.getLogger("stynpilot.local_workers")
+
+
+# Dev48 resource admission for a 16 GB, CPU-only host (Ryzen 7900X, no GPU): the model runner is already resident and
+# capped by its own unit (MemoryMax 9G); a coding job may use up to 2 GiB more. A task is claimed only while the host
+# still has that much plus a 2 GiB reserve for the desktop. Below it the dispatcher simply waits (nothing is claimed,
+# no retry is spent); unreadable memory information also waits (fail closed).
+MIN_AVAILABLE_BYTES = 4 * 1024 ** 3
+
+
+def host_memory_ok(meminfo_text, need=MIN_AVAILABLE_BYTES):
+    """True only when /proc/meminfo's MemAvailable is present, well-formed and at least ``need`` bytes."""
+    if type(meminfo_text) is not str:
+        return False
+    for line in meminfo_text.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "MemAvailable:" and parts[2] == "kB" and parts[1].isdigit():
+            return int(parts[1]) * 1024 >= need
+    return False
+
+
+def read_host_memory_ok(path="/proc/meminfo", need=MIN_AVAILABLE_BYTES):
+    try:
+        with open(path, encoding="ascii") as f:
+            return host_memory_ok(f.read(8192), need)
+    except (OSError, UnicodeError):
+        return False
 
 
 def _definite_refusal(error):
@@ -154,7 +192,8 @@ class Dispatcher:
         if not (self.board.active(creator) and self.client_active(creator)
                 and self.workspace_visible(creator, project)):
             return self._refuse(task, "creator_not_authorized_for_workspace")
-        lines = ["# " + task["title"], "", task.get("description") or "", ""]
+        lines = ["# " + task["title"], "", ROLE_GUIDANCE.get(task.get("role") or "code", ROLE_GUIDANCE["code"]), "",
+                 task.get("description") or "", ""]
         for item in task.get("instructions") or []:
             lines += ["Follow-up: " + item["text"], ""]
         lines += ["You may change ONLY these paths (everything else is read-only): " + ", ".join(sorted(paths)),

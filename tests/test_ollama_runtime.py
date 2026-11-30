@@ -58,7 +58,7 @@ class Manager:
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=os.path.expanduser("~"))
+        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(os.path.realpath(tmp.name))
         self.root = self.tmp / "store" / "ollama"
@@ -208,7 +208,7 @@ class ExecutorRuntimeTests(unittest.TestCase):
     def setUp(self):
         from stynpilot.broker.executor import Executor
         from stynpilot.broker.service import BrokerService
-        temp = tempfile.TemporaryDirectory(dir=os.path.expanduser("~"))
+        temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(temp.cleanup)
         self.root = Path(os.path.realpath(temp.name))
         self.state = self.root / "state"

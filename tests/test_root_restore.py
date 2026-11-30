@@ -356,6 +356,11 @@ class ApprovalBoundaryTests(unittest.TestCase):
     def enable_inference_fixture(self):
         from contextlib import nullcontext
         self.ex.inference_settlement_fence = nullcontext
+        # Synthetic broker fixture: the networkless runner masks /proc/sys.
+        # Native boot identity is tested separately in installed-runtime qualification.
+        boot = mock.patch("stynpilot.inference_settlement.boot_id", return_value="11111111-2222-3333-4444-555555555555")
+        boot.start()
+        self.addCleanup(boot.stop)
         self.ex.jobs.projects_dir = str(self.ex.dir / "projects")
         self.ex.jobs.version = "test"
         self.ex.jobs.selftest_state = lambda: {"ran": True, "ok": True, "version": "test"}

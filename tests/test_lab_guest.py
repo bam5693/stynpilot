@@ -132,6 +132,20 @@ class ReceiveAndFetchUnitTests(unittest.TestCase):
             else:
                 kernel.assert_not_called()
 
+    def test_network_gate_refuses_missing_optional_bpf_library(self):
+        unit = "stynpilot-lab-guest-fetch-" + "a" * 16
+        group = "/system.slice/" + unit + ".service"
+        address = "185.125.190.40/32"
+        props = (f"Id={unit}.service\nActiveState=active\nControlGroup={group}\n"
+                 f"IPAddressAllow={address}\nIPAddressDeny=::/0 0.0.0.0/0\n")
+        manager = Mock(return_value=SimpleNamespace(stdout=props, returncode=0))
+        for failure in (OSError("library unavailable"), AttributeError("symbol unavailable")):
+            proc = SimpleNamespace(poll=lambda: None, stdin=io.BytesIO())
+            with patch.object(fetch_lifecycle.ctypes, "CDLL", side_effect=failure) as load:
+                self.assertFalse(fetch_lifecycle.authorize_network(proc, unit, [address], manager))
+                load.assert_called_once_with("libbpf.so.1")
+            self.assertEqual(proc.stdin.getvalue(), b"")
+
     def test_worker_needs_proven_confinement_fixed_urls_and_full_bodies(self):
         self.assertEqual(lab_guest_fetch.main(out=io.BytesIO(), probe=lambda: False), 4)
         asked = []

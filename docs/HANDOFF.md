@@ -20,6 +20,8 @@ The elevated APT path records the digest of each reviewed hook file and requires
 
 ### Shared downloader on Ryzen
 
+`libbpf1` is an optional runtime prerequisite for the confined network fetch feature. It must be installed separately through the signed Ubuntu package review/owner approval path if absent. The core StyNpilot package retains the Dev43 base Depends list so the existing release authority can enforce its unchanged dependency policy. A missing library or symbol causes the packet-filter admission check to refuse before any worker receives network authorization; offline/core operations remain available. Do not relax the native filter or package-upgrade checks.
+
 The npm and Ubuntu image fetchers now wait for the installer to verify the exact transient unit, its address policy, and effective kernel ingress and egress filters. Only then can a blocked connection to a known live loopback listener count as a packet drop. The npm worker connects to pinned IPv4 registry addresses using hostname TLS without DNS, proxies, redirects or npm execution. It streams integrity-addressed content that the installer rehashes before publication.
 
 A networked disposable Ubuntu guest on Ryzen used the real systemd filters to publish an npm dependency plan, install and rehash the pinned OpenCode and browser bundles, and fetch and verify the Ubuntu 26.04 KVM image against the official signed manifest. A separate offline disposable guest exercised the native APT install and removal guard with signed Ubuntu package data. These checks leave the installed StyNpilot version and host package database unchanged. The remaining acceptance work includes testing offline npm installation, live host KVM provisioning, and exact packaged runtime qualification.

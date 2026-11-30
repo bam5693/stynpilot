@@ -16,11 +16,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 from stynpilot import __version__, debfile, dev_lab_source          # noqa: E402
 
+# Keep base upgrade dependencies stable. libbpf1 is an optional runtime
+# prerequisite for confined downloads, not for the core package. Without it
+# fetch_lifecycle.authorize_network fails closed before releasing the worker.
 DEPENDS = ["python3 (>= 3.11)", "python3-cryptography", "python3-jwt", "python3-starlette", "python3-uvicorn",
            "python3-httpx", "python3-pydantic", "python3-pydantic-settings", "python3-sse-starlette",
            "python3-httpx-sse", "python3-jsonschema", "python3-multipart", "python3-anyio",
-           "python3-typing-extensions", "python3-typing-inspection", "polkitd | policykit-1", "ca-certificates",
-           "libbpf1"]
+           "python3-typing-extensions", "python3-typing-inspection", "polkitd | policykit-1", "ca-certificates"]
 
 
 def deb_version():

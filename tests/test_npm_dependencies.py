@@ -231,7 +231,7 @@ class PlansTests(unittest.TestCase):
             job = plans.start("app", "assistant", self.files, False)
             self.assertEqual(self.wait(plans, job["job_id"])["state"], "failed")
             self.assertIsNone(plans.published(job["plan"]))
-            self.assertEqual([p.name for p in self.store.iterdir()], [])                    # scratch removed
+            self.assertEqual([p.name for p in self.store.iterdir()], [".fetch-lease"])      # scratch removed
 
     def test_refusals_before_fetch_disk_busy_and_unproven_stop(self):
         with self.assertRaisesRegex(npm_plans.PlanRefused, "npm_project_config_not_allowed"):

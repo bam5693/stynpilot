@@ -173,8 +173,6 @@ class GuestCache:
     # -- fetching --------------------------------------------------------------------------------------
     def start(self):
         with self.lock:
-            if self.held or (self.cache / fetch_lifecycle.RESERVATION).exists():
-                raise GuestError("lab_guest_fetch_held_unit_not_proven_stopped")
             if self.job and self.job["state"] == "running":
                 return dict(self.job)
             if not all(os.path.exists(self.tools[k]) for k in ("verifier", "keyring")):
@@ -182,24 +180,30 @@ class GuestCache:
             info = self.statvfs(self.cache.parent)
             if info.f_bavail * info.f_frsize < MIN_DISK:
                 raise GuestError("lab_guest_disk_headroom")
-            self.job = {"id": secrets.token_hex(8), "state": "running", "started": time.time(), "error": None}
+            self.cache.mkdir(mode=0o755, exist_ok=True)
+            os.chmod(self.cache, 0o755)
+            job_id = secrets.token_hex(8)
+            try:
+                reservation = fetch_lifecycle.reserve(self.cache, "stynpilot-lab-guest-fetch-" + job_id, self.run)
+            except OSError:
+                self.held = True
+                raise GuestError("lab_guest_fetch_held_unit_not_proven_stopped") from None
+            self.held = False
+            self.job = {"id": job_id, "state": "running", "started": time.time(), "error": None}
             job = self.job
-        threading.Thread(target=self._fetch, args=(job,), daemon=True, name="stynpilot-lab-guest-fetch").start()
+        threading.Thread(target=self._fetch, args=(job, reservation), daemon=True, name="stynpilot-lab-guest-fetch").start()
         return dict(job)
 
-    def _fetch(self, job):
+    def _fetch(self, job, reservation):
         unit = "stynpilot-lab-guest-fetch-" + job["id"]
-        self.cache.mkdir(mode=0o755, exist_ok=True)
-        os.chmod(self.cache, 0o755)
         scratch = self.cache / (".tmp-" + job["id"])
-        state, error, proc, canary, reservation = "failed", None, None, None, None
+        state, error, proc, canary = "failed", None, None, None
         try:
             scratch.mkdir(mode=0o700)
             canary = fetch_lifecycle.loopback_canary()
-            reservation = fetch_lifecycle.reserve(self.cache, unit)
             allowed = addresses(self.resolve)
             proc = self.popen(fetch_command(unit, allowed, canary.getsockname()[1]), stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(reservation.fd,))
             if not self.authorize(proc, unit, allowed, self.run):
                 raise GuestError("lab_guest_fetch_egress_not_restricted")
             proc.stdin.close()
@@ -211,8 +215,6 @@ class GuestCache:
             if not fetch_lifecycle.settle(proc, unit, self.run):
                 raise GuestError("lab_guest_fetch_unit_not_proven_stopped")
             proc = None
-            fetch_lifecycle.release(reservation)
-            reservation = None
             try:
                 self.verify(scratch / IMAGE)                   # gpgv over SHA256SUMS, then the image digest
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -230,6 +232,8 @@ class GuestCache:
                 os.rename(current, old)
             os.rename(scratch, current)                       # atomic publication
             shutil.rmtree(old, ignore_errors=True)
+            fetch_lifecycle.release(reservation)
+            reservation = None
             state = "done"
         except GuestError as failure:
             error = failure.code
@@ -242,6 +246,7 @@ class GuestCache:
                 if fetch_lifecycle.settle(proc, unit, self.run):
                     fetch_lifecycle.release(reservation)
                 else:
+                    reservation.abandon()
                     self.held = True
                     error = "lab_guest_fetch_unit_not_proven_stopped"
                     state = "failed"

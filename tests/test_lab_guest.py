@@ -55,6 +55,29 @@ class ReceiveAndFetchUnitTests(unittest.TestCase):
             self.assertTrue(backend.guest_ready())
             self.assertFalse(backend.ready())
 
+    def test_old_launcher_lease_and_manager_proof_gate_recovery(self):
+        old = "stynpilot-lab-guest-fetch-" + "a" * 16
+        new = "stynpilot-lab-guest-fetch-" + "b" * 16
+        no_manager = Mock(return_value=SimpleNamespace(returncode=1, stdout=""))
+        previous = fetch_lifecycle.reserve(self.folder, old, no_manager)
+        with subprocess.Popen(["/usr/bin/sleep", "5"], pass_fds=(previous.fd,)) as launcher:
+            previous.abandon()
+            with self.assertRaises(FileExistsError):
+                fetch_lifecycle.reserve(self.folder, new, no_manager)
+            no_manager.assert_not_called()
+            launcher.terminate()
+            launcher.wait(timeout=2)
+        with self.assertRaises(FileExistsError):
+            fetch_lifecycle.reserve(self.folder, new, no_manager)
+        self.assertIn(old, (self.folder / fetch_lifecycle.RESERVATION).read_text())
+        stopped = SimpleNamespace(returncode=0, stdout=f"Id={old}.service\nLoadState=not-found\n"
+                                                        "ActiveState=inactive\nJob=\nControlGroup=\n")
+        current = fetch_lifecycle.reserve(self.folder, new, Mock(return_value=stopped))
+        try:
+            self.assertIn(new, (self.folder / fetch_lifecycle.RESERVATION).read_text())
+        finally:
+            fetch_lifecycle.release(current)
+
     def test_exactly_the_three_fixed_files(self):
         lab_guest.receive(stream(GOOD), self.folder)
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), sorted(n for n, _, _ in GOOD))
@@ -209,7 +232,7 @@ class GuestCacheTests(unittest.TestCase):
         done, _ = self.fetch()
         self.assertEqual((done["state"], done["error"]), ("failed", "lab_guest_image_signature_or_digest_invalid"))
         self.assertIsNone(self.cache_obj.record())
-        self.assertEqual([p.name for p in self.cache.iterdir()], [])
+        self.assertEqual([p.name for p in self.cache.iterdir()], [".fetch-lease"])
 
     def test_unproven_stop_holds_further_fetches(self):
         self.cache_obj.run = lambda argv, **k: SimpleNamespace(stdout="active\n", returncode=0)

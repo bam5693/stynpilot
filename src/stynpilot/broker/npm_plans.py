@@ -191,8 +191,6 @@ class Plans:
         with self.lock:
             if self.active is not None:
                 raise PlanRefused("npm_fetch_busy")
-            if self.held or (self.store / fetch_lifecycle.RESERVATION).exists():
-                raise PlanRefused("npm_fetch_unit_not_proven_stopped")
             self.store.mkdir(mode=0o711, exist_ok=True)
             os.chmod(self.store, 0o711)
             free = self.statvfs(self.store)
@@ -201,9 +199,15 @@ class Plans:
             job = {"job_id": secrets.token_hex(16), "plan": pid, "workspace": workspace, "client": client,
                    "state": "running", "packages": len(integrities), "unit": "stynpilot-npm-fetch-" + secrets.token_hex(8),
                    "cancel": threading.Event()}
+            try:
+                reservation = fetch_lifecycle.reserve(self.store, job["unit"], self.run)
+            except OSError:
+                self.held = True
+                raise PlanRefused("npm_fetch_unit_not_proven_stopped") from None
+            self.held = False
             self.jobs[job["job_id"]] = job
             self.active = job["job_id"]
-        threading.Thread(target=self._fetch, args=(job, integrities), daemon=True, name="stynpilot-npm-fetch").start()
+        threading.Thread(target=self._fetch, args=(job, integrities, reservation), daemon=True, name="stynpilot-npm-fetch").start()
         return {"job_id": job["job_id"], "plan": pid, "state": "running", "packages": len(integrities)}
 
     def status(self, job_id, client):
@@ -223,16 +227,15 @@ class Plans:
             job["cancel"].set()
         return {"job_id": job_id, "cancel_requested": True}
 
-    def _fetch(self, job, integrities):
+    def _fetch(self, job, integrities, reservation):
         scratch = self.store / (".tmp-" + job["job_id"])
-        proc, reservation, canary, outcome = None, None, None, ("failed", "npm_fetch_failed")
+        proc, canary, outcome = None, None, ("failed", "npm_fetch_failed")
         try:
             scratch.mkdir(mode=0o700)
             canary = fetch_lifecycle.loopback_canary()
-            reservation = fetch_lifecycle.reserve(self.store, job["unit"])
             allowed = registry_addresses(self.resolve)
             proc = self.popen(command(job["unit"], allowed, canary.getsockname()[1]), stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(reservation.fd,))
             threading.Thread(target=self._watch, args=(job, proc, time.monotonic() + TIMEOUT + 30), daemon=True).start()
             _send_pins(proc, job["unit"], allowed, integrities, self.run, self.authorize)
             _checked_extract(proc, scratch)
@@ -242,8 +245,6 @@ class Plans:
             if not fetch_lifecycle.settle(proc, job["unit"], self.run):
                 raise PlanRefused("npm_fetch_unit_not_proven_stopped")
             proc = None
-            fetch_lifecycle.release(reservation)
-            reservation = None
             (scratch / "plan.json").write_text(json.dumps({"workspace": job["workspace"], "packages": len(integrities),
                                                            "created": time.time()}))
             for root, dirs, files in os.walk(scratch):
@@ -252,6 +253,8 @@ class Plans:
                 if job["cancel"].is_set():
                     raise PlanRefused("npm_fetch_cancelled")
                 os.rename(scratch, self.store / job["plan"])
+                fetch_lifecycle.release(reservation)
+                reservation = None
                 outcome = ("ready", None)
                 job["state"] = "ready"
             self._retain()
@@ -266,6 +269,7 @@ class Plans:
                 if fetch_lifecycle.settle(proc, job["unit"], self.run):
                     fetch_lifecycle.release(reservation)
                 else:
+                    reservation.abandon()
                     self.held = True
                     outcome = ("failed", "npm_fetch_unit_not_proven_stopped")
             shutil.rmtree(scratch, ignore_errors=True)
@@ -297,19 +301,20 @@ def fetch_verified(integrities, scratch, *, popen=subprocess.Popen, run=subproce
     store = Path(store)
     store.mkdir(mode=0o711, exist_ok=True)
     try:
-        reservation = fetch_lifecycle.reserve(store, unit)
-    except FileExistsError:
+        reservation = fetch_lifecycle.reserve(store, unit, run)
+    except OSError:
         raise PlanRefused("npm_fetch_unit_not_proven_stopped") from None
     proc = None
     try:
         with fetch_lifecycle.loopback_canary() as canary:
             allowed = registry_addresses(resolve)
             proc = popen(command(unit, allowed, canary.getsockname()[1]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL)
+                         stderr=subprocess.DEVNULL, pass_fds=(reservation.fd,))
             _send_pins(proc, unit, allowed, integrities, run, authorize)
             _checked_extract(proc, scratch)
             verify(scratch, integrities)
     finally:
         if not fetch_lifecycle.settle(proc, unit, run):
+            reservation.abandon()
             raise PlanRefused("npm_fetch_unit_not_proven_stopped")
         fetch_lifecycle.release(reservation)

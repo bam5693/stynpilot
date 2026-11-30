@@ -1,10 +1,12 @@
 """Read bounded fetch output and prove exact systemd unit quiescence."""
 import ctypes
+import fcntl
 import ipaddress
 import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import time
 
@@ -130,18 +132,57 @@ def authorize_network(proc, unit, allowed, run, *, filters=packet_filters, wait=
     return False
 
 
-def reserve(root, unit):
-    """Persist the intent before starting a launcher. Surviving reservations fail closed."""
+class Reservation:
+    def __init__(self, path, fd):
+        self.path, self.fd = path, fd
+
+    def abandon(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+def reserve(root, unit, run):
+    """Lease the launcher and reconcile an older, leased unit before publishing a fresh intent."""
     if not _FETCH_UNIT.fullmatch(unit + ".service"):
         raise ValueError("invalid fetch unit")
     path = root / RESERVATION
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as out:
-        out.write(unit + "\n")
-        out.flush()
-        os.fsync(out.fileno())
-    vault._fsync_dir(root)
-    return path
+    lease = os.open(root / ".fetch-lease", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    reservation = Reservation(path, lease)
+    try:
+        info = os.fstat(lease)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise FileExistsError("unsafe launcher lease")
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FileExistsError("launcher still holds the lease") from None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            pass
+        else:
+            with os.fdopen(fd, "rb") as old:
+                info = os.fstat(old.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    raise FileExistsError("unsafe existing fetch record")
+                saved = old.read(128).decode("ascii", errors="replace").splitlines()
+            family = unit.rsplit("-", 1)[0]
+            if (len(saved) != 2 or saved[0] != "leased-v2" or saved[1].rsplit("-", 1)[0] != family
+                    or not _FETCH_UNIT.fullmatch(saved[1] + ".service") or not stop_unit(saved[1], run)):
+                raise FileExistsError("abandoned fetch unit not proven stopped")
+            path.unlink()
+            vault._fsync_dir(root)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as out:
+            out.write("leased-v2\n" + unit + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        vault._fsync_dir(root)
+        return reservation
+    except BaseException:
+        reservation.abandon()
+        raise
 
 
 def settle(proc, unit, run):
@@ -155,14 +196,17 @@ def settle(proc, unit, run):
     return stop_unit(unit, run)
 
 
-def release(path):
-    path.unlink()
-    vault._fsync_dir(path.parent)
+def release(reservation):
+    try:
+        reservation.path.unlink()
+        vault._fsync_dir(reservation.path.parent)
+    finally:
+        reservation.abandon()
 
 
-def proven_stopped(unit, run, cgroup_root=Path("/sys/fs/cgroup")):
+def proven_stopped(unit, run, cgroup_root=Path("/sys/fs/cgroup"), *, trusted_pattern=_FETCH_UNIT):
     """Require a fresh manager observation and empty or affirmatively collected fixed cgroup."""
-    if not _FETCH_UNIT.fullmatch(unit) or not (cgroup_root / "cgroup.controllers").is_file():
+    if not trusted_pattern.fullmatch(unit) or not (cgroup_root / "cgroup.controllers").is_file():
         return False
     keys = {"Id", "LoadState", "ActiveState", "Job", "ControlGroup"}
     try:

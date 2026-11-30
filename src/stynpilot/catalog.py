@@ -234,8 +234,16 @@ def generic_install_plan(packages, *, owner, device, analyze, installed, now=Non
         raw["purpose"] = purpose
     validated = validate_plan(raw, expected_owner=owner, expected_device=device, now=now)
     summary = ["Install %s from the Ubuntu archive (named by the assistant, checked by StyNpilot)." % ", ".join(requested)]
-    summary += ["Package %s, exact version %s%s." % (p["name"], p["version"],
-                "" if p["name"] in requested else " (needed by it)") for p in packages_out]
+    summary += ["Package %s, exact version %s." % (p["name"], p["version"]) for p in packages_out if p["name"] in requested]
+    needed = ["%s %s" % (p["name"], p["version"]) for p in packages_out if p["name"] not in requested]
+    if len(needed) <= 24:
+        summary += ["Package %s, exact version %s (needed by it)." % (p["name"], p["version"])
+                    for p in packages_out if p["name"] not in requested]
+    else:
+        # Dev45: a large dependency set stays fully visible within the stored summary (72 lines), grouped per line.
+        per_line = max(8, -(-len(needed) // 40))
+        summary.append("It also needs %d other Ubuntu packages, every one at an exact version:" % len(needed))
+        summary += ["  " + ", ".join(needed[i:i + per_line]) + "." for i in range(0, len(needed), per_line)]
     if already:
         summary.append("Already installed, unchanged: %s." % ", ".join(already))
     summary += notes

@@ -243,6 +243,23 @@ def render_summary(payload):
                     "Enter a Forgejo access token for that repository only (repository read and write). The phone binds it "
                     "to your passkey approval; only the installer stores it and no AI can read it.",
                     "This approval does not push anything; each mirror sync is approved separately.", expires]
+        if payload.get("action") == "local_ai_runtime" and payload.get("mode") == "grant":
+            return ["Allow the AI assistants to start your local AI service (Ollama) when it is stopped, as asked by %s."
+                    % payload.get("client"),
+                    "Only this exact copy, kept by StyNpilot where no AI or other account can change it: %s files, "
+                    "%s bytes, tree SHA-256 %s, program SHA-256 %s. If it ever differs, starting is refused."
+                    % (payload.get("files"), payload.get("bytes"), payload.get("tree_sha256"),
+                       payload.get("executable_sha256")),
+                    "Always with the fixed limits (memory 7 GiB soft / 9 GiB hard, no swap, 4 CPU cores, 128 tasks), "
+                    "loopback-only address 127.0.0.1:11435, no cloud models, one model at a time. Never while a local AI "
+                    "or lab job holds the computer, and never while automation is paused.",
+                    "Approving also starts it now, and StyNpilot starts it again by itself after a reboot, crash or "
+                    "settlement. A different Ollama that is already running is left alone and reported. "
+                    "You can withdraw this with one more approval.", expires]
+        if payload.get("action") == "local_ai_runtime":
+            return ["Withdraw the AI assistants' permission to start your local AI service (Ollama), as asked by %s."
+                    % payload.get("client"),
+                    "Only future starts are refused; a running service keeps running until it is stopped.", expires]
         if payload.get("action") == "local_ai_contain":
             return ["Limit the local AI service (Ollama, stynpilot-local-ollama) on this computer, as asked by %s."
                     % payload.get("client"),

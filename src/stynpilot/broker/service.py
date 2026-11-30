@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import contextlib
 import hmac
 import logging
 import os
@@ -101,6 +102,32 @@ def _transport_key(socket_path):
         os.close(top)
 
 
+
+# Dev45: a short bounded wait instead of an instant refusal while another call holds admission. Live Dev44 status
+# reads failed with restore_admission_busy during a settlement check, and an exclusive settlement call could fail
+# merely because a status read held the shared lock at that instant. Approval flows keep the immediate refusal.
+SHARED_WAIT = 15.0
+ADMISSION_WAIT = {"inference_claim": 10.0, "inference_finish": 10.0, "inference_validate": 3.0,
+                  "local_ai_runtime_start": 10.0}
+
+
+@contextlib.contextmanager
+def _admitted(state, exclusive, wait, *, clock=time.monotonic, sleep=time.sleep):
+    from .. import root_restore, statelock
+    end = clock() + wait
+    while True:
+        stack = contextlib.ExitStack()
+        try:
+            stack.enter_context(root_restore.admission(state, exclusive=exclusive))
+        except statelock.Busy as error:
+            if error.code != "restore_admission_busy" or clock() >= end:
+                raise
+            sleep(0.05)
+            continue
+        break
+    with stack:
+        yield
+
 class BrokerService:
     def __init__(self, *, socket_path, executor, allowed_uid):
         if type(allowed_uid) is not int or allowed_uid == 0 and os.geteuid() != 0:
@@ -131,14 +158,16 @@ class BrokerService:
             (msg.get("op") == "backup_admin" and payload.get("action") == "restore_root")
             or (msg.get("op") == "runner_admin" and payload.get("action") in
                 ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access", "apt_recovery",
-                 *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS, REPOSITORY_SHARE, "batch", "deckplay_publish", "local_ai_contain", "local_ai_contain_rollback", "repository_mirror_sync", "board_enroll", "tool_install"))
+                 *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS, REPOSITORY_SHARE, "batch", "deckplay_publish", "local_ai_contain", "local_ai_contain_rollback", "local_ai_runtime", "repository_mirror_sync", "board_enroll", "tool_install"))
             or (msg.get("op") == "repository_credential_install" and payload.get("action") in SECRET_ACTIONS))
         exclusive = approving or (msg.get("op") == "runner" and msg.get("call") in
-                                  ("inference_claim", "inference_finish", "lab_start", "lab_cancel", "lab_checkout", "lab_fetch",
+                                  ("inference_claim", "inference_finish", "local_ai_runtime_start",
+                                   "lab_start", "lab_cancel", "lab_checkout", "lab_fetch",
                                    "user_service_change",
                                    "archive_capture_start", "archive_capture_cancel"))
         try:
-            with root_restore.admission(state, exclusive=exclusive):
+            with _admitted(state, exclusive, ADMISSION_WAIT.get(msg.get("call") if msg.get("op") == "runner" else None,
+                                                                 0 if exclusive else SHARED_WAIT)):
                 if (root_restore.control(state) / "safe.json").exists():
                     return root_restore.safe_reply(state, msg)
                 if root_restore.held(state):
@@ -572,7 +601,8 @@ class BrokerClient:
 
     def runner(self, call, args=None):
         """GREEN runner operations on the owner-only socket (no approval): status, self-test, run, jobs, output, cancel."""
-        timeout = {"inference_validate": 5, "software_install_routine": 300}.get(call, 45 if call in LAB_CALLS else 120)
+        timeout = {"inference_validate": 5, "software_install_routine": 300,
+                   "local_ai_runtime_capture": 660}.get(call, 45 if call in LAB_CALLS else 120)
         return self._ask({"op": "runner", "call": call, "args": args or {}}, timeout)["result"]
 
     def install_routine(self, client, packages, *, confirm):

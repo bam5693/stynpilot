@@ -25,6 +25,14 @@ AUTH_POLL = 0.5
 CONTAINED_SOCKET = Path("/run/stynpilot-ollama/ollama.sock")
 
 
+_CODE = __import__("re").compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def safe_code(code):
+    """Only short machine codes leave the installer boundary; never free text."""
+    return code if type(code) is str and _CODE.fullmatch(code) else "settlement_unverified"
+
+
 class LocalAIError(Exception):
     def __init__(self, code):
         self.code = code
@@ -268,8 +276,9 @@ class Jobs:
             if self._finish is not None and error is None and not row["stop"].is_set():
                 try:
                     self._finish(jid)
-                except Exception:
+                except Exception as exc:
                     output, error = None, "local_ai_activity_unsettled"
+                    row["settlement"] = safe_code(getattr(exc, "code", None))
             if lease is not None:
                 lease.close()
             with self._lock:
@@ -298,7 +307,40 @@ class Jobs:
                 result["note"] = "Untrusted model text; not executed."
             if row["error"]:
                 result["error"] = row["error"]
+            if row.get("settlement"):
+                result["settlement_error"] = row["settlement"]
+            if row["error"] == "local_ai_activity_unsettled":
+                result["next"] = ("The model server did not prove idle, so its reservation is kept. Read "
+                                  "local_ai_settlement_status for typed evidence, then call local_ai_settlement_verify "
+                                  "once it is idle. Only if it stays busy, ask the owner with "
+                                  "commander_request_local_ai_settlement.")
             return result
+
+    def resettle(self, verify, claim):
+        """Dev45: re-check a retained reservation after an unsettled finish or an owner-service restart.
+
+        Only when no local job is active here, while holding the same worker lease as normal settlement. ``verify``
+        is the same probe-then-finish path as a normal completion; it clears the claim only on positive evidence.
+        """
+        lease = ExitStack()
+        with self._lock:
+            if self._active is not None:
+                raise LocalAIError("local_ai_busy")
+            self._active = claim
+        settled = False
+        try:
+            if self._worker_lease is not None:
+                lease.enter_context(self._worker_lease())
+            verify(claim)
+            settled = True
+        finally:
+            lease.close()
+            with self._lock:
+                self._active = None
+                row = self._jobs.get(claim)
+                if settled and row is not None:
+                    row.pop("settlement", None)
+        return {"settled": True, "claim": claim}
 
     def cancel(self, caller, jid):
         with self._lock:

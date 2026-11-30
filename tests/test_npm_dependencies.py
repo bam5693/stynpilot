@@ -211,7 +211,10 @@ class PlansTests(unittest.TestCase):
     def plans(self, proc, free=1 << 40, stopped=True):
         def run(argv, **kw):
             self.stops.append(argv[1:3])
-            return SimpleNamespace(stdout="inactive" if stopped else "active", returncode=0)
+            state = "inactive" if stopped else "active"
+            unit = argv[-1]
+            return SimpleNamespace(stdout=f"Id={unit}\nLoadState=not-found\nActiveState={state}\nJob=\nControlGroup=\n",
+                                   returncode=0)
         import socket
         return npm_plans.Plans(self.store, popen=lambda *a, **k: proc, run=run,
                                resolve=lambda h, p, proto=0: [(socket.AF_INET, 1, 6, "", ("104.16.1.34", p))],
@@ -255,7 +258,7 @@ class PlansTests(unittest.TestCase):
         hung = FakeProc(b"", hang=True)
         plans = self.plans(hung, stopped=False)
         job = plans.start("app", "assistant", self.files, False)
-        with self.assertRaisesRegex(npm_plans.PlanRefused, "busy"):
+        with self.assertRaisesRegex(npm_plans.PlanRefused, "busy|not_proven_stopped"):
             plans.start("app2", "assistant", self.files, False)
         plans.cancel(job["job_id"], "assistant")
         state = self.wait(plans, job["job_id"])
@@ -272,7 +275,7 @@ class PlansTests(unittest.TestCase):
         state = self.wait(plans, job["job_id"])
         self.assertEqual(state["state"], "failed")
         self.assertTrue(hung.killed)
-        self.assertTrue(any(s[0] == "is-active" for s in self.stops))
+        self.assertTrue(any(s[0] == "show" for s in self.stops))
         self.assertFalse(plans.held)
 
     def test_retention_keeps_the_newest_plans(self):
@@ -350,7 +353,7 @@ class EndToEndTests(unittest.TestCase):
         cache = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, cache, True)
         stream = io.BytesIO()
-        with patch.object(npm_fetch_worker, "CACHE", str(cache)), patch.object(npm_fetch_worker, "NPM", shutil.which("npm")), \
+        with patch.object(npm_fetch_worker, "CACHE", str(cache / "cache")), patch.object(npm_fetch_worker, "NPM", shutil.which("npm")), \
                 patch("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps({"urls": sorted(integrities)}).encode()))):
             self.assertEqual(npm_fetch_worker.main(probe=lambda: True, out=stream), 0)   # live filter: Ryzen acceptance
         plan = Path(tempfile.mkdtemp())

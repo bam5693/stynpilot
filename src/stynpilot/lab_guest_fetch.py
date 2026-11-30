@@ -37,8 +37,6 @@ def ipv4_cell(port):
         probe.settimeout(2)
         try:
             probe.connect(("127.0.0.1", port))
-        except TimeoutError:
-            return True
         except OSError as error:
             return error.errno in (errno.EACCES, errno.EPERM)
     return False

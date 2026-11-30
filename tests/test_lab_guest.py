@@ -135,7 +135,9 @@ class GuestCacheTests(unittest.TestCase):
 
     def fake_run(self, argv, **kwargs):
         self.runs.append(argv)
-        return SimpleNamespace(stdout="inactive\n", returncode=0)
+        unit = argv[-1]
+        return SimpleNamespace(stdout=f"Id={unit}\nLoadState=not-found\nActiveState=inactive\nJob=\nControlGroup=\n",
+                               returncode=0)
 
     def fetch(self):
         job = self.cache_obj.start()

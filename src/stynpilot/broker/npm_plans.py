@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 
 from .. import npm_lock
+from . import fetch_lifecycle
 
 STORE = Path("/var/lib/stynpilot-npm-plans")
 TARGET = "/run/stynpilot-npm-cache"
@@ -88,7 +89,7 @@ def command(unit, addresses):
         "RestrictAddressFamilies=AF_INET AF_INET6",                     # no UNIX sockets: no host services at all
         "TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=8M",       # host /run (sockets, D-Bus) is gone ...
         "BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf",       # ... except the resolver file
-        "TemporaryFileSystem=/var/cache/stynpilot-npm:mode=0700,nosuid,nodev,size=1536M",
+        "TemporaryFileSystem=/var/cache/stynpilot-npm:mode=1777,nosuid,nodev,size=1536M",
         "IPAddressDeny=any", "IPAddressAllow=127.0.0.53/32 " + " ".join(addresses),
         "RuntimeMaxSec=%ds" % TIMEOUT, "TimeoutStopSec=5s", "MemoryMax=2560M", "MemorySwapMax=0", "TasksMax=128",
         "CPUQuota=200%", "LimitCORE=0", "LimitFSIZE=1536M", "KillMode=control-group",
@@ -129,7 +130,9 @@ def extract(stream, folder, *, limit=MAX_BYTES, entries=MAX_ENTRIES):
                 fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
                 with os.fdopen(fd, "wb") as out:
                     shutil.copyfileobj(source, out, 1 << 20)
-    except (tarfile.TarError, OSError, EOFError):
+    except OSError:
+        raise PlanRefused("npm_plan_archive_io_failed") from None
+    except (tarfile.TarError, EOFError):
         raise PlanRefused("npm_plan_archive_invalid") from None
     return total
 
@@ -149,16 +152,11 @@ def verify(folder, integrities):
             raise PlanRefused("npm_plan_integrity_mismatch")
 
 
-def _stopped(unit, run):
-    for _ in range(3):
-        run(["/usr/bin/systemctl", "kill", "--signal=SIGKILL", unit + ".service"], capture_output=True, timeout=5)
-        run(["/usr/bin/systemctl", "stop", unit + ".service"], capture_output=True, timeout=10)
-        state = run(["/usr/bin/systemctl", "is-active", unit + ".service"], capture_output=True, text=True,
-                    timeout=5).stdout.strip()
-        if state in ("inactive", "failed", "unknown", ""):
-            return True
-        time.sleep(0.2)
-    return False
+def _checked_extract(proc, scratch):
+    fetch_lifecycle.extract_and_check(
+        proc, scratch, extract=extract, refusal=PlanRefused, exit_codes=EXIT,
+        archive_invalid="npm_plan_archive_invalid", worker_failed="npm_fetch_failed", worker_timeout="npm_fetch_timed_out",
+    )
 
 
 class Plans:
@@ -181,10 +179,10 @@ class Plans:
         if self.published(pid):
             return {"plan": pid, "state": "ready", "packages": len(integrities)}
         with self.lock:
-            if self.held:
-                raise PlanRefused("npm_fetch_unit_not_proven_stopped")
             if self.active is not None:
                 raise PlanRefused("npm_fetch_busy")
+            if self.held or (self.store / fetch_lifecycle.RESERVATION).exists():
+                raise PlanRefused("npm_fetch_unit_not_proven_stopped")
             self.store.mkdir(mode=0o711, exist_ok=True)
             os.chmod(self.store, 0o711)
             free = self.statvfs(self.store)
@@ -206,46 +204,57 @@ class Plans:
             {"error": job["error"]} if "error" in job else {})
 
     def cancel(self, job_id, client):
-        job = self.jobs.get(job_id)
-        if job is None or job["client"] != client:
-            raise PlanRefused("npm_fetch_job_unknown")
-        job["cancel"].set()
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None or job["client"] != client:
+                raise PlanRefused("npm_fetch_job_unknown")
+            if job["state"] != "running":
+                return {"job_id": job_id, "cancel_requested": False}
+            job["cancel"].set()
         return {"job_id": job_id, "cancel_requested": True}
 
     def _fetch(self, job, integrities):
         scratch = self.store / (".tmp-" + job["job_id"])
-        proc, outcome = None, ("failed", "npm_fetch_failed")
+        proc, reservation, outcome = None, None, ("failed", "npm_fetch_failed")
         try:
             scratch.mkdir(mode=0o700)
+            reservation = fetch_lifecycle.reserve(self.store, job["unit"])
             proc = self.popen(command(job["unit"], registry_addresses(self.resolve)), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            threading.Thread(target=self._watch, args=(job, proc, time.monotonic() + TIMEOUT + 30), daemon=True).start()
             proc.stdin.write(json.dumps({"urls": sorted(integrities)}).encode())
             proc.stdin.close()
-            threading.Thread(target=self._watch, args=(job, proc, time.monotonic() + TIMEOUT + 30), daemon=True).start()
-            extract(proc.stdout, scratch)
-            code = proc.wait(timeout=60)
+            _checked_extract(proc, scratch)
             if job["cancel"].is_set():
                 raise PlanRefused("npm_fetch_cancelled")
-            if code:
-                raise PlanRefused(EXIT.get(code, "npm_fetch_failed"))
             verify(scratch, integrities)
+            if not fetch_lifecycle.settle(proc, job["unit"], self.run):
+                raise PlanRefused("npm_fetch_unit_not_proven_stopped")
+            proc = None
+            fetch_lifecycle.release(reservation)
+            reservation = None
             (scratch / "plan.json").write_text(json.dumps({"workspace": job["workspace"], "packages": len(integrities),
                                                            "created": time.time()}))
             for root, dirs, files in os.walk(scratch):
                 os.chmod(root, 0o755)
-            os.rename(scratch, self.store / job["plan"])         # atomic publication
-            outcome = ("ready", None)
+            with self.lock:
+                if job["cancel"].is_set():
+                    raise PlanRefused("npm_fetch_cancelled")
+                os.rename(scratch, self.store / job["plan"])
+                outcome = ("ready", None)
+                job["state"] = "ready"
             self._retain()
         except PlanRefused as error:
             outcome = ("failed", "npm_fetch_cancelled" if job["cancel"].is_set() else error.code)
         except Exception:                                        # noqa: BLE001
             outcome = ("failed", "npm_fetch_failed")
         finally:
-            if proc is not None and proc.poll() is None:
-                proc.kill()
-            if proc is not None and not _stopped(job["unit"], self.run):
-                self.held = True
-                outcome = ("failed", "npm_fetch_unit_not_proven_stopped")
+            if reservation is not None:
+                if fetch_lifecycle.settle(proc, job["unit"], self.run):
+                    fetch_lifecycle.release(reservation)
+                else:
+                    self.held = True
+                    outcome = ("failed", "npm_fetch_unit_not_proven_stopped")
             shutil.rmtree(scratch, ignore_errors=True)
             with self.lock:
                 self.active = None
@@ -256,8 +265,7 @@ class Plans:
     def _watch(self, job, proc, deadline):
         while proc.poll() is None:
             if job["cancel"].is_set() or time.monotonic() > deadline:
-                _stopped(job["unit"], self.run)
-                proc.kill()
+                fetch_lifecycle.settle(proc, job["unit"], self.run)
                 return
             time.sleep(0.5)
 
@@ -268,22 +276,25 @@ class Plans:
             shutil.rmtree(old, ignore_errors=True)
 
 
-def fetch_verified(integrities, scratch, *, popen=subprocess.Popen, run=subprocess.run, resolve=socket.getaddrinfo):
+def fetch_verified(integrities, scratch, *, popen=subprocess.Popen, run=subprocess.run, resolve=socket.getaddrinfo, store=STORE):
     """Synchronous form for the installer's own pinned tools: the same confined fetch unit, extraction caps and
     root-side sha512 verification, into ``scratch``. Raises PlanRefused; the unit is proven stopped either way."""
     unit = "stynpilot-npm-fetch-" + secrets.token_hex(8)
-    proc = popen(command(unit, registry_addresses(resolve)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                 stderr=subprocess.DEVNULL)
+    store = Path(store)
+    store.mkdir(mode=0o711, exist_ok=True)
     try:
+        reservation = fetch_lifecycle.reserve(store, unit)
+    except FileExistsError:
+        raise PlanRefused("npm_fetch_unit_not_proven_stopped") from None
+    proc = None
+    try:
+        proc = popen(command(unit, registry_addresses(resolve)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL)
         proc.stdin.write(json.dumps({"urls": sorted(integrities)}).encode())
         proc.stdin.close()
-        extract(proc.stdout, scratch)
-        code = proc.wait(timeout=TIMEOUT + 60)
-        if code:
-            raise PlanRefused(EXIT.get(code, "npm_fetch_failed"))
+        _checked_extract(proc, scratch)
         verify(scratch, integrities)
     finally:
-        if proc.poll() is None:
-            proc.kill()
-        if not _stopped(unit, run):
+        if not fetch_lifecycle.settle(proc, unit, run):
             raise PlanRefused("npm_fetch_unit_not_proven_stopped")
+        fetch_lifecycle.release(reservation)

@@ -27,7 +27,7 @@ from pathlib import Path
 
 from .. import dev_lab_guest, dev_lab_policy
 from ..lab_guest_fetch import BASE, FILES, IMAGE
-from . import apt
+from . import apt, fetch_lifecycle
 
 CACHE = Path("/var/lib/stynpilot-lab-guest")
 HOST = "cloud-images.ubuntu.com"
@@ -114,7 +114,9 @@ def receive(stream, folder):
                 fd = os.open(folder / member.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
                 with os.fdopen(fd, "wb") as out:
                     shutil.copyfileobj(source, out, 1 << 20)
-    except (tarfile.TarError, OSError, EOFError):
+    except OSError:
+        raise GuestError("lab_guest_fetch_archive_io_failed") from None
+    except (tarfile.TarError, EOFError):
         raise GuestError("lab_guest_fetch_unexpected") from None
     if seen != set(limits):
         raise GuestError("lab_guest_fetch_incomplete")
@@ -123,18 +125,6 @@ def receive(stream, folder):
 def _sha256(path):
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _stopped(unit, run):
-    for _ in range(3):
-        run(["/usr/bin/systemctl", "kill", "--signal=SIGKILL", unit + ".service"], capture_output=True, timeout=5)
-        run(["/usr/bin/systemctl", "stop", unit + ".service"], capture_output=True, timeout=10)
-        state = run(["/usr/bin/systemctl", "is-active", unit + ".service"], capture_output=True, text=True,
-                    timeout=5).stdout.strip()
-        if state in ("inactive", "failed", "unknown", ""):
-            return True
-        time.sleep(0.2)
-    return False
 
 
 class GuestCache:
@@ -195,7 +185,7 @@ class GuestCache:
     # -- fetching --------------------------------------------------------------------------------------
     def start(self):
         with self.lock:
-            if self.held:
+            if self.held or (self.cache / fetch_lifecycle.RESERVATION).exists():
                 raise GuestError("lab_guest_fetch_held_unit_not_proven_stopped")
             if self.job and self.job["state"] == "running":
                 return dict(self.job)
@@ -214,28 +204,23 @@ class GuestCache:
         self.cache.mkdir(mode=0o755, exist_ok=True)
         os.chmod(self.cache, 0o755)
         scratch = self.cache / (".tmp-" + job["id"])
-        state, error, proc, canary = "failed", None, None, None
+        state, error, proc, canary, reservation = "failed", None, None, None, None
         try:
             scratch.mkdir(mode=0o700)
             canary = loopback_canary()
+            reservation = fetch_lifecycle.reserve(self.cache, unit)
             proc = self.popen(fetch_command(unit, addresses(self.resolve), canary.getsockname()[1]), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            try:
-                receive(proc.stdout, scratch)
-            except GuestError as refused:
-                # A failed worker can close stdout before the tar starts. Preserve the
-                # worker's bounded diagnostic instead of misreporting a malformed tar.
-                if not any(scratch.iterdir()):
-                    try:
-                        worker_code = proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        raise refused from None
-                    if worker_code in EXIT:
-                        raise GuestError(EXIT[worker_code]) from None
-                raise
-            code = proc.wait(timeout=FETCH_TIMEOUT + 60)
-            if code:
-                raise GuestError(EXIT.get(code, "lab_guest_fetch_failed"))
+            fetch_lifecycle.extract_and_check(
+                proc, scratch, extract=receive, refusal=GuestError, exit_codes=EXIT,
+                archive_invalid="lab_guest_fetch_unexpected", worker_failed="lab_guest_fetch_failed",
+                worker_timeout="lab_guest_fetch_timed_out",
+            )
+            if not fetch_lifecycle.settle(proc, unit, self.run):
+                raise GuestError("lab_guest_fetch_unit_not_proven_stopped")
+            proc = None
+            fetch_lifecycle.release(reservation)
+            reservation = None
             try:
                 self.verify(scratch / IMAGE)                   # gpgv over SHA256SUMS, then the image digest
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -261,12 +246,13 @@ class GuestCache:
         finally:
             if canary is not None:
                 canary.close()
-            if proc is not None and proc.poll() is None:
-                proc.kill()
-            if proc is not None and not _stopped(unit, self.run):
-                self.held = True
-                error = error or "lab_guest_fetch_unit_not_proven_stopped"
-                state = "failed"
+            if reservation is not None:
+                if fetch_lifecycle.settle(proc, unit, self.run):
+                    fetch_lifecycle.release(reservation)
+                else:
+                    self.held = True
+                    error = "lab_guest_fetch_unit_not_proven_stopped"
+                    state = "failed"
             shutil.rmtree(scratch, ignore_errors=True)
             with self.lock:
                 job.update(state=state, error=error, ended=time.time())

@@ -18,7 +18,7 @@ import tarfile
 
 from . import npm_lock
 
-CACHE = "/var/cache/stynpilot-npm"
+CACHE = "/var/cache/stynpilot-npm/cache"
 NPM = "/usr/bin/npm"
 PROBES = ((socket.AF_INET, ("127.0.0.1", 9)), (socket.AF_INET, ("10.255.255.1", 9)),
           (socket.AF_INET, ("192.168.255.1", 9)), (socket.AF_INET, ("100.100.100.100", 53)),
@@ -67,6 +67,10 @@ def main(run=subprocess.run, probe=egress_blocked, out=None):
         return 3
     if not probe():
         return 4
+    try:
+        os.mkdir(CACHE, mode=0o700)
+    except OSError:
+        return 5
     base = [NPM, "cache", "add", "--cache=" + CACHE, "--userconfig=/dev/null",
             "--globalconfig=/nonexistent/stynpilot-npmrc", "--registry=" + npm_lock.REGISTRY, "--ignore-scripts",
             "--no-audit", "--no-fund", "--update-notifier=false", "--logs-dir=/tmp/npm-logs"]

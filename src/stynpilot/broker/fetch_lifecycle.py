@@ -173,12 +173,7 @@ def reserve(root, unit, run):
                 raise FileExistsError("abandoned fetch unit not proven stopped")
             path.unlink()
             vault._fsync_dir(root)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="ascii") as out:
-            out.write("leased-v2\n" + unit + "\n")
-            out.flush()
-            os.fsync(out.fileno())
-        vault._fsync_dir(root)
+        vault._write_atomic(root, RESERVATION, ("leased-v2\n" + unit + "\n").encode("ascii"))
         return reservation
     except BaseException:
         reservation.abandon()

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from stynpilot import dev_lab_guest_run, dev_lab_policy, dev_lab_source, lab_guest_fetch, managed_activity, root_restore, vault
-from stynpilot.broker import lab, lab_guest
+from stynpilot.broker import fetch_lifecycle, lab, lab_guest
 from stynpilot.broker.executor import Executor
 from stynpilot.broker.release_authority import Authority
 from stynpilot.broker.service import BrokerService
@@ -76,8 +76,31 @@ class ReceiveAndFetchUnitTests(unittest.TestCase):
         private = lambda *a, **k: [(2, 1, 6, "", ("10.0.0.1", 443))]
         with self.assertRaises(lab_guest.GuestError):
             lab_guest.addresses(private)
+        multicast = lambda *a, **k: [(2, 1, 6, "", ("224.0.0.1", 443))]
+        with self.assertRaises(lab_guest.GuestError):
+            lab_guest.addresses(multicast)
         ok = lambda *a, **k: [(2, 1, 6, "", ("185.125.190.40", 443))]
         self.assertEqual(lab_guest.addresses(ok), ["185.125.190.40/32"])
+
+    def test_network_gate_requires_kernel_attachments_and_exact_policy(self):
+        unit = "stynpilot-lab-guest-fetch-" + "a" * 16
+        group = "/system.slice/" + unit + ".service"
+        address = "185.125.190.40/32"
+        props = (f"Id={unit}.service\nActiveState=active\nControlGroup={group}\n"
+                 f"IPAddressAllow={address}\nIPAddressDeny=::/0 0.0.0.0/0\n")
+        for output, attached, authorized in ((props, False, False), (props, True, True),
+                                             (props + "IPAddressAllow=127.0.0.0/8\n", True, False),
+                                             (props.replace(address, "127.0.0.1/32"), True, False)):
+            proc = SimpleNamespace(poll=lambda: None, stdin=io.BytesIO())
+            kernel = Mock(return_value=attached)
+            manager = Mock(return_value=SimpleNamespace(stdout=output, returncode=0))
+            assert fetch_lifecycle.authorize_network(proc, unit, [address], manager, filters=kernel,
+                                                     wait=0.01) is authorized
+            assert proc.stdin.getvalue() == (lab_guest_fetch.NETWORK_READY if authorized else b"")
+            if output == props:
+                kernel.assert_called_once_with(Path("/sys/fs/cgroup" + group))
+            else:
+                kernel.assert_not_called()
 
     def test_worker_needs_proven_confinement_fixed_urls_and_full_bodies(self):
         self.assertEqual(lab_guest_fetch.main(out=io.BytesIO(), probe=lambda: False), 4)
@@ -126,12 +149,14 @@ class GuestCacheTests(unittest.TestCase):
         self.runs = []
         self.cache_obj = lab_guest.GuestCache(
             self.cache, popen=self.popen, run=self.fake_run, resolve=lambda *a, **k: [(2, 1, 6, "", ("185.125.190.40", 443))],
+            authorize=lambda *args: True,
             verify=verify, statvfs=lambda p: SimpleNamespace(f_bavail=1 << 30, f_frsize=4096), tools=tools)
         self.files = GOOD
 
     def popen(self, command, **kwargs):
         self.command = command
-        return SimpleNamespace(stdout=stream(self.files), wait=lambda timeout=None: 0, poll=lambda: 0, kill=lambda: None)
+        return SimpleNamespace(stdin=io.BytesIO(), stdout=stream(self.files), wait=lambda timeout=None: 0,
+                               poll=lambda: 0, kill=lambda: None)
 
     def fake_run(self, argv, **kwargs):
         self.runs.append(argv)

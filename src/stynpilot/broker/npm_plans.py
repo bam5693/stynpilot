@@ -3,9 +3,8 @@
 GREEN, and project code never gets the network:
 1. the OWNER-uid helper snapshots ``package.json``/``package-lock.json`` (fd-relative, no links/special files) and
    reports any ``.npmrc``; ``npm_lock`` admits only registry tarballs with one sha512 each;
-2. a fetch unit (dynamic user, no project files or credentials, NO AF_UNIX, private /run with only the resolver file,
-   ``IPAddressDeny=any`` plus the registry's current addresses and the DNS stub, size-limited private cache) proves its
-   own confinement live, fetches exactly those URLs and streams the cache back as a tar;
+2. a fetch unit (dynamic user, no project files or credentials, IPv4 restricted to pinned registry addresses,
+   private /run and no DNS or proxy) proves confinement before opening a TLS connection and streams the tarballs;
 3. root extracts it with byte/entry caps (regular files only, fixed folders), verifies EVERY expected sha512 itself,
    and atomically publishes one immutable plan cache for exactly (workspace, manifest bytes, lock bytes);
 4. ``npm-ci-offline`` (no network, no scripts) re-snapshots the files at admission and binds ONLY that plan's cache,
@@ -16,7 +15,6 @@ killed and proven stopped before the next one may start.
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -29,20 +27,22 @@ import threading
 import time
 from pathlib import Path
 
-from .. import npm_lock
+from .. import npm_fetch_worker, npm_lock
+from ..lab_guest_fetch import public_ipv4
 from . import fetch_lifecycle
 
 STORE = Path("/var/lib/stynpilot-npm-plans")
 TARGET = "/run/stynpilot-npm-cache"
 HOST = "registry.npmjs.org"
-MAX_BYTES = 1536 << 20           # one plan, extracted
+MAX_BYTES = npm_fetch_worker.MAX_BYTES
 MAX_ENTRIES = 200_000
 RESERVE = 4 << 30                # never let the disk fall below this
 KEEP_PLANS = 6
 TIMEOUT = 1200
 PLAN_ID = re.compile(r"[0-9a-f]{64}\Z")
 _ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';sys.path.insert(0,'/usr/lib/stynpilot/lib');"
-          "from stynpilot.npm_fetch_worker import main;raise SystemExit(main())")
+          "from stynpilot.npm_fetch_worker import main;"
+          "raise SystemExit(main(canary=int(sys.argv[1]), addresses=sys.argv[2:]))")
 _ALLOWED = re.compile(r"(?:content-v2/sha512/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{124}|index-v5/[0-9a-f]{2}/[0-9a-f]{2}/"
                       r"[0-9a-f]{60})\Z")
 EXIT = {3: "npm_fetch_request_invalid", 4: "npm_fetch_egress_not_restricted", 5: "npm_fetch_failed"}
@@ -71,33 +71,35 @@ def validated(files, npmrc):
 
 def registry_addresses(resolve=socket.getaddrinfo):
     found = set()
-    for family, _, _, _, address in resolve(HOST, 443, proto=socket.IPPROTO_TCP):
-        ip = ipaddress.ip_address(address[0])
-        if not ip.is_global:
+    for family, _, _, _, address in resolve(HOST, 443, family=socket.AF_INET, proto=socket.IPPROTO_TCP):
+        if family != socket.AF_INET:
             raise PlanRefused("npm_registry_address_not_public")
+        try:
+            ip = public_ipv4(address[0])
+        except ValueError:
+            raise PlanRefused("npm_registry_address_not_public") from None
         found.add("%s/%d" % (ip, ip.max_prefixlen))
     if not found or len(found) > 32:
         raise PlanRefused("npm_registry_unresolved")
     return sorted(found)
 
 
-def command(unit, addresses):
+def command(unit, addresses, canary):
     properties = (
         "DynamicUser=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "PrivateDevices=yes",
         "PrivateIPC=yes", "NoNewPrivileges=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
         "ProtectControlGroups=yes", "ProtectProc=invisible", "RestrictNamespaces=yes", "LockPersonality=yes",
-        "RestrictAddressFamilies=AF_INET AF_INET6",                     # no UNIX sockets: no host services at all
-        "TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=8M",       # host /run (sockets, D-Bus) is gone ...
-        "BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf",       # ... except the resolver file
-        "TemporaryFileSystem=/var/cache/stynpilot-npm:mode=1777,nosuid,nodev,size=1536M",
-        "IPAddressDeny=any", "IPAddressAllow=127.0.0.53/32 " + " ".join(addresses),
-        "RuntimeMaxSec=%ds" % TIMEOUT, "TimeoutStopSec=5s", "MemoryMax=2560M", "MemorySwapMax=0", "TasksMax=128",
-        "CPUQuota=200%", "LimitCORE=0", "LimitFSIZE=1536M", "KillMode=control-group",
+        "RestrictAddressFamilies=AF_INET",
+        "TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=8M",
+        "IPAddressDeny=any", "IPAddressAllow=" + " ".join(addresses),
+        "RuntimeMaxSec=%ds" % TIMEOUT, "TimeoutStopSec=5s", "MemoryMax=512M", "MemorySwapMax=0", "TasksMax=32",
+        "CPUQuota=100%", "LimitCORE=0", "LimitFSIZE=0", "KillMode=control-group",
         "InaccessiblePaths=-/var/lib/stynpilot-installer -/etc/stynpilot -%s" % STORE,
         "Environment=HOME=/tmp NO_UPDATE_NOTIFIER=1 LC_ALL=C.UTF-8")
     cmd = ["/usr/bin/systemd-run", "--pipe", "--wait", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
     cmd += ["--property=" + p for p in properties]
-    return cmd + ["--", "/usr/bin/python3", "-IB", "-c", _ENTRY]
+    return cmd + ["--", "/usr/bin/python3", "-IB", "-c", _ENTRY, str(canary),
+                  *(value.removesuffix("/32") for value in addresses)]
 
 
 class _Capped:
@@ -159,11 +161,19 @@ def _checked_extract(proc, scratch):
     )
 
 
+def _send_pins(proc, unit, allowed, integrities, run, authorize):
+    if not authorize(proc, unit, allowed, run):
+        raise PlanRefused("npm_fetch_egress_not_restricted")
+    proc.stdin.write(json.dumps({"integrities": integrities}).encode())
+    proc.stdin.close()
+
+
 class Plans:
     """At most one fetch at a time; asynchronous, with status and cancel."""
     def __init__(self, store=STORE, *, popen=subprocess.Popen, run=subprocess.run, resolve=socket.getaddrinfo,
-                 statvfs=os.statvfs):
+                 statvfs=os.statvfs, authorize=fetch_lifecycle.authorize_network):
         self.store, self.popen, self.run, self.resolve, self.statvfs = Path(store), popen, run, resolve, statvfs
+        self.authorize = authorize
         self.lock = threading.Lock()
         self.jobs = {}
         self.active = None
@@ -215,15 +225,16 @@ class Plans:
 
     def _fetch(self, job, integrities):
         scratch = self.store / (".tmp-" + job["job_id"])
-        proc, reservation, outcome = None, None, ("failed", "npm_fetch_failed")
+        proc, reservation, canary, outcome = None, None, None, ("failed", "npm_fetch_failed")
         try:
             scratch.mkdir(mode=0o700)
+            canary = fetch_lifecycle.loopback_canary()
             reservation = fetch_lifecycle.reserve(self.store, job["unit"])
-            proc = self.popen(command(job["unit"], registry_addresses(self.resolve)), stdin=subprocess.PIPE,
+            allowed = registry_addresses(self.resolve)
+            proc = self.popen(command(job["unit"], allowed, canary.getsockname()[1]), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             threading.Thread(target=self._watch, args=(job, proc, time.monotonic() + TIMEOUT + 30), daemon=True).start()
-            proc.stdin.write(json.dumps({"urls": sorted(integrities)}).encode())
-            proc.stdin.close()
+            _send_pins(proc, job["unit"], allowed, integrities, self.run, self.authorize)
             _checked_extract(proc, scratch)
             if job["cancel"].is_set():
                 raise PlanRefused("npm_fetch_cancelled")
@@ -249,6 +260,8 @@ class Plans:
         except Exception:                                        # noqa: BLE001
             outcome = ("failed", "npm_fetch_failed")
         finally:
+            if canary is not None:
+                canary.close()
             if reservation is not None:
                 if fetch_lifecycle.settle(proc, job["unit"], self.run):
                     fetch_lifecycle.release(reservation)
@@ -276,7 +289,8 @@ class Plans:
             shutil.rmtree(old, ignore_errors=True)
 
 
-def fetch_verified(integrities, scratch, *, popen=subprocess.Popen, run=subprocess.run, resolve=socket.getaddrinfo, store=STORE):
+def fetch_verified(integrities, scratch, *, popen=subprocess.Popen, run=subprocess.run, resolve=socket.getaddrinfo,
+                   store=STORE, authorize=fetch_lifecycle.authorize_network):
     """Synchronous form for the installer's own pinned tools: the same confined fetch unit, extraction caps and
     root-side sha512 verification, into ``scratch``. Raises PlanRefused; the unit is proven stopped either way."""
     unit = "stynpilot-npm-fetch-" + secrets.token_hex(8)
@@ -288,12 +302,13 @@ def fetch_verified(integrities, scratch, *, popen=subprocess.Popen, run=subproce
         raise PlanRefused("npm_fetch_unit_not_proven_stopped") from None
     proc = None
     try:
-        proc = popen(command(unit, registry_addresses(resolve)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL)
-        proc.stdin.write(json.dumps({"urls": sorted(integrities)}).encode())
-        proc.stdin.close()
-        _checked_extract(proc, scratch)
-        verify(scratch, integrities)
+        with fetch_lifecycle.loopback_canary() as canary:
+            allowed = registry_addresses(resolve)
+            proc = popen(command(unit, allowed, canary.getsockname()[1]), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL)
+            _send_pins(proc, unit, allowed, integrities, run, authorize)
+            _checked_extract(proc, scratch)
+            verify(scratch, integrities)
     finally:
         if not fetch_lifecycle.settle(proc, unit, run):
             raise PlanRefused("npm_fetch_unit_not_proven_stopped")

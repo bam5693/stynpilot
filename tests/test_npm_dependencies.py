@@ -132,51 +132,33 @@ class ExtractVerifyTests(unittest.TestCase):
 
 
 class FetchUnitTests(unittest.TestCase):
-    def test_no_unix_sockets_private_run_and_registry_only_egress(self):
-        cmd = npm_plans.command("u", ["104.16.1.34/32", "2606:4700::6810:122/128"])
+    def test_only_ipv4_private_run_and_pinned_registry_egress(self):
+        cmd = npm_plans.command("u", ["104.16.1.34/32"], 31000)
         props = [a.split("=", 1)[1] for a in cmd if a.startswith("--property=")]
-        self.assertIn("RestrictAddressFamilies=AF_INET AF_INET6", props)
+        self.assertIn("RestrictAddressFamilies=AF_INET", props)
         self.assertIn("TemporaryFileSystem=/run:mode=0755,nosuid,nodev,size=8M", props)
-        self.assertIn("BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf", props)
         self.assertIn("IPAddressDeny=any", props)
-        self.assertIn("IPAddressAllow=127.0.0.53/32 104.16.1.34/32 2606:4700::6810:122/128", props)
+        self.assertIn("IPAddressAllow=104.16.1.34/32", props)
+        self.assertIn("LimitFSIZE=0", props)
         self.assertIn("ProtectHome=yes", props)
-        self.assertFalse(any(p.startswith(("BindPaths", "LoadCredential", "StateDirectory")) for p in props))
-        self.assertEqual(sum(p.startswith("BindReadOnlyPaths") for p in props), 1)
+        self.assertFalse(any(p.startswith(("BindPaths", "BindReadOnlyPaths", "LoadCredential", "StateDirectory"))
+                             for p in props))
 
     def test_registry_must_resolve_to_public_addresses(self):
         import socket
-        fake = lambda addrs: (lambda host, port, proto=0: [(socket.AF_INET, 1, 6, "", (a, port)) for a in addrs])
+        fake = lambda addrs: (lambda host, port, **kw: [(socket.AF_INET, 1, 6, "", (a, port)) for a in addrs])
         self.assertEqual(npm_plans.registry_addresses(fake(["104.16.1.34"])), ["104.16.1.34/32"])
         for bad in (["127.0.0.1"], ["10.0.0.5"], ["100.101.102.103"], []):
             with self.assertRaises(npm_plans.PlanRefused):
                 npm_plans.registry_addresses(fake(bad))
 
     def test_worker_fetches_nothing_unless_its_confinement_is_proven(self):
-        calls = []
-        for request, probe, code in (({"urls": ["https://registry.npmjs.org/a/-/a-1.0.0.tgz"]}, False, 4),
-                                     ({"urls": ["https://evil.example/a/-/a-1.0.0.tgz"]}, True, 3), ({}, True, 3)):
+        opener = SimpleNamespace(open=lambda *a, **k: self.fail("unapproved network call"))
+        for request, probe, code in (({"integrities": {"https://registry.npmjs.org/a/-/a-1.0.0.tgz": "a" * 128}}, False, 4),
+                                     ({"integrities": {"https://evil.example/a/-/a-1.0.0.tgz": "a" * 128}}, True, 3),
+                                     ({}, True, 3)):
             with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))):
-                self.assertEqual(npm_fetch_worker.main(run=lambda *a, **k: calls.append(a), probe=lambda: probe), code)
-        self.assertEqual(calls, [])
-
-    def test_probe_requires_eperm_not_refusal(self):
-        import errno
-        import socket
-
-        class Sock:
-            def __init__(self, family, kind):
-                if family == socket.AF_UNIX and self.unix_error:
-                    raise OSError(self.unix_error, "x")
-            def settimeout(self, t): pass
-            def connect(self, a): raise OSError(self.connect_error, "x")
-            def close(self): pass
-        for unix_error, connect_error, expected in ((errno.EAFNOSUPPORT, errno.EPERM, True),
-                                                    (None, errno.EPERM, False),            # AF_UNIX allowed
-                                                    (errno.EAFNOSUPPORT, errno.ECONNREFUSED, False)):
-            Sock.unix_error, Sock.connect_error = unix_error, connect_error
-            with patch.object(npm_fetch_worker.socket, "socket", Sock):
-                self.assertIs(npm_fetch_worker.egress_blocked(), expected)
+                self.assertEqual(npm_fetch_worker.main(opener=opener, probe=lambda: probe), code)
 
 
 class FakeProc:
@@ -217,7 +199,8 @@ class PlansTests(unittest.TestCase):
                                    returncode=0)
         import socket
         return npm_plans.Plans(self.store, popen=lambda *a, **k: proc, run=run,
-                               resolve=lambda h, p, proto=0: [(socket.AF_INET, 1, 6, "", ("104.16.1.34", p))],
+                               resolve=lambda h, p, **kw: [(socket.AF_INET, 1, 6, "", ("104.16.1.34", p))],
+                               authorize=lambda *args: True,
                                statvfs=lambda p: SimpleNamespace(f_bavail=free, f_frsize=1))
 
     def wait(self, plans, job_id, client="assistant"):
@@ -350,12 +333,10 @@ class EndToEndTests(unittest.TestCase):
                        cwd=work, check=True, capture_output=True, timeout=120)
         files = {n: (work / n).read_bytes() for n in ("package.json", "package-lock.json")}
         integrities = npm_plans.validated(files, False)
-        cache = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, cache, True)
         stream = io.BytesIO()
-        with patch.object(npm_fetch_worker, "CACHE", str(cache / "cache")), patch.object(npm_fetch_worker, "NPM", shutil.which("npm")), \
-                patch("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps({"urls": sorted(integrities)}).encode()))):
-            self.assertEqual(npm_fetch_worker.main(probe=lambda: True, out=stream), 0)   # live filter: Ryzen acceptance
+        addresses = [address.removesuffix("/32") for address in npm_plans.registry_addresses()]
+        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps({"integrities": integrities}).encode()))):
+            self.assertEqual(npm_fetch_worker.main(probe=lambda: True, out=stream, addresses=addresses), 0)
         plan = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, plan, True)
         stream.seek(0)

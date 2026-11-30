@@ -1,10 +1,16 @@
 """Read bounded fetch output and prove exact systemd unit quiescence."""
+import ctypes
+import ipaddress
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
+import time
 
 from .. import vault
+from ..lab_guest_fetch import NETWORK_READY
+
 
 class CountingReader:
     def __init__(self, stream):
@@ -15,6 +21,7 @@ class CountingReader:
         data = self.stream.read(size)
         self.bytes_read += len(data)
         return data
+
 
 def extract_and_check(proc, folder, *, extract, refusal, exit_codes,
                       archive_invalid, worker_failed, worker_timeout,
@@ -49,6 +56,78 @@ def extract_and_check(proc, folder, *, extract, refusal, exit_codes,
 
 _FETCH_UNIT = re.compile(r"stynpilot-(?:npm|lab-guest)-fetch-[a-f0-9]{16}\.service\Z")
 RESERVATION = ".active-fetch"
+
+
+def loopback_canary():
+    """Keep an affirmatively reachable listener outside the worker's packet filter."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        listener.settimeout(2)
+        with socket.create_connection(listener.getsockname(), 2), listener.accept()[0]:
+            pass
+        return listener
+    except OSError:
+        listener.close()
+        raise
+
+
+def packet_filters(location):
+    """Read the kernel's cgroup BPF attachments without loading or changing programs."""
+    query = ctypes.CDLL("libbpf.so.1").bpf_prog_query
+    count_type = ctypes.c_uint32
+    query.argtypes = [ctypes.c_int, ctypes.c_int, count_type, ctypes.POINTER(count_type),
+                      ctypes.POINTER(count_type), ctypes.POINTER(count_type)]
+    query.restype = ctypes.c_int
+    fd = os.open(location, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for attach_type in (0, 1):  # Linux UAPI BPF_CGROUP_INET_INGRESS and _EGRESS
+            ids = set()
+            for flags in (0, 1):    # directly attached, then BPF_F_QUERY_EFFECTIVE
+                count, attach_flags = count_type(64), count_type()
+                programs = (count_type * count.value)()
+                if query(fd, attach_type, flags, ctypes.byref(attach_flags), programs, ctypes.byref(count)) != 0:
+                    return False
+                found = set(programs[:count.value]) - {0}
+                if not found or (flags == 0 and len(found) != 1) or not ids <= found:
+                    return False
+                ids = found
+        return True
+    finally:
+        os.close(fd)
+
+
+def authorize_network(proc, unit, allowed, run, *, filters=packet_filters, wait=5):
+    """A new blocked worker receives input only after the real unit and kernel policy agree."""
+    deadline = time.monotonic() + wait
+    name = unit + ".service"
+    group = "/system.slice/" + name
+    keys = {"Id", "ActiveState", "ControlGroup", "IPAddressAllow", "IPAddressDeny"}
+    expected = {ipaddress.ip_network(address) for address in allowed}
+    if not _FETCH_UNIT.fullmatch(name):
+        return False
+    try:
+        while proc.poll() is None and time.monotonic() < deadline:
+            reply = run(["/usr/bin/systemctl", "show", "--no-pager", "--property=" + ",".join(sorted(keys)), name],
+                        capture_output=True, text=True, timeout=2, check=False)
+            if reply.returncode == 0:
+                rows = reply.stdout.splitlines()
+                fields = dict(line.split("=", 1) for line in rows)
+                if (len(rows) == len(keys) and fields.keys() == keys
+                        and fields["Id"] == name and fields["ControlGroup"] == group
+                        and fields["ActiveState"] == "active"
+                        and {ipaddress.ip_network(a) for a in fields["IPAddressDeny"].split()}
+                        == {ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0")}
+                        and {ipaddress.ip_network(a) for a in fields["IPAddressAllow"].split()} == expected):
+                    if not filters(Path("/sys/fs/cgroup" + group)):
+                        return False
+                    proc.stdin.write(NETWORK_READY)
+                    return True
+            time.sleep(0.05)
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        pass
+    return False
 
 
 def reserve(root, unit):

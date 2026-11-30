@@ -2,6 +2,12 @@
 
 ## Dev44 software management work branch
 
+### Shared downloader on Ryzen
+
+The npm and Ubuntu image fetchers now wait for the installer to verify the exact transient unit, its address policy, and effective kernel ingress and egress filters. Only then can a blocked connection to a known live loopback listener count as a packet drop. The npm worker connects to pinned IPv4 registry addresses using hostname TLS without DNS, proxies, redirects or npm execution. It streams integrity-addressed content that the installer rehashes before publication.
+
+A networked disposable Ubuntu guest on Ryzen used the real systemd filters to publish an npm dependency plan, install and rehash the pinned OpenCode and browser bundles, and fetch and verify the Ubuntu 26.04 KVM image against the official signed manifest. A separate offline disposable guest exercised the native APT install and removal guard with signed Ubuntu package data. These checks leave the installed StyNpilot version and host package database unchanged. The remaining acceptance work includes testing offline npm installation, live host KVM provisioning, and exact packaged runtime qualification.
+
 ### Independent Ryzen handoff reconciliation
 
 The exact checkpoint `0342ff56bc091905cc853e58456da4ef88d715a4` preserves the second Dev44 work session. It adds passkey-bound review of a narrow class of signed Ubuntu APT hooks, a dispatch confirmation from the owner service, an APT transaction hook that examines the locked package-manager plan, and a portable library for publisher-signed AppImages, Linux binaries, and GGUF models. The records and artifacts remain development work. The exact checkout requires independent review and disposable-guest verification before activation.

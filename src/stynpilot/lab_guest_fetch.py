@@ -20,9 +20,17 @@ import urllib.request
 BASE = "https://cloud-images.ubuntu.com/releases/resolute/release/"
 IMAGE = "ubuntu-26.04-server-cloudimg-amd64.img"
 FILES = (("SHA256SUMS", 1 << 20), ("SHA256SUMS.gpg", 64 << 10), (IMAGE, 2 << 30))
+NETWORK_READY = b"STYNPILOT_FETCH_NETWORK_READY\n"
 
 
-def ipv4_cell(port):
+def public_ipv4(address):
+    ip = ipaddress.IPv4Address(address)
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
+        raise ValueError("non-public download address")
+    return ip
+
+
+def ipv4_cell(port, *, packet_filters_verified=False):
     """The installer keeps a verified listening canary alive outside this service's IP policy."""
     for family in (socket.AF_UNIX, socket.AF_INET6):
         try:
@@ -37,17 +45,24 @@ def ipv4_cell(port):
         probe.settimeout(2)
         try:
             probe.connect(("127.0.0.1", port))
+        except TimeoutError:
+            return packet_filters_verified
         except OSError as error:
             return error.errno in (errno.EACCES, errno.EPERM)
     return False
+
+
+def network_ready(port, stream):
+    verified = stream.readline(len(NETWORK_READY) + 1) == NETWORK_READY
+    return verified and ipv4_cell(port, packet_filters_verified=verified)
 
 
 class PinnedHTTPS(urllib.request.HTTPSHandler):
     def __init__(self, addresses, host="cloud-images.ubuntu.com"):
         super().__init__(context=ssl.create_default_context())
         self.host = host
-        self.addresses = tuple(ipaddress.IPv4Address(address) for address in addresses)
-        if not 1 <= len(self.addresses) <= 32 or any(not address.is_global for address in self.addresses):
+        self.addresses = tuple(public_ipv4(address) for address in addresses)
+        if not 1 <= len(self.addresses) <= 32:
             raise ValueError("invalid download addresses")
 
     def https_open(self, request):
@@ -92,7 +107,7 @@ class _Capped:
 
 
 def main(out=None, probe=None, opener=None, addresses=(), canary=None):
-    if not (ipv4_cell(canary) if probe is None else probe()):
+    if not (network_ready(canary, sys.stdin.buffer) if probe is None else probe()):
         return 4
     out = out or sys.stdout.buffer
     try:

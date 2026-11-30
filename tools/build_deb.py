@@ -19,7 +19,8 @@ from stynpilot import __version__, debfile, dev_lab_source          # noqa: E402
 DEPENDS = ["python3 (>= 3.11)", "python3-cryptography", "python3-jwt", "python3-starlette", "python3-uvicorn",
            "python3-httpx", "python3-pydantic", "python3-pydantic-settings", "python3-sse-starlette",
            "python3-httpx-sse", "python3-jsonschema", "python3-multipart", "python3-anyio",
-           "python3-typing-extensions", "python3-typing-inspection", "polkitd | policykit-1", "ca-certificates"]
+           "python3-typing-extensions", "python3-typing-inspection", "polkitd | policykit-1", "ca-certificates",
+           "libbpf1"]
 
 
 def deb_version():

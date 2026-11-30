@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import os
 import secrets
@@ -26,7 +25,7 @@ import time
 from pathlib import Path
 
 from .. import dev_lab_guest, dev_lab_policy
-from ..lab_guest_fetch import BASE, FILES, IMAGE
+from ..lab_guest_fetch import BASE, FILES, IMAGE, public_ipv4
 from . import apt, fetch_lifecycle
 
 CACHE = Path("/var/lib/stynpilot-lab-guest")
@@ -58,8 +57,9 @@ def addresses(resolve=socket.getaddrinfo):
     for family, _, _, _, address in resolve(HOST, 443, family=socket.AF_INET, proto=socket.IPPROTO_TCP):
         if family != socket.AF_INET:
             raise GuestError("lab_guest_host_address_not_ipv4")
-        ip = ipaddress.IPv4Address(address[0])
-        if not ip.is_global:
+        try:
+            ip = public_ipv4(address[0])
+        except ValueError:
             raise GuestError("lab_guest_host_address_not_public")
         found.add("%s/%d" % (ip, ip.max_prefixlen))
     if not found or len(found) > 32:
@@ -83,20 +83,6 @@ def fetch_command(unit, allowed, canary):
     cmd += ["--property=" + p for p in properties]
     return cmd + ["--", "/usr/bin/python3", "-IB", "-c", _ENTRY, str(canary),
                   *(value.removesuffix("/32") for value in allowed)]
-
-
-def loopback_canary():
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(4)
-        listener.settimeout(2)
-        with socket.create_connection(listener.getsockname(), 2), listener.accept()[0]:
-            pass
-        return listener
-    except OSError:
-        listener.close()
-        raise GuestError("lab_guest_loopback_canary_unavailable") from None
 
 
 def receive(stream, folder):
@@ -131,9 +117,11 @@ class GuestCache:
     """The one root-held, signature-verified guest image; one asynchronous fetch at a time."""
 
     def __init__(self, cache=CACHE, *, popen=subprocess.Popen, run=subprocess.run, resolve=socket.getaddrinfo,
+                 authorize=fetch_lifecycle.authorize_network,
                  verify=dev_lab_guest.verify_base_image, statvfs=os.statvfs, tools=TOOLS):
         self.cache, self.popen, self.run, self.resolve = Path(cache), popen, run, resolve
         self.verify, self.statvfs, self.tools = verify, statvfs, tools
+        self.authorize = authorize
         self.lock = threading.Lock()
         self.job = None
         self.held = False
@@ -207,10 +195,14 @@ class GuestCache:
         state, error, proc, canary, reservation = "failed", None, None, None, None
         try:
             scratch.mkdir(mode=0o700)
-            canary = loopback_canary()
+            canary = fetch_lifecycle.loopback_canary()
             reservation = fetch_lifecycle.reserve(self.cache, unit)
-            proc = self.popen(fetch_command(unit, addresses(self.resolve), canary.getsockname()[1]), stdin=subprocess.DEVNULL,
+            allowed = addresses(self.resolve)
+            proc = self.popen(fetch_command(unit, allowed, canary.getsockname()[1]), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if not self.authorize(proc, unit, allowed, self.run):
+                raise GuestError("lab_guest_fetch_egress_not_restricted")
+            proc.stdin.close()
             fetch_lifecycle.extract_and_check(
                 proc, scratch, extract=receive, refusal=GuestError, exit_codes=EXIT,
                 archive_invalid="lab_guest_fetch_unexpected", worker_failed="lab_guest_fetch_failed",

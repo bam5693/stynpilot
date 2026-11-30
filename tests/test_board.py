@@ -11,6 +11,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from stynpilot import board as cc
 from stynpilot.board import Board, Denied
@@ -510,9 +511,9 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(set(self.server.tools), set(cc.TOOLS))
         for name in self.server.tools:
             self.assertFalse(FORBIDDEN & set(name.split("_")), name)
-        for name in ("commander_task_list", "commander_task_summary"):
+        for name in ("commander_task_list", "commander_task_summary", "commander_note_read"):
             self.assertTrue(self.server.annotations[name]["readOnlyHint"])
-        for name in set(cc.TOOLS) - {"commander_task_list", "commander_task_summary"}:
+        for name in set(cc.TOOLS) - {"commander_task_list", "commander_task_summary", "commander_note_read"}:
             note = self.server.annotations[name]
             self.assertFalse(note["readOnlyHint"] or note["destructiveHint"] or note["openWorldHint"], name)
 
@@ -650,3 +651,46 @@ class Dev48RoleTests(unittest.TestCase):
         tasks = again.list_tasks("chatgpt-client", "app", include_finished=True)
         self.assertEqual([(t["task_id"], t["role"]) for t in tasks], [(old["task_id"], "code")])
         self.assertEqual(again.create("chatgpt-client", "app", "After", claims=["path:new.py"], role="test")["role"], "test")
+
+
+class Dev48NoteTests(unittest.TestCase):
+    """Dev48: shared persistent project notes (memory and handoffs between assistants)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.chmod(self.tmp, 0o700)
+        self.board = Board(self.tmp / "b.sqlite3")
+        self.board.enroll_assistant("chatgpt-client", "chatgpt", "chatgpt", ["app"], can_assign=True)
+        self.board.enroll_assistant("claude-client", "claude", "claude", ["app", "other"])
+
+    def test_notes_are_shared_persistent_and_project_scoped(self):
+        self.board.note_put("claude-client", "app", "handoff", "Roles done; next: review chain.\nSee DEV48_HANDOFF.md")
+        again = Board(self.tmp / "b.sqlite3")                                # survives a restart
+        note = again.notes("chatgpt-client", "app", "handoff")
+        self.assertEqual((note["text"], note["author"], note["untrusted_text"]),
+                         ("Roles done; next: review chain.\nSee DEV48_HANDOFF.md", "claude", True))
+        self.assertEqual([n["key"] for n in again.notes("chatgpt-client", "app")["notes"]], ["handoff"])
+        with self.assertRaises(Denied) as no:
+            again.notes("chatgpt-client", "other")
+        self.assertEqual(no.exception.code, "project_not_authorized")
+        again.note_put("chatgpt-client", "app", "handoff", "")
+        with self.assertRaises(Denied) as gone:
+            again.notes("claude-client", "app", "handoff")
+        self.assertEqual(gone.exception.code, "note_not_found")
+
+    def test_keys_sizes_and_counts_are_bounded(self):
+        for bad in ("Handoff", "../x", "", "a" * 49, 7):
+            with self.assertRaises(Denied, msg=bad) as e:
+                self.board.note_put("claude-client", "app", bad, "x")
+            self.assertEqual(e.exception.code, "bad_note_key")
+        with self.assertRaises(Denied):
+            self.board.note_put("claude-client", "app", "big", "x" * 4001)
+        from stynpilot import board as board_mod
+        with patch.object(board_mod, "MAX_NOTES", 2):
+            self.board.note_put("claude-client", "app", "a", "1")
+            self.board.note_put("claude-client", "app", "b", "2")
+            self.board.note_put("claude-client", "app", "a", "updated")      # updating an existing key is fine
+            with self.assertRaises(Denied) as full:
+                self.board.note_put("claude-client", "app", "c", "3")
+            self.assertEqual(full.exception.code, "too_many_notes")

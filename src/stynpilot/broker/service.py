@@ -122,11 +122,12 @@ class BrokerService:
         approving = isinstance(payload, dict) and (
             (msg.get("op") == "backup_admin" and payload.get("action") == "restore_root")
             or (msg.get("op") == "runner_admin" and payload.get("action") in
-                ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access",
+                ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access", "apt_recovery",
                  *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS, REPOSITORY_SHARE, "batch", "deckplay_publish", "local_ai_contain", "local_ai_contain_rollback", "repository_mirror_sync", "board_enroll", "tool_install"))
             or (msg.get("op") == "repository_credential_install" and payload.get("action") in SECRET_ACTIONS))
         exclusive = approving or (msg.get("op") == "runner" and msg.get("call") in
                                   ("inference_claim", "inference_finish", "lab_start", "lab_cancel", "lab_checkout", "lab_fetch",
+                                   "user_service_change",
                                    "archive_capture_start", "archive_capture_cancel"))
         try:
             with root_restore.admission(state, exclusive=exclusive):
@@ -156,7 +157,7 @@ class BrokerService:
             if op == "challenge":
                 payload = message.get("payload")
                 if isinstance(payload, dict) and payload.get("kind") == "runner" and (
-                        payload.get("action") == "software_profile"
+                        payload.get("action") in ("software_profile", "service_profile")
                         or payload.get("action") == "software_publisher" and payload.get("mode") == "revoke"):
                     return {"ok": True, "challenge": self.executor.challenge(payload, message.get("decision"))}
                 if not self._busy.acquire(blocking=False):
@@ -209,7 +210,7 @@ class BrokerService:
                         "vault_drill": lambda: vault.drill(manual=True)}[op]
                 return {"ok": True, "result": call()}
             if op == "runner":
-                if message.get("call") in ("software_install_routine", "software_artifact_change"):
+                if message.get("call") in ("software_install_routine", "software_artifact_change", "user_service_change"):
                     if confirm is None:
                         return {"ok": False, "error": "software_dispatch_confirmation_required"}
                     if not self._busy.acquire(blocking=False):
@@ -244,7 +245,7 @@ class BrokerService:
             if op in ("install", "rollback", "upgrade", "release", "deny", "runner_admin", "passkey_admin", "backup_admin"):
                 payload = message.get("payload")
                 if (op in ("runner_admin", "deny") and isinstance(payload, dict) and payload.get("kind") == "runner"
-                        and (payload.get("action") == "software_profile"
+                        and (payload.get("action") in ("software_profile", "service_profile")
                              or payload.get("action") == "software_publisher" and payload.get("mode") == "revoke")):
                     method = self.executor.runner_admin if op == "runner_admin" else self.executor.deny
                     return {"ok": True, "result": method(payload, message.get("proof"), message.get("challenge"))}
@@ -568,6 +569,9 @@ class BrokerClient:
 
     def change_artifact(self, client, arguments, *, confirm):
         return self._delegated("software_artifact_change", {**arguments, "client": client}, confirm)
+
+    def change_user_service(self, client, arguments, *, confirm):
+        return self._delegated("user_service_change", {**arguments, "client": client}, confirm)
 
     def _delegated(self, operation, arguments, confirm):
         try:

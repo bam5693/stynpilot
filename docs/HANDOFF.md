@@ -2,6 +2,14 @@
 
 ## Dev44 software management work branch
 
+### Native authorization and user service lifecycle
+
+APT's guarded hook requests the current delegated authority only once the native package manager holds its frontend lock and presents the exact reviewed transaction. The installer records the rollback snapshot before any package changes. The Ubuntu recovery request can restore an interrupted transaction whose package database is clean and whose installed versions still match the reviewed plan. It requires a new owner passkey decision for the exact failed request and snapshot. Recovery preserves unrelated package state and requires native review if the outcome includes ambiguous changes.
+
+The elevated APT path records the digest of each reviewed hook file and requires that the path be absent at the native install boundary. Rollback removes the newly created hook only when its bytes still match the reviewed archive. A later owner edit blocks recovery before package removal. The disposable Ryzen APT test exercised the actual Ubuntu virtualization helper and confirmed both cases.
+
+`services.discover` and `services.status` inventory existing user systemd services and report native state. A single `services.request-profile` passkey decision authorizes a named group of service definitions and permitted actions for a bounded time. `services.change` supports start, stop, restart, startup enable/disable, and bounded CPU, memory and task configuration. It runs through the owner's user manager, checks the current definition and client authority again, refuses changes while a managed workload holds the device, and journals the result. A disposable Ryzen guest exercised those operations, grant persistence, suspension, resume and revocation against a real user systemd manager. System services, desktop application launch and boot restoration of the managed Ollama unit remain outside this adapter.
+
 ### Shared downloader on Ryzen
 
 The npm and Ubuntu image fetchers now wait for the installer to verify the exact transient unit, its address policy, and effective kernel ingress and egress filters. Only then can a blocked connection to a known live loopback listener count as a packet drop. The npm worker connects to pinned IPv4 registry addresses using hostname TLS without DNS, proxies, redirects or npm execution. It streams integrity-addressed content that the installer rehashes before publication.

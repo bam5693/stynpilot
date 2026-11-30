@@ -1,0 +1,286 @@
+"""Owner-approved lifecycle for existing user systemd services."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import pwd
+import re
+import secrets
+from datetime import datetime, timezone
+
+from ..local_ai_containment import owner_systemctl, restorable
+from ..local_ai_readiness import UNIT as MANAGED_OLLAMA
+from ..managed_activity import ActivityError
+from .software_profiles import CLIENT, MAX_DAYS, MODES, SHA256, ProfileError
+
+ACTION = "service_profile"
+SERVICE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}\.service\Z")
+STATES = frozenset({"loaded", "not-found", "masked", "error", "bad-setting", "merged"})
+ACTIVE = frozenset({"active", "reloading", "inactive", "failed", "activating", "deactivating", "maintenance", "refreshing"})
+STARTUP = frozenset({"enabled", "enabled-runtime", "linked", "linked-runtime", "alias", "masked", "masked-runtime",
+                     "static", "disabled", "indirect", "generated", "transient", "bad", "not-found", ""})
+CONTROL = frozenset({"start", "stop", "restart", "enable", "disable", "configure"})
+LIFECYCLE = ("Id", "LoadState", "ActiveState", "UnitFileState")
+IDENTITY = ("FragmentPath", "DropInPaths", "NeedDaemonReload", "Type", "User", "NoNewPrivileges", "ExecCondition",
+            "ExecStartPre", "ExecStart", "ExecStartPost", "ExecStop", "ExecStopPost", "ExecReload", "Environment",
+            "EnvironmentFiles", "WorkingDirectory", "RootDirectory", "RootImage", "Requires", "Requisite", "BindsTo",
+            "PartOf", "Conflicts", "Wants", "PropagatesStopTo", "OnFailure", "OnSuccess", "JoinsNamespaceOf",
+            "FailureAction", "SuccessAction", "Restart")
+EXEC_FIELDS = tuple(field for field in IDENTITY if field.startswith("Exec"))
+EXEC_PATH = re.compile(r"\{ path=([^; ]+) ; ")
+EXEC_RUNTIME = re.compile(r" ; start_time=\[[^\]]*\] ; stop_time=\[[^\]]*\] ; pid=[0-9]+ ; code=[^;{}]* ; status=[^;{}]* \}")
+EMPTY_IF_OMITTED = frozenset((*EXEC_FIELDS, "EnvironmentFiles"))
+UNIT_SETS = ("Requires", "Requisite", "BindsTo", "PartOf", "Conflicts", "Wants", "PropagatesStopTo", "OnFailure",
+             "OnSuccess", "JoinsNamespaceOf")
+COMMAND_RUNNERS = re.compile(r"(?:ba|da|fi|z|tc|c|k)?sh|env|node(js)?|deno|bun|python[0-9.]*|perl|ruby|php|lua|"
+                             r"systemctl|systemd.*|sudo|pkexec|doas|make|gmake|nix|git|flatpak|docker|podman", re.I)
+LIMITS = {"memory_mib": (16, 32768, "MemoryMax", lambda v: f"{v}M"),
+          "cpu_percent": (10, 1600, "CPUQuota", lambda v: f"{v}%"),
+          "tasks": (4, 4096, "TasksMax", str)}
+
+
+def allowed_unit(unit):
+    return bool(type(unit) is str and SERVICE.fullmatch(unit)
+                and (unit == MANAGED_OLLAMA or not unit.lower().startswith(("stynpilot", "dbus", "systemd", "gpg-agent",
+                                                                            "ssh-agent", "pipewire", "wireplumber"))))
+
+
+def require(ok, code="service_profile_invalid"):
+    if not ok:
+        raise ProfileError(code)
+
+
+def check(payload, owner, device, now):
+    modes = {"kind", "action", "name", "owner", "device", "client", "mode", "days", "revision", "expires_at"}
+    if payload.get("mode") == "grant":
+        modes |= {"authority", "targets", "operations"}
+    require(payload.keys() == modes and payload["kind"] == "runner" and payload["action"] == ACTION
+            and payload["name"] == "user-services" and (payload["owner"], payload["device"]) == (owner, device)
+            and type(payload["client"]) is str and CLIENT.fullmatch(payload["client"])
+            and type(payload["mode"]) is str and payload["mode"] in MODES
+            and type(payload["days"]) is int and type(payload["revision"]) is int and payload["revision"] >= 0)
+    if payload["mode"] == "grant":
+        targets, operations = payload["targets"], payload["operations"]
+        require(1 <= payload["days"] <= MAX_DAYS and type(payload["authority"]) is str
+                and SHA256.fullmatch(payload["authority"]) and type(targets) is dict and 1 <= len(targets) <= 12
+                and all(allowed_unit(unit) and type(value) is str and SHA256.fullmatch(value)
+                        for unit, value in targets.items())
+                and type(operations) is list and 1 <= len(operations) <= len(CONTROL)
+                and all(type(value) is str and value in CONTROL for value in operations)
+                and len(set(operations)) == len(operations))
+        require(MANAGED_OLLAMA not in targets or not set(operations) & {"enable", "disable", "configure"},
+                "managed_service_startup_or_limits_require_review")
+    else:
+        require(payload["days"] == 0)
+    try:
+        until = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        raise ProfileError("service_profile_invalid") from None
+    require(0 < until.timestamp() - now <= 3600, "plan_invalid_or_expired")
+
+
+def summary(payload):
+    if payload["mode"] != "grant":
+        return ["%s user service permissions on device ending %s."
+                % (payload["mode"].capitalize(), payload["device"][-4:])]
+    return ["Authorize %s to manage these existing user services for %d days on device ending %s."
+            % (payload["client"], payload["days"], payload["device"][-4:]),
+            "Permitted operations are %s." % ", ".join(payload["operations"]),
+            *["Service definition recorded for %s (%s)." % (name, digest[:12])
+              for name, digest in sorted(payload["targets"].items())],
+            "Starting a service runs its existing configuration as your user. Startup changes affect your next sign-in.",
+            "The grant can be revoked or suspended. A service operation already admitted may finish."]
+
+
+class Services:
+    def __init__(self, runs, uid, *, systemctl=owner_systemctl):
+        self.runs, self.uid, self.systemctl = runs, uid, systemctl
+        with runs._tx() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS service_policy (id INTEGER PRIMARY KEY CHECK(id=1), "
+                       "revision INTEGER NOT NULL, suspended INTEGER NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO service_policy VALUES (1, 0, 0)")
+            db.execute("CREATE TABLE IF NOT EXISTS service_grants (client TEXT PRIMARY KEY, expires REAL NOT NULL, "
+                       "approval TEXT NOT NULL, authority TEXT NOT NULL, targets TEXT NOT NULL, operations TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS service_history (id TEXT PRIMARY KEY, started REAL NOT NULL, "
+                       "client TEXT NOT NULL, approval TEXT NOT NULL, unit TEXT NOT NULL, operation TEXT NOT NULL, "
+                       "outcome TEXT NOT NULL)")
+
+    def _call(self, *argv):
+        try:
+            return self.systemctl(self.uid, list(argv))
+        except (ActivityError, OSError, ValueError):
+            raise ProfileError("user_service_manager_unavailable") from None
+
+    def _show(self, unit, properties):
+        require(allowed_unit(unit), "service_is_protected_or_invalid")
+        rows = self._call("show", "--all", "--no-pager", "--property=" + ",".join(properties), "--", unit).splitlines()
+        try:
+            fields = dict(line.split("=", 1) for line in rows)
+        except ValueError:
+            raise ProfileError("service_status_unverified") from None
+        missing = set(properties) - fields.keys()
+        require(len(fields) == len(rows) and fields.keys() <= set(properties) and missing <= EMPTY_IF_OMITTED,
+                "service_status_unverified")
+        fields.update(dict.fromkeys(missing, ""))
+        return fields
+
+    def list(self):
+        installed = self._call("list-unit-files", "--type=service", "--no-pager", "--no-legend")
+        live = self._call("list-units", "--type=service", "--all", "--plain", "--no-pager", "--no-legend")
+        found = {}
+        for line in installed.splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and allowed_unit(fields[0]) and fields[1] in STARTUP:
+                found[fields[0]] = {"unit": fields[0], "startup": fields[1]}
+        for line in live.splitlines():
+            fields = line.split(maxsplit=4)
+            if len(fields) >= 4 and allowed_unit(fields[0]) and fields[1] in STATES and fields[2] in ACTIVE:
+                found.setdefault(fields[0], {"unit": fields[0]}).update(load=fields[1], activity=fields[2])
+        return {"services": [found[name] for name in sorted(found)[:128]], "truncated": len(found) > 128}
+
+    def inspect(self, unit):
+        row = self._show(unit, LIFECYCLE)
+        require(row["Id"] == unit and row["LoadState"] in STATES and row["ActiveState"] in ACTIVE
+                and row["UnitFileState"] in STARTUP, "service_status_unverified")
+        return {"unit": unit, "load": row["LoadState"], "activity": row["ActiveState"],
+                "startup": row["UnitFileState"] or "not-found"}
+
+    def _definition(self, unit):
+        fields = self._show(unit, LIFECYCLE + IDENTITY)
+        require(fields["Id"] == unit and fields["LoadState"] == "loaded" and fields["NeedDaemonReload"] == "no"
+                and fields["NoNewPrivileges"] == "yes" and fields["User"] == "" and fields["ExecStart"]
+                and fields["SuccessAction"] == fields["FailureAction"] == "none"
+                and not any(fields[name] for name in ("RootDirectory", "RootImage", "EnvironmentFiles")),
+                "service_definition_requires_owner_setup")
+        home = Path(pwd.getpwuid(self.uid).pw_dir)
+        for key in EXEC_FIELDS:
+            if fields[key]:
+                programs = [Path(path) for path in EXEC_PATH.findall(fields[key])]
+                stable, observations = EXEC_RUNTIME.subn(" }", fields[key])
+                require(bool(programs) and len(programs) == fields[key].count("{ path=")
+                        and len(programs) == observations and " ; start_time=" not in stable
+                        and all(".." not in path.parts and not COMMAND_RUNNERS.fullmatch(path.name)
+                                and (path.parent == Path("/usr/bin") or path.is_relative_to(home / ".local/opt"))
+                                for path in programs), "service_executable_requires_owner_setup")
+                fields[key] = stable
+        protected = ("stynpilot", "StyNpilot-Projects", "deckplay")
+        for key in IDENTITY:
+            if key not in ("FragmentPath", "DropInPaths", "Conflicts", "WorkingDirectory"):
+                require(not any(part.casefold() in fields[key].casefold() for part in protected),
+                        "service_definition_depends_on_protected_state")
+        require(not any(part.casefold() in fields["WorkingDirectory"].casefold() for part in protected),
+                "service_definition_depends_on_protected_state")
+        for key in UNIT_SETS:
+            fields[key] = " ".join(sorted(fields[key].split()))
+        return {key: fields[key] for key in IDENTITY if key != "DropInPaths"}
+
+    def identity(self, unit):
+        return hashlib.sha256(json.dumps(self._definition(unit), sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def _state(db):
+        return db.execute("SELECT revision,suspended FROM service_policy WHERE id=1").fetchone()
+
+    def status(self, client):
+        with self.runs._tx() as db:
+            revision, paused = self._state(db)
+            found = db.execute("SELECT expires,approval,targets,operations FROM service_grants WHERE client=?",
+                               (client,)).fetchone()
+            grant = dict(found) if found is not None else None
+            if grant is not None:
+                for key in ("targets", "operations"):
+                    grant[key] = json.loads(grant[key])
+            audit = [dict(row) for row in db.execute("SELECT id,started,unit,operation,approval,outcome FROM service_history "
+                                                     "WHERE client=? ORDER BY started DESC LIMIT 20", (client,))]
+            return {"revision": revision, "suspended": bool(paused), "grant": grant, "history": audit}
+
+    def apply(self, payload, approval):
+        mode, client = payload["mode"], payload["client"]
+        with self.runs._tx() as db:
+            revision, paused = self._state(db)
+            require(revision == payload["revision"], "service_profile_changed")
+            if mode == "grant":
+                db.execute("INSERT OR REPLACE INTO service_grants VALUES (?,?,?,?,?,?)",
+                           (client, self.runs.clock() + payload["days"] * 86400, approval, payload["authority"],
+                            json.dumps(payload["targets"]), json.dumps(payload["operations"])))
+            elif mode == "revoke":
+                db.execute("DELETE FROM service_grants WHERE client=?", (client,))
+            else:
+                paused = int(mode == "suspend")
+            db.execute("UPDATE service_policy SET revision=?,suspended=? WHERE id=1", (revision + 1, paused))
+        return {"ok": True, "revision": revision + 1, "mode": mode}
+
+    def change(self, client, unit, mode, settings, confirm):
+        require(type(mode) is str and mode in CONTROL and allowed_unit(unit) and type(settings) is dict)
+        require(not settings if mode != "configure" else bool(settings) and settings.keys() <= LIMITS.keys())
+        if unit == MANAGED_OLLAMA:
+            require(mode in {"start", "stop", "restart"}, "managed_service_startup_or_limits_require_review")
+        properties = {}
+        for key, value in settings.items():
+            low, high, native, encode = LIMITS[key]
+            require(type(value) is int and low <= value <= high)
+            properties[native] = encode(value)
+        before = self.inspect(unit)
+        identity = self.identity(unit)
+        if mode in ("enable", "disable"):
+            require(before["startup"] in ("enabled", "disabled"), "service_startup_change_unsupported")
+        authority = confirm()
+        job = secrets.token_hex(16)
+        with self.runs._tx() as db:
+            _, paused = self._state(db)
+            grant = db.execute("SELECT * FROM service_grants WHERE client=?", (client,)).fetchone()
+            require(not paused and grant is not None and grant["expires"] > self.runs.clock()
+                    and grant["authority"] == authority and json.loads(grant["targets"]).get(unit) == identity
+                    and mode in json.loads(grant["operations"]), "service_profile_inactive_or_changed")
+            db.execute("INSERT INTO service_history VALUES (?,?,?,?,?,?,?)",
+                       (job, self.runs.clock(), client, grant["approval"], unit, mode, "admitted"))
+        outcome = "unverified"
+        try:
+            if mode == "configure":
+                outcomes = self._configure(unit, properties)
+            elif mode in ("enable", "disable"):
+                self._call(mode, "--", unit)
+            else:
+                self._call("--job-mode=fail", mode, "--", unit)
+            after = self.inspect(unit)
+            if mode != "configure":
+                key = "startup" if mode in ("enable", "disable") else "activity"
+                desired = {"start": "active", "restart": "active", "stop": "inactive",
+                           "enable": "enabled", "disable": "disabled"}
+                require(after[key] == desired[mode], "service_outcome_unverified")
+            outcome = "done"
+            return {"ok": True, "audit_id": job, **after,
+                    **({"effective_properties": outcomes} if mode == "configure" else {})}
+        finally:
+            with self.runs._tx() as db:
+                db.execute("UPDATE service_history SET outcome=? WHERE id=?", (outcome, job))
+
+    def _configure(self, unit, requested):
+        names = ("MemoryHigh", "MemoryMax", "MemorySwapMax", "TasksMax", "CPUQuotaPerSecUSec")
+        before = self._show(unit, names)
+        try:
+            previous = dict(arg.split("=", 1) for arg in restorable(before))
+        except ActivityError:
+            raise ProfileError("service_configuration_baseline_unverified") from None
+        baseline = {key: previous[key] for key in requested}
+
+        def apply(settings):
+            self._call("set-property", "--", unit, *(key + "=" + value for key, value in settings.items()))
+
+        try:
+            apply(requested)
+            returned = self._show(unit, names)
+            current = dict(arg.split("=", 1) for arg in restorable(returned))
+            expected = requested.copy()
+            if "MemoryMax" in expected:
+                expected["MemoryMax"] = str(int(expected["MemoryMax"][:-1]) << 20)
+            require(all(current[key] == value for key, value in expected.items()), "service_configuration_unverified")
+            return expected
+        except (ActivityError, ProfileError):
+            try:
+                apply(baseline)
+                require(self._show(unit, names) == before, "service_configuration_recovery_unverified")
+            except ProfileError:
+                raise ProfileError("service_configuration_recovery_unverified") from None
+            raise ProfileError("service_configuration_failed_previous_limits_restored") from None

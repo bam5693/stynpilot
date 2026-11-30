@@ -43,6 +43,7 @@ import pwd
 import re
 import secrets
 import shutil
+import stat
 import sys
 import sqlite3
 import threading
@@ -59,7 +60,7 @@ from .. import backup, release, vault
 from . import apt
 from .. import runner as runner_policy
 from .jobs import JobError
-from . import archive_jobs, batch, gitlab_service, lab, repository_auth
+from . import archive_jobs, batch, gitlab_service, lab, repository_auth, service_profiles
 from .selftest import clean_diagnostics
 from .passkeys import PasskeyError
 from .release_authority import AuthorityError, _write_private
@@ -69,6 +70,7 @@ from .upgrade import UpgradeRefused, Upgrader
 
 PUBLISH = "deckplay_publish"
 CONTAIN, UNCONTAIN = "local_ai_contain", "local_ai_contain_rollback"
+APT_RECOVERY = "apt_recovery"
 _CONTAIN_NAME = "stynpilot-local-ollama"
 _PUBLISH_KEYS = frozenset({"client", "checkout_request", "plan", "plan_sha256", "branch", "work_commit", "work_tree",
                            "expected_remote", "anchor_ref", "destination"})
@@ -181,6 +183,13 @@ class Runs:
             db.execute("UPDATE runs SET state=?, result=?, finished=? WHERE request_id=?",
                        (state, json.dumps(result, sort_keys=True), self.clock(), request_id))
 
+    def checkpoint_running(self, request_id, result):
+        with self._tx() as db:
+            updated = db.execute("UPDATE runs SET result=? WHERE request_id=? AND state='running'",
+                                 (json.dumps(result, sort_keys=True), request_id))
+            if updated.rowcount != 1:
+                raise ExecutionDenied("package_transaction_record_missing")
+
     def unsettled_rotations(self):
         """Installer-side key rotations recorded as interrupted ('in_progress'), to be settled with their real outcome."""
         with self._tx() as db:
@@ -278,6 +287,7 @@ class Executor:
         for sub in ("snapshots", "downloads", "attention", "attention-resolved"):
             (self.dir / sub).mkdir(exist_ok=True, mode=0o700)
         self.owner_uid = owner_uid
+        self.services = service_profiles.Services(self.runs, owner_uid)
         self.npm_plans = None                      # Dev43 dependency plans (created on first use)
         self.inference_settlement_fence = None
         self.upgrader = Upgrader(self, keys=release_keys, fetch=fetch_release, launch=launch_worker,
@@ -513,6 +523,10 @@ class Executor:
             return self._check_passkey_payload(payload)
         if payload.get("kind") == "runner" and payload.get("action") == "software_profile":
             return self._check_software_profile(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == service_profiles.ACTION:
+            return self._check_service_profile(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == APT_RECOVERY:
+            return self._check_apt_recovery(payload)
         self._settle_upgrades()
         if any(self.upgrader.is_job(r) for r in self.runs.running()):
             raise ExecutionDenied("an_upgrade_is_still_running")
@@ -576,6 +590,10 @@ class Executor:
         if decision == "approve" and payload.get("kind") == "runner" and passkey is None:
             if payload.get("action") == "software_profile":
                 raise ExecutionDenied("software_profile_requires_passkey")
+            if payload.get("action") == service_profiles.ACTION:
+                raise ExecutionDenied("service_profile_requires_passkey")
+            if payload.get("action") == APT_RECOVERY:
+                raise ExecutionDenied("apt_recovery_requires_passkey")
             if payload.get("action") == "software_publisher":
                 raise ExecutionDenied("software_publisher_requires_passkey")
             if payload.get("action") == "settle_inference":
@@ -1264,6 +1282,17 @@ class Executor:
         """Execute owner-approved runner changes through the single proof gate."""
         if type(payload) is dict and payload.get("action") == "software_profile":
             return self._software_profile_admin(payload, proof_token, challenge)
+        if type(payload) is dict and payload.get("action") == service_profiles.ACTION:
+            self._check_service_profile(payload)
+            rid = self._decide(payload, proof_token, challenge, "approve", "runner")
+            try:
+                result = self.services.apply(payload, rid)
+            except service_profiles.ProfileError as denied:
+                result = {"ok": False, "stopped": denied.code, "changed_anything": False}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
+        if type(payload) is dict and payload.get("action") == APT_RECOVERY:
+            return self._recover_apt_request(payload, proof_token, challenge)
         if type(payload) is dict and payload.get("action") == "software_publisher" and payload.get("mode") == "revoke":
             from .software_profiles import ProfileError
             self._check_payload(payload)
@@ -1353,7 +1382,7 @@ class Executor:
                 raise ExecutionDenied("a_backup_or_restore_is_running_try_again") from None
         return self._batch_locked(payload, proof_token, challenge)
 
-    def _install_step(self, single, review):
+    def _install_step(self, single, review, batch_id):
         """One catalog install inside an approved batch: the single-install checks and change, under that step's own
         request ID (its download folder and rollback ledger entry). ``_install_apt`` raises only before the machine
         can change; every failure after that point is returned by ``_recover`` with its proven state."""
@@ -1361,7 +1390,7 @@ class Executor:
         rid = payload_hash(single)[0]
         try:
             result = self._install_apt(rid, content, reviewed_hashes=review["hashes"],
-                                       elevated=review["elevated"], apt_policy=review["apt_policy"])
+                                       elevated=review["elevated"], apt_policy=review["apt_policy"], approval_run=batch_id)
         except ExecutionDenied as stopped:
             return {"ok": False, "stopped": stopped.code, "changed_anything": False, "software": content["software"]}
         finally:
@@ -1397,7 +1426,7 @@ class Executor:
                     continue
                 self.runs.batch_step_start(manifest, index, rid)
                 try:
-                    result = self._install_step(single, files[str(index)]) if batch.is_install(step) else self._runner_do(single)
+                    result = self._install_step(single, files[str(index)], rid) if batch.is_install(step) else self._runner_do(single)
                 except Exception as error:      # after dispatch: never assumed harmless (e.g. a push whose reply was lost)
                     code = getattr(error, "code", None)
                     result = {"ok": False, "changed_anything": None, "action": batch.step_action(step),
@@ -1583,6 +1612,13 @@ class Executor:
         """GREEN runner operations (owner-only socket, no approval): refused while an upgrade runs."""
         if type(call) is not str or type(args) is not dict:
             raise ExecutionDenied("runner_call_invalid")
+        if call == "apt_recovery_status":
+            if set(args) != {"failed_request"}:
+                raise ExecutionDenied("apt_recovery_invalid")
+            return self._apt_recovery_context(args["failed_request"])[2]
+        if call in ("user_service_list", "user_service_status", "user_service_profile", "user_service_targets",
+                    "user_service_change"):
+            return self._user_services(call, args, confirm)
         if call in ("software_artifact_change", "software_artifact_status", "software_publisher_revision"):
             from .software_profiles import CLIENT, ProfileError
             client = args.get("client")
@@ -2412,6 +2448,53 @@ class Executor:
             raise ExecutionDenied("already_decided_or_used")
         return payload
 
+    def _check_service_profile(self, payload):
+        if self.passkeys is None or type(self.owner_uid) is not int or self.owner_uid <= 0:
+            raise ExecutionDenied("service_profile_requires_passkey")
+        try:
+            service_profiles.check(payload, self.owner, self.device, self.runs.clock())
+            state = self.services.status(payload["client"])
+            if state["revision"] != payload["revision"]:
+                raise ExecutionDenied("service_profile_changed")
+            if payload["mode"] == "grant" and any(
+                    self.services.identity(unit) != digest for unit, digest in payload["targets"].items()):
+                raise ExecutionDenied("service_definition_changed")
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("already_decided_or_used")
+        return payload
+
+    def _user_services(self, call, args, confirm):
+        keys = {"user_service_list": set(), "user_service_status": {"unit"}, "user_service_profile": {"client"},
+                "user_service_targets": {"units"}, "user_service_change": {"client", "unit", "mode", "settings"}}
+        if set(args) != keys[call] or type(self.owner_uid) is not int or self.owner_uid <= 0:
+            raise ExecutionDenied("user_service_request_invalid")
+        if "client" in args and (type(args["client"]) is not str or not service_profiles.CLIENT.fullmatch(args["client"])):
+            raise ExecutionDenied("user_service_request_invalid")
+        try:
+            if call == "user_service_list":
+                return self.services.list()
+            if call == "user_service_status":
+                return self.services.inspect(args["unit"])
+            if call == "user_service_profile":
+                return self.services.status(args["client"])
+            if call == "user_service_targets":
+                units = args["units"]
+                if (type(units) is not list or not 1 <= len(units) <= 12
+                        or not all(service_profiles.allowed_unit(unit) for unit in units) or len(set(units)) != len(units)):
+                    raise ExecutionDenied("user_service_request_invalid")
+                return {unit: self.services.identity(unit) for unit in units}
+            if confirm is None:
+                raise ExecutionDenied("software_dispatch_confirmation_required")
+            with statelock.operation(self.dir):
+                self._no_other_change()
+                if managed_activity.held(self.dir):
+                    raise ExecutionDenied("managed_activity_busy")
+                return self.services.change(args["client"], args["unit"], args["mode"], args["settings"], confirm)
+        except (service_profiles.ProfileError, statelock.Busy, managed_activity.ActivityError) as error:
+            raise ExecutionDenied(error.code) from None
+
     def _software_profile_admin(self, payload, proof, challenge):
         from .software_profiles import ProfileError
         self._check_software_profile(payload)
@@ -2694,7 +2777,7 @@ class Executor:
             hashes = self._fetch_verified(pins, cache)
             notes, protected = self._inspect_downloads(pins, cache)
             hooks = self._reviewed_hooks(pins, protected, cache)
-            notes += ["%s ships APT hook %s, which starts %s." % hook for hook in hooks]
+            notes += ["%s ships APT hook %s, which starts %s." % hook[:3] for hook in hooks]
             return notes, protected, hashes, hooks
         finally:
             shutil.rmtree(cache, ignore_errors=True)
@@ -2713,11 +2796,11 @@ class Executor:
             found = apt.reviewed_install_hooks(archive, paths)
             if found is None:
                 return []
-            hooks.extend((name, path, program) for path, program in sorted(found.items()))
+            hooks.extend((name, path, program, digest) for path, (program, digest) in sorted(found.items()))
         return hooks
 
     def _install_apt(self, rid, content, *, routine=None, routine_updates=False, reviewed_hashes=None, elevated=False,
-                     apt_policy=None):
+                     apt_policy=None, approval_run=None):
         if not apt.audit_clean(self.run):
             raise ExecutionDenied("package_database_requires_owner_repair")
         wanted = {p["name"]: p["version"] for step in content["steps"] for p in step["packages"]}
@@ -2738,8 +2821,11 @@ class Executor:
         if routine is None and hashes != reviewed_hashes:
             raise ExecutionDenied("package_artifacts_changed_since_review")
         _, protected = self._inspect_downloads(pins, cache, routine=routine is not None)
-        if protected and (not elevated or not self._reviewed_hooks(pins, protected, cache)):
+        hooks = self._reviewed_hooks(pins, protected, cache) if elevated else []
+        if protected and not hooks:
             raise ExecutionDenied("blocked_package:package_touches_login_or_boot_files")
+        if any(name in before for name, _, _, _ in hooks):
+            raise ExecutionDenied("existing_hook_package_requires_native_review")
         try:
             would, removals, chosen = apt.simulate_install(apt._pins(pins), self.run, cache=cache, no_download=True,
                                                            with_origins=True, only_configure_planned=True)
@@ -2751,27 +2837,49 @@ class Executor:
             raise ExecutionDenied("would_remove_packages")
         if would != expected:
             raise ExecutionDenied("drift_from_approved_plan")
+        if not expected:
+            raise ExecutionDenied("approved_packages_already_installed")
 
         rollback_id = secrets.token_hex(16)
         manifest = self._backup(rollback_id, before, manual_before, upgraded, wanted)
+        manifest["transaction"] = {"before": before, "expected": expected, "request_id": rid,
+                                   "approval_run": approval_run or rid, "software": content["software"]}
+        if hooks:
+            manifest["created_hooks"] = {path: digest for _, path, _, digest in hooks}
+        self._write_manifest(rollback_id, manifest)
         if apt_policy is not None and apt.policy_fingerprint(self.run) != apt_policy:
             shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
             raise ExecutionDenied("apt_policy_changed_since_review")
-        if routine is not None:
-            try:
+        native_changed = False
+        dispatch = None
+        try:
+            if routine is None:
+                self.runs.checkpoint_running(approval_run or rid, {"rollback_id": rollback_id, "package_request": rid})
+                guard = apt.transaction_guard(cache, before, installs=expected, hashes=hashes,
+                                              absent=(str(self.file_root / path.lstrip("/"))
+                                                      for path in manifest.get("created_hooks", {})))
+                native_changed = True
+                installed = apt.install(pins, self.run, cache=cache, no_download=True, guard=guard)
+            else:
                 if upgraded:
                     self._check_routine_rollback(rollback_id, manifest)
                 if not apt.audit_clean(self.run):
                     raise ExecutionDenied("package_database_requires_owner_repair")
-                routine(hashes, rollback_id)
-            except Exception:
+                with apt.LockedDispatch(lambda: routine(hashes, rollback_id)) as dispatch:
+                    guard = apt.transaction_guard(cache, before, installs=expected, hashes=hashes,
+                                                  dispatch=dispatch.address)
+                    installed = apt.install(pins, self.run, cache=cache, no_download=True, guard=guard)
+                native_changed = dispatch.committed
+                if not native_changed:
+                    if dispatch.error is not None:
+                        raise dispatch.error
+                    raise ExecutionDenied("apt_locked_dispatch_not_reached")
+            return self._change_and_record(rid, rollback_id, manifest, pins, wanted, expected, before, cache,
+                                           content, installed)
+        except Exception as error:
+            if not native_changed and not (dispatch and dispatch.committed):
                 shutil.rmtree(self.dir / "snapshots" / rollback_id, ignore_errors=True)
                 raise
-        # From here on the machine may change. Any failure, including in our own bookkeeping, must
-        # either restore from the backup or leave a durable "owner must check" record.
-        try:
-            return self._change_and_record(rid, rollback_id, manifest, pins, wanted, expected, before, cache, content)
-        except Exception as error:
             return self._recover(rid, rollback_id, manifest, before, "post_change_failure_%s" % type(error).__name__)
 
     def _check_routine_rollback(self, rollback_id, manifest):
@@ -2784,9 +2892,8 @@ class Executor:
                 raise ExecutionDenied("software_requires_owner_review")
         self._inspect_downloads(old, self.dir / "snapshots" / rollback_id / "debs", routine=True)
 
-    def _change_and_record(self, rid, rollback_id, manifest, pins, wanted, expected, before, cache, content):
-        guard = apt.transaction_guard(cache, before, installs=expected)
-        if not apt.install(pins, self.run, cache=cache, no_download=True, guard=guard):
+    def _change_and_record(self, rid, rollback_id, manifest, pins, wanted, expected, before, cache, content, installed):
+        if not installed:
             return self._recover(rid, rollback_id, manifest, before, "install_failed")
         after = apt.state(self.run)
         if self._diff(before, after) != expected or not apt.audit_clean(self.run):
@@ -2879,6 +2986,7 @@ class Executor:
         finally:
             os.close(fd)
         os.replace(tmp, path)
+        vault._fsync_dir(path.parent)
 
     def _verify_backup(self, rollback_id):
         """Every saved file is still there with its recorded hash. Returns the manifest."""
@@ -2891,16 +2999,28 @@ class Executor:
             for item in manifest["files"].values():
                 if _sha256(root / "files" / item["copy"]) != item["sha256"]:
                     raise ExecutionDenied("backup_damaged")
-        except (OSError, ValueError, KeyError):
+            if any(not apt._APT_HOOK_CONF.fullmatch(path) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                   for path, digest in manifest.get("created_hooks", {}).items()):
+                raise ExecutionDenied("backup_damaged")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise ExecutionDenied("backup_damaged") from None
         return manifest
 
-    def _restore(self, manifest):
+    def _restore(self, manifest, *, strict_recovery=False):
         """Put the affected packages, settings files and marks back. True if dpkg agrees afterwards."""
         root = self.dir / "snapshots" / manifest["rollback_id"]
         before = manifest["before"]
-        current = apt.installed_versions(sorted(before), self.run)
+        hooks = manifest.get("created_hooks", {})
+        if hooks and (not apt.audit_clean(self.run) or not self._created_hooks_match(hooks)):
+            return False
         baseline = apt.state(self.run)
+        if strict_recovery:
+            transaction = manifest["transaction"]
+            planned = transaction["expected"]
+            if any(name not in planned or planned[name] != version
+                   for name, version in self._diff(transaction["before"], baseline).items()):
+                return False
+        current = {name: baseline.get(name) for name in before}
         added = sorted(n for n, v in before.items() if v is None and current[n] is not None)
         ok = True
         if added:
@@ -2912,13 +3032,21 @@ class Executor:
             baseline = {name: version for name, version in baseline.items() if name not in added}
             if apt.state(self.run) != baseline:
                 return False
+        if hooks:
+            try:
+                with apt.exclusive_dpkg_locks():
+                    if apt.state(self.run) != baseline or not self._created_hooks_match(hooks, remove=True):
+                        return False
+            except OSError:
+                return False
         olds = sorted((n, item["version"]) for n, item in manifest["debs"].items())
         if olds:
             would, removals = apt.simulate_install(apt._pins(olds), self.run, cache=root / "debs", no_download=True,
                                                    allow_downgrades=True)
             if removals or would != {name: version for name, version in olds if current[name] != version}:
                 return False
-            guard = apt.transaction_guard(root / "debs", baseline, installs=would)
+            guard = apt.transaction_guard(root / "debs", baseline, installs=would,
+                                          hashes={name: item["sha256"] for name, item in manifest["debs"].items()})
             ok = apt.install(olds, self.run, cache=root / "debs", no_download=True, allow_downgrades=True, guard=guard) and ok
         for path, item in manifest["files"].items():
             target = self.file_root / path.lstrip("/")
@@ -2931,6 +3059,120 @@ class Executor:
         present = [n for n, v in before.items() if v is not None]
         ok = apt.set_marks(manual & set(present), set(present) - manual, self.run) and ok
         return ok and apt.installed_versions(sorted(before), self.run) == before
+
+    def _created_hooks_match(self, hooks, *, remove=False):
+        """Undo only installer-created hook files that still exactly match their reviewed bytes."""
+        try:
+            for path, expected in hooks.items():
+                target = self.file_root / path.lstrip("/")
+                if not apt._APT_HOOK_CONF.fullmatch(path) or target.parent.resolve() != target.parent:
+                    return False
+                try:
+                    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    continue
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                            or not 0 < info.st_size <= 16384 or info.st_mode & 0o7022
+                            or hashlib.sha256(stream.read(16385)).hexdigest() != expected):
+                        return False
+                    current = target.lstat()
+                    if ((current.st_dev, current.st_ino, current.st_mode, current.st_ctime_ns)
+                            != (info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns)):
+                        return False
+                    if remove:
+                        target.unlink()
+                        vault._fsync_dir(target.parent)
+            return True
+        except (OSError, RuntimeError):
+            return False
+
+    def _apt_recovery_context(self, failed):
+        if type(failed) is not str or not re.fullmatch(r"[a-f0-9]{64}", failed):
+            raise ExecutionDenied("apt_recovery_invalid")
+        path = self.dir / "attention" / (failed + ".json")
+        try:
+            if path.is_symlink():
+                raise ValueError
+            record = json.loads(path.read_text())
+            snapshot = record["rollback_id"]
+            if record["request_id"] != failed or not re.fullmatch(r"[a-f0-9]{32}", snapshot):
+                raise ValueError
+            manifest = self._verify_backup(snapshot)
+            transaction = manifest["transaction"]
+            if failed not in (transaction["request_id"], transaction["approval_run"]):
+                raise ValueError
+        except (OSError, ValueError, KeyError, TypeError, ExecutionDenied):
+            raise ExecutionDenied("apt_recovery_snapshot_unavailable") from None
+        if manifest["files"] or not apt.audit_clean(self.run):
+            raise ExecutionDenied("apt_recovery_requires_native_owner_review")
+        if not self._created_hooks_match(manifest.get("created_hooks", {})):
+            raise ExecutionDenied("reviewed_hook_changed_since_install")
+        before, planned = transaction["before"], transaction["expected"]
+        try:
+            remaining = self._diff(before, apt.state(self.run))
+        except RuntimeError:
+            raise ExecutionDenied("apt_recovery_requires_native_owner_review") from None
+        if any(name not in planned or planned[name] != version for name, version in remaining.items()):
+            raise ExecutionDenied("apt_recovery_detected_unrelated_package_changes")
+        return path, manifest, {"failed_request": failed, "snapshot": snapshot, "packages": sorted(planned)}
+
+    def _check_apt_recovery(self, payload):
+        required = {"kind", "action", "name", "owner", "device", "failed_request", "snapshot", "packages", "expires_at"}
+        if (not self.passkeys or payload.keys() != required or payload["name"] != "ubuntu-recovery"
+                or (payload["owner"], payload["device"]) != (self.owner, self.device)):
+            raise ExecutionDenied("apt_recovery_invalid")
+        try:
+            deadline = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            raise ExecutionDenied("apt_recovery_invalid") from None
+        if not 0 < deadline.timestamp() - self.runs.clock() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        _, _, current = self._apt_recovery_context(payload["failed_request"])
+        if any(current[key] != payload[key] for key in current):
+            raise ExecutionDenied("apt_recovery_snapshot_changed")
+        return payload
+
+    def _recover_apt_request(self, payload, proof, challenge):
+        try:
+            with statelock.operation(self.dir):
+                self._no_lab_activity()
+                self._rotation_guard()
+                if self.runs.running() or managed_activity.held(self.dir):
+                    raise ExecutionDenied("managed_activity_busy")
+                self._check_apt_recovery(payload)
+                path, manifest, status = self._apt_recovery_context(payload["failed_request"])
+                rid = self._decide(payload, proof, challenge, "approve", "runner")
+                try:
+                    if (not self._restore(manifest, strict_recovery=True) or not apt.audit_clean(self.run)
+                            or apt.state(self.run) != manifest["transaction"]["before"]):
+                        raise ExecutionDenied("apt_recovery_unverified")
+                    try:
+                        entry = self.ledger.rollbackable(status["snapshot"], software=manifest["transaction"]["software"],
+                                                         owner=self.owner, device=self.device)
+                    except LedgerError as error:
+                        if error.code not in ("unknown_rollback_id", "already_rolled_back"):
+                            raise
+                    else:
+                        if entry["request_id"] != manifest["transaction"]["request_id"]:
+                            raise ExecutionDenied("apt_recovery_ledger_changed")
+                        self.ledger.mark_rolled_back(status["snapshot"])
+                    resolved = json.loads(path.read_text())
+                    resolved["resolution"] = {"by": "owner_approved_apt_recovery", "approval": rid}
+                    target = self.dir / "attention-resolved" / path.name
+                    _write_private(target, json.dumps(resolved, sort_keys=True).encode(), replace=True)
+                    vault._fsync_dir(target.parent)
+                    path.unlink()
+                    vault._fsync_dir(path.parent)
+                    result = {"ok": True, **status}
+                except Exception as error:
+                    result = {"ok": False, **status, "needs_owner_intervention": True,
+                              "stopped": getattr(error, "code", "apt_recovery_unverified")}
+                self._record_result(rid, "done" if result["ok"] else "needs_owner_intervention", result)
+                return result
+        except (statelock.Busy, managed_activity.ActivityError) as error:
+            raise ExecutionDenied(error.code) from None
 
     # -- rollback -------------------------------------------------------------------------------
     def _check_rollback_payload(self, payload):
@@ -2997,6 +3239,8 @@ class Executor:
         after, before = manifest["after"], manifest["before"]
         if after is None or apt.installed_versions(sorted(after), self.run) != after:
             raise ExecutionDenied("changed_since_install")
+        if not self._created_hooks_match(manifest.get("created_hooks", {})):
+            raise ExecutionDenied("reviewed_hook_changed_since_install")
         added = sorted(n for n, v in before.items() if v is None)
         if added:
             try:

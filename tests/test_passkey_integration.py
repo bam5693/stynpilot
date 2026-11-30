@@ -100,7 +100,38 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         return request_id(payload)[0]
 
     def routine(self, client, packages):
-        return self.executor.install_routine(client, packages, confirm=lambda: self.authority)
+        from stynpilot.broker import apt
+        original = apt.install
+        current = None
+
+        class NativeHook:
+            address = "stynpilot-apt-" + "b" * 48
+            error = None
+            committed = False
+
+            def __init__(self, authorize):
+                self.authorize = authorize
+
+            def __enter__(self):
+                nonlocal current
+                current = self
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+        def install(*args, **kwargs):
+            if current is not None:
+                try:
+                    current.authorize()
+                except Exception as error:
+                    current.error = error
+                    return False
+                current.committed = True
+            return original(*args, **kwargs)
+
+        with patch.object(apt, "LockedDispatch", NativeHook), patch.object(apt, "install", install):
+            return self.executor.install_routine(client, packages, confirm=lambda: self.authority)
 
     def test_dispatch_rechecks_the_current_authority_before_mutation(self):
         self.software_admin("grant", 1)
@@ -108,12 +139,38 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
         self.denied("software_profile_authority_changed", self.routine, "chatgpt-connector", ["htop"])
         self.assertEqual(self.machine.changes(), [])
 
+    def test_package_recovery_requires_phone_approval_and_unchanged_unrelated_packages(self):
+        client = "chatgpt-connector"
+        self.software_admin("grant", 1)
+        installed = self.routine(client, ["htop"])
+        self.assertTrue(installed["ok"], installed)
+        failed = installed["request_id"]
+        self.executor._attention(failed, installed["rollback_id"], "interrupted_by_restart_or_crash", None)
+        self.machine.installed["unrelated"] = "0.1"
+        self.denied("apt_recovery_detected_unrelated_package_changes", self.executor.runner_call,
+                    "apt_recovery_status", {"failed_request": failed})
+        del self.machine.installed["unrelated"]
+        recovery = self.executor.runner_call("apt_recovery_status", {"failed_request": failed})
+        payload = {"kind": "runner", "action": "apt_recovery", "name": "ubuntu-recovery", "owner": OWNER, "device": DEVICE,
+                   "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   **recovery}
+        challenge = self.challenge(payload)
+        self.denied("apt_recovery_requires_passkey", self.executor.runner_admin, payload,
+                    self.proof(payload, challenge), challenge)
+        result = self.executor.runner_admin(payload, proof_for(self.phone, payload, challenge), challenge)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("htop", self.machine.installed)
+        self.assertFalse(self.executor.needs_attention())
+        self.assertTrue((self.executor.dir / "attention-resolved" / (failed + ".json")).is_file())
+        self.denied("apt_recovery_snapshot_unavailable", self.executor.runner_call,
+                    "apt_recovery_status", {"failed_request": failed})
+
     def test_verified_hook_uses_exact_phone_approval(self):
         from stynpilot.broker import apt
         path = "/etc/apt/apt.conf.d/99-approved"
         self.machine.deb_files["htop"] = "-rw-r--r-- root/root 10 2026-01-01 00:00 ." + path + "\n"
         payload, rid = self.file()
-        with patch.object(apt, "reviewed_install_hooks", return_value={path: "/usr/bin/distribution-hook"}):
+        with patch.object(apt, "reviewed_install_hooks", return_value={path: ("/usr/bin/distribution-hook", "a" * 64)}):
             view = self.flow.page(rid)
             self.assertTrue(view["passkey_required"])
             self.assertFalse(view["owner_action_required"])

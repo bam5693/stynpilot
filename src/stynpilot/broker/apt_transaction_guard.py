@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import socket
 import subprocess
 import sys
 
@@ -65,8 +67,18 @@ def main(path):
             name, version, status = line.split("\t")
             if status.startswith("ii"):
                 state[name] = version
-        if len(protocol) <= MAX_PROTOCOL and check(protocol, plan, state):
-            return 0
+        if (len(protocol) <= MAX_PROTOCOL and check(protocol, plan, state)
+                and all(not os.path.lexists(target) for target in plan.get("absent", []))):
+            dispatch = plan.get("dispatch")
+            if dispatch is None:
+                return 0
+            if type(dispatch) is str and re.fullmatch(r"stynpilot-apt-[a-f0-9]{48}", dispatch):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                    peer.settimeout(30)
+                    peer.connect("\0" + dispatch)
+                    peer.sendall(b"A")
+                    if peer.recv(1) == b"Y":
+                        return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         pass
     print("StyNpilot refused an APT transaction that differs from the reviewed plan.", file=sys.stderr)

@@ -18,12 +18,18 @@ Safety building blocks used by the executor:
 from __future__ import annotations
 
 import os
+import fcntl
 import hashlib
 import json
 import shlex
 import re
+import secrets
+import socket
+import struct
 import subprocess
 import tarfile
+import threading
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -69,7 +75,56 @@ def _cache_opts(cache):
     return [] if cache is None else ["-o", "Dir::Cache::archives=%s" % cache]
 
 
-def transaction_guard(folder, before, *, installs=None, removals=()):
+class LockedDispatch:
+    """Authorize one APT transaction at its dpkg hook, with the native lock already held."""
+    def __init__(self, authorize):
+        self.authorize = authorize
+        self.address = "stynpilot-apt-" + secrets.token_hex(24)
+        self.committed = False
+        self.error = None
+        self.closed = threading.Event()
+
+    def __enter__(self):
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.listener.bind("\0" + self.address)
+            self.listener.listen(1)
+            self.listener.settimeout(0.2)
+            self.thread = threading.Thread(target=self._serve, daemon=True, name="stynpilot-apt-dispatch")
+            self.thread.start()
+        except BaseException:
+            self.listener.close()
+            raise
+        return self
+
+    def _serve(self):
+        while not self.closed.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2)
+                try:
+                    _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                    if uid != 0 or conn.recv(1) != b"A":
+                        continue
+                    self.authorize()
+                    self.committed = True
+                    conn.sendall(b"Y")
+                except Exception as error:
+                    self.error = error
+                return
+
+    def __exit__(self, *_):
+        self.closed.set()
+        self.listener.close()
+        self.thread.join()
+
+
+def transaction_guard(folder, before, *, installs=None, removals=(), hashes=None, dispatch=None, absent=()):
     """Give the installed APT hook a root-held description of the exact locked transaction."""
     folder = Path(folder).resolve()
     record = folder / ".stynpilot-transaction.json"
@@ -77,15 +132,30 @@ def transaction_guard(folder, before, *, installs=None, removals=()):
     for name, version in (installs or {}).items():
         path, = folder.glob("%s_*.deb" % name)
         with path.open("rb") as stream:
-            files[name] = [version, str(path), hashlib.file_digest(stream, "sha256").hexdigest()]
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if hashes is not None and digest != hashes[name]:
+            raise ValueError("reviewed package archive changed")
+        files[name] = [version, str(path), digest]
     fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream, open("/var/lib/dpkg/status", "rb") as status_file:
-        json.dump({"before": before, "installs": files, "removals": list(removals),
+        json.dump({"before": before, "installs": files, "removals": list(removals), "dispatch": dispatch,
+                   "absent": list(absent),
                    "status_sha256": hashlib.file_digest(status_file, "sha256").hexdigest()}, stream, sort_keys=True)
     hook = str(Path(__file__).resolve().with_name("apt_transaction_guard.py"))
     command = shlex.join([hook, str(record)])
     return ["-o", "Debug::NoLocking=false", "-o", "DPkg::Pre-Install-Pkgs::=" + command,
             "-o", "DPkg::Tools::options::" + hook + "::Version=2"]
+
+
+@contextmanager
+def exclusive_dpkg_locks(root="/var/lib/dpkg"):
+    """Synchronize a conffile-only recovery with native APT and dpkg."""
+    with ExitStack() as leases:
+        for name in ("lock-frontend", "lock"):
+            fd = os.open(Path(root) / name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+            leases.callback(os.close, fd)
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 def parse_transaction(out):
@@ -441,19 +511,20 @@ def reviewed_install_hooks(archive, paths):
                     if path in wanted:
                         if not secure_file or not 0 < member.size <= 16384:
                             return None
-                        raw = entries.extractfile(member).read().decode("ascii")
-                        body = "\n".join(line for line in raw.splitlines() if not line.lstrip().startswith("//")).strip()
+                        raw = entries.extractfile(member).read()
+                        lines = raw.decode("ascii").splitlines()
+                        body = "\n".join(line for line in lines if not line.lstrip().startswith("//")).strip()
                         match = _APT_HOOK_BODY.fullmatch(body)
                         if not match:
                             return None
-                        configs[path] = match["program"]
+                        configs[path] = match["program"], hashlib.sha256(raw).hexdigest()
         except (OSError, UnicodeError, tarfile.TarError):
             return None
         finally:
             proc.stdout.close()
         if proc.wait(timeout=30):
             return None
-    return configs if set(configs) == wanted and set(configs.values()) <= programs else None
+    return configs if set(configs) == wanted and {value[0] for value in configs.values()} <= programs else None
 
 
 def fetch_verified_archive(name, folder, *, max_bytes, run=real_run, fetch=subprocess.run):

@@ -149,6 +149,31 @@ class RoutineSoftwareInstall(EmptyInput):
     packages: list[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9+.-]{0,127}$")]] = Field(min_length=1, max_length=3)
 
 
+class AptRecoveryInput(EmptyInput):
+    failed_request: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+UserServiceUnit = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}\.service$")]
+UserServiceOperation = Literal["start", "stop", "restart", "enable", "disable", "configure"]
+
+
+class UserServiceInput(EmptyInput):
+    unit: UserServiceUnit
+
+
+class UserServiceChange(UserServiceInput):
+    mode: UserServiceOperation
+    settings: dict[Literal["memory_mib", "cpu_percent", "tasks"], StrictInt] = Field(default_factory=dict, max_length=3)
+
+
+class UserServiceProfileRequest(EmptyInput):
+    mode: Literal["grant", "revoke", "suspend", "resume"]
+    days: int = Field(default=0, ge=0, le=30)
+    client: str = Field(default="", pattern=r"^(?:[A-Za-z0-9._:-]{1,128})?$")
+    units: list[UserServiceUnit] = Field(default_factory=list, max_length=12)
+    operations: list[UserServiceOperation] = Field(default_factory=list, max_length=6)
+
+
 class SoftwarePublisherRequest(EmptyInput):
     publisher: str = Field(pattern=r"^[a-z][a-z0-9-]{0,47}$")
     mode: Literal["grant", "revoke"]

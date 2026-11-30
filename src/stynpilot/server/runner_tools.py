@@ -1283,6 +1283,47 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.install_routine(client, packages, confirm=lambda: software_authority(header, device_id, client))
         return run("software.install-routine", device_id, work, write=True)
 
+    def request_user_service_profile(device_id, mode, days, client, units, operations):
+        def work(owner):
+            proposer = ctx.proposer
+            if (client and mode != "revoke") or (mode != "grant" and (units or operations)):
+                raise RequestError("service_profile_invalid")
+            target = client or proposer.client
+            current = broker.runner("user_service_profile", {"client": target})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "service_profile", "name": "user-services", "owner": owner,
+                       "device": device_id, "client": target, "mode": mode, "days": days,
+                       "revision": current["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["targets"] = broker.runner("user_service_targets", {"units": units})
+                payload["operations"] = operations
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="user-services", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"], expires=expires.timestamp())
+            return receipt(result)
+        return run("services.request-profile", device_id, work, write=True)
+
+    def change_user_service(device_id, unit, mode, settings):
+        def work(_):
+            header, client = bearer(), ctx.client
+            return broker.change_user_service(client, {"unit": unit, "mode": mode, "settings": settings},
+                                              confirm=lambda: software_authority(header, device_id, client))
+        return run("services.change", device_id, work, write=True)
+
+    def request_apt_recovery(device_id, failed_request):
+        def work(owner):
+            scoped = broker.runner("apt_recovery_status", {"failed_request": failed_request})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "apt_recovery", "name": "ubuntu-recovery", "owner": owner,
+                       "device": device_id, "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ"), **scoped}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="ubuntu-recovery", device=device_id, owner=owner,
+                                     proposer=ctx.proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("software.request-recovery", device_id, work, write=True)
+
     def request_software_publisher(device_id, publisher, mode, host, prefix, key, formats, days):
         def work(owner):
             proposer = ctx.proposer
@@ -1426,6 +1467,25 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                lambda device_id: software_profile_query(device_id, "software.profile-history", "software_profile_history")),
         capabilities.Operation("software.install-routine", 1, "GREEN", "workspace.propose",
                                capabilities.RoutineSoftwareInstall, install_routine_software),
+        capabilities.Operation("software.recovery-status", 1, "GREEN", "workspace.propose", capabilities.AptRecoveryInput,
+                               lambda device_id, failed_request: run("software.recovery-status", device_id, lambda _: broker.runner(
+                                   "apt_recovery_status", {"failed_request": failed_request}), write=True)),
+        capabilities.Operation("software.request-recovery", 1, "YELLOW", "workspace.propose", capabilities.AptRecoveryInput,
+                               request_apt_recovery),
+        capabilities.Operation("services.discover", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("services.discover", device_id,
+                                                     lambda _: broker.runner("user_service_list"), write=True)),
+        capabilities.Operation("services.status", 1, "GREEN", "workspace.propose", capabilities.UserServiceInput,
+                               lambda device_id, unit: run("services.status", device_id,
+                                                           lambda _: broker.runner("user_service_status", {"unit": unit}),
+                                                           write=True)),
+        capabilities.Operation("services.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.UserServiceProfileRequest, request_user_service_profile),
+        capabilities.Operation("services.profile-status", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("services.profile-status", device_id, lambda _: broker.runner(
+                                   "user_service_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("services.change", 1, "GREEN", "workspace.propose",
+                               capabilities.UserServiceChange, change_user_service),
         capabilities.Operation("software.request-publisher", 1, "YELLOW", "workspace.propose",
                                capabilities.SoftwarePublisherRequest, request_software_publisher),
         capabilities.Operation("software.artifact-status", 1, "GREEN", "workspace.propose",

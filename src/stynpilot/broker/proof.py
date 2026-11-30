@@ -80,6 +80,14 @@ def render_summary(payload):
     if payload.get("kind") == "runner" and payload.get("action") == "software_profile":
         from .software_profiles import summary
         return summary(payload)
+    if payload.get("kind") == "runner" and payload.get("action") == "service_profile":
+        from .service_profiles import summary
+        return summary(payload)
+    if payload.get("kind") == "runner" and payload.get("action") == "apt_recovery":
+        return ["Recover the interrupted Ubuntu software transaction %s." % payload["failed_request"][:12],
+                "Restore the saved package versions and marks for %s." % ", ".join(payload["packages"]),
+                "Recovery snapshot %s. A changed package outside this transaction stops recovery."
+                % payload["snapshot"][:12]]
     if payload.get("kind") == "runner" and payload.get("action") == "software_publisher":
         from .software_artifacts import summary
         return summary(payload)

@@ -227,6 +227,12 @@ class Plans:
             job["cancel"].set()
         return {"job_id": job_id, "cancel_requested": True}
 
+    def busy(self):
+        """Dev46: True while a dependency fetch is running (a planned restart waits for it)."""
+        with self.lock:
+            job = self.jobs.get(self.active)
+            return job is not None and job["state"] == "running"
+
     def cancel_active(self):
         with self.lock:
             job = self.jobs.get(self.active)

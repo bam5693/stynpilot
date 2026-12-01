@@ -49,7 +49,8 @@ def _error(code):
 
 def register(server, *, router, clients, store, bearer, broker, projects_dir, approval_url=None, clock=None, limiter=None,
              vault=None, lab_probe=None, inference_readiness_probe=None, inference_worker_lease=None, archive_store=None,
-             task_board=None, relay_dir=None, coding_poll=2.0, local_worker=False, inference_reconcile=None):
+             task_board=None, relay_dir=None, coding_poll=2.0, local_worker=False, inference_reconcile=None,
+             workspace_edit_lease=None, job_queue=None, queue_dispatcher=None):
     gate = ProposeGate(router=router, clients=clients)
     limiter = limiter or RateLimit(per_minute=120)
     now = clock or (lambda: datetime.now(timezone.utc))
@@ -688,10 +689,6 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         found = app_discovery.discover(os.path.dirname(projects))
         return {"applications": found["applications"], "omitted": found.get("omitted")}
 
-    def power_status_op(device_id):
-        from .. import power_status
-        return run("power.status", device_id, lambda owner: power_status.status(), write=False)
-
     def hardware_inventory_op(device_id):
         from .. import hardware_inventory
         return run("hardware.inventory", device_id, lambda owner: hardware_inventory.inventory(), write=False)
@@ -708,6 +705,19 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             "worker_tools": lambda: broker.runner("worker_tools_status", {}),
             "system_services": _system_services_probe,
             "applications": lambda: _applications_probe(),
+            "power": lambda: broker.runner("power_status", {}),
+            "system_service_profile": lambda: broker.runner("system_service_profile", {"client": client}),
+            "desktop_profile": lambda: broker.runner("desktop_app_profile", {"client": client}),
+            "hardware_profile": lambda: broker.runner("hardware_profile", {"client": client}),
+            "flatpak_profile": lambda: broker.runner("flatpak_profile", {"client": client}),
+            "adapter_profile": lambda: broker.runner("adapter_profile", {"client": client}),
+            "container_profile": lambda: broker.runner("container_profile", {"client": client}),
+            "vm_profile": lambda: broker.runner("vm_profile", {"client": client}),
+            "wol_profile": lambda: broker.runner("wol_profile", {"client": client}),
+            "fan_profile": lambda: broker.runner("fan_profile", {"client": client}),
+            "screen_profile": lambda: broker.runner("screen_profile", {"client": client}),
+            "toolchain_profile": lambda: broker.runner("toolchain_profile", {"client": client}),
+            "safe_install_profile": lambda: broker.runner("safe_install_profile", {"client": client}),
             "npm": lambda: {"installed": os.path.isfile("/usr/bin/npm") and os.access("/usr/bin/npm", os.X_OK)},
             "dev_lab_guest": lambda: broker.runner("lab_guest_status", {"client": "stynpilot-status"}),
             "software_profile": lambda: broker.runner("software_profile_status", {"client": client}),
@@ -749,14 +759,19 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         """Dev43 #5 + review 3: a direct file change respects the board. The claim check and the change run as ONE
         step under the board's lock, so no task or hold can appear between them. A path claimed by another
         identity's active task, or held for a worker not yet proven stopped, is refused."""
-        ws = workspace(name)
-        if task_board is None:
-            return change(ws)
+        from contextlib import nullcontext
         from ..board import Denied as BoardDenied
         from ..workspace import parts_of
         try:
-            with task_board.guard(name, ["/".join(parts_of(rel)) for rel in paths], ctx.client):
-                return change(ws)
+            with (workspace_edit_lease() if workspace_edit_lease is not None else nullcontext()):
+                ws = workspace(name)
+                if workspace_edit_lease is not None:
+                    idle = broker.runner("workspace_edit_check", {"workspace": name, "client": ctx.client})
+                    if idle != {"idle": True}:
+                        raise WorkspaceError("workspace_edit_idle_unverified")
+                with (task_board.guard(name, ["/".join(parts_of(rel)) for rel in paths], ctx.client)
+                      if task_board is not None else nullcontext()):
+                    return change(ws)
         except BoardDenied as denied:
             raise WorkspaceError(denied.code) from None
 
@@ -1116,6 +1131,17 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     def workspace_edit(device_id: str, workspace_name: str, path: str, old: str, new: str, replace_all: bool = False) -> dict:
         return run("workspace_edit", device_id, lambda owner: mutate(workspace_name, [path], lambda ws: ws.edit(path, old, new, replace_all=replace_all)), write=True)
 
+    @server.tool(name="workspace_edit_batch", title="Edit up to 32 existing files with exact SHA-256 checks", annotations=WORKS,
+                 description=("Each item: path, sha256 from workspace_read, old, new, optional replace_all. Preflight all files "
+                              "under the workspace and board guards. Each write atomic; partial failures report completed and remaining paths."))
+    def workspace_edit_batch(device_id: str, workspace_name: str, edits: list[dict]) -> dict:
+        def work(owner):
+            if (type(edits) is not list or not 1 <= len(edits) <= 32
+                    or any(type(item) is not dict or type(item.get("path")) is not str for item in edits)):
+                raise WorkspaceError("batch_edit_invalid")
+            return mutate(workspace_name, [item["path"] for item in edits], lambda ws: ws.edit_batch(edits))
+        return run("workspace_edit_batch", device_id, work, write=True)
+
     @server.tool(name="workspace_move", title="Move or rename a file in an authorized project folder", annotations=WORKS,
                  description="Move or rename a file or folder inside one authorized project. Existing files are replaced only with overwrite=true.")
     def workspace_move(device_id: str, workspace_name: str, source: str, destination: str, overwrite: bool = False) -> dict:
@@ -1142,6 +1168,86 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             workspace(workspace_name)
             return broker.runner("run", {"workspace": workspace_name, "recipe": recipe, "args": list(args or []), "client": ctx.client})
         return run("job_run", device_id, work, write=True)
+
+    def queue_ready():
+        if job_queue is None:
+            raise WorkspaceError("job_queue_unavailable")
+        return job_queue
+
+    def advance_queue(device_id, ident, wait_seconds=0):
+        if type(wait_seconds) is not int or not 0 <= wait_seconds <= 10:
+            raise WorkspaceError("queue_wait_invalid")
+        queue = queue_ready()
+        client = ctx.client
+        header = bearer()
+        def authorize(row):
+            actor, _ = gate.check(header, device_id)
+            if actor.client != client or row["client"] != client or row["device"] != device_id:
+                raise WorkspaceError("queue_authorization_invalid")
+            # No thread-local MCP context here: a dispatcher may run on
+            # another thread. Revalidate the original session every attempt.
+            allowed = broker.runner("workspaces", {"client": client})["workspaces"]
+            if row["workspace"] not in [entry["name"] for entry in allowed]:
+                raise WorkspaceError("workspace_not_authorized")
+        def dispatch(row):
+            authorize(row)
+            # The broker repeats the recipe, workspace, pause and resource checks.
+            return broker.runner("run", {"workspace": row["workspace"], "recipe": row["recipe"],
+                                         "args": row["args"], "client": client})
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            result = queue.attempt(client, device_id, ident, authorize=authorize, dispatch=dispatch)
+            if result["state"] != "queued" or time.monotonic() >= deadline:
+                if queue_dispatcher is not None and result["state"] == "queued":
+                    # The original bearer is retained only in RAM by this
+                    # callback until expiry, cancellation or dispatch.
+                    result["automatic_retry"] = queue_dispatcher.register(
+                        client, device_id, ident, authorize=authorize, dispatch=dispatch)
+                return result
+            time.sleep(min(1.0, max(0, deadline - time.monotonic())))
+
+    @server.tool(name="job_queue_submit", title="Queue an ordinary offline test job", annotations=WORKS,
+                 description="Queue an authorized test or read-only Git recipe. Retry during a valid session until expiry; no credential persisted. After restart use job_queue_advance.")
+    def job_queue_submit(device_id: str, workspace_name: str, recipe: str,
+                         args: list[str] | None = None, wait_seconds: int = 0) -> dict:
+        def work(owner):
+            if type(wait_seconds) is not int or not 0 <= wait_seconds <= 10:
+                raise WorkspaceError("queue_wait_invalid")
+            workspace(workspace_name)
+            item = queue_ready().submit(ctx.client, device_id, workspace_name, recipe,
+                                        list(args or []), projects=projects)
+            return advance_queue(device_id, item["id"], wait_seconds)
+        return run("job_queue_submit", device_id, work, write=True)
+
+    @server.tool(name="job_queue_advance", title="Retry a queued sandbox job", annotations=WORKS,
+                 description="Freshly authorize and retry one of your queued jobs. Optional bounded wait, no replay of uncertain dispatches.")
+    def job_queue_advance(device_id: str, queue_id: str, wait_seconds: int = 0) -> dict:
+        def work(owner):
+            item = queue_ready().status(ctx.client, device_id, queue_id)
+            workspace(item["workspace"])
+            return advance_queue(device_id, queue_id, wait_seconds)
+        return run("job_queue_advance", device_id, work, write=True)
+
+    @server.tool(name="job_queue_status", title="Inspect your queued sandbox job", annotations=READ_ONLY,
+                 description="Inspect one of your own queued requests without starting it.")
+    def job_queue_status(device_id: str, queue_id: str) -> dict:
+        def work(owner):
+            item = queue_ready().status(ctx.client, device_id, queue_id)
+            workspace(item["workspace"])
+            return item
+        return run("job_queue_status", device_id, work, write=False)
+
+    @server.tool(name="job_queue_cancel", title="Cancel your queued sandbox job", annotations=WORKS,
+                 description="Cancel an unstarted request. If submitted, use the ordinary job cancellation tool.")
+    def job_queue_cancel(device_id: str, queue_id: str) -> dict:
+        def work(owner):
+            item = queue_ready().status(ctx.client, device_id, queue_id)
+            workspace(item["workspace"])
+            result = queue_ready().cancel(ctx.client, device_id, queue_id)
+            if queue_dispatcher is not None:
+                queue_dispatcher.forget(ctx.client, device_id, queue_id)
+            return result
+        return run("job_queue_cancel", device_id, work, write=True)
 
     @server.tool(name="job_cancel", title="Cancel a running sandbox job", annotations=WORKS,
                  description="Stop a running job and everything it started.")
@@ -1285,6 +1391,21 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(dict(result, **({k: v for k, v in fields.items() if v} if mode == "grant" else {})))
         return run("local-ai.request-runtime", device_id, work, write=True)
 
+    def request_power_change(device_id, mode, delay_minutes=2):
+        """YELLOW: one planned restart or shutdown of this computer, at least a minute out."""
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(minutes=15)
+            payload = {"kind": "runner", "action": "power_change", "name": "this-computer", "owner": owner,
+                       "device": device_id, "client": proposer.client, "mode": mode, "delay_minutes": delay_minutes,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="power-" + mode, device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("power.request-change", device_id, work, write=True)
+
     def start_local_ai_runtime(device_id):
         def work(owner):
             inference_caller(owner, device_id)                  # pilot workspace and open gate
@@ -1391,6 +1512,30 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                      expires=expires.timestamp())
             return receipt(result)
         return run("board.request-local-worker", device_id, work, write=True)
+
+    def pending_approvals(device_id):
+        def work(owner):
+            if ctx.client is None:
+                raise ClientDenied("client_not_enrolled_or_revoked")
+            rows = store.pending_for_client(owner=owner, device=device_id, client=ctx.client)
+            for row in rows:
+                if row["kind"] == "install":
+                    row["preparation"] = store.preview_status(row["request_id"])
+            return {"requests": rows}
+        return run("approvals.pending", device_id, work, write=True)
+
+    def withdraw_approval(device_id, request_id):
+        def work(owner):
+            if ctx.client is None:
+                raise ClientDenied("client_not_enrolled_or_revoked")
+            result = store.withdraw(request_id, owner=owner, device=device_id, client=ctx.client)
+            if result["kind"] == "install":
+                try:
+                    result["preparation"] = broker.preview_cancel(request_id)
+                except Exception:
+                    result["preparation"] = {"state": "not_confirmed"}
+            return result
+        return run("approvals.withdraw", device_id, work, write=True)
 
     def request_batch(device_id, request_ids, resume_request_id):
         """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
@@ -1511,6 +1656,776 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.change_user_service(client, {"unit": unit, "mode": mode, "settings": settings},
                                               confirm=lambda: software_authority(header, device_id, client))
         return run("services.change", device_id, work, write=True)
+
+    def request_system_service_profile(device_id, mode, days, client, units, operations):
+        """Dev46 YELLOW: one passkey grant for one assistant over exact system services and operations."""
+        def work(owner):
+            proposer = ctx.proposer
+            if (client and mode != "revoke") or (mode != "grant" and (units or operations)):
+                raise RequestError("system_service_profile_invalid")
+            target = client or proposer.client
+            current = broker.runner("system_service_profile", {"client": target})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "system_service_profile", "name": "system-services",
+                       "owner": owner, "device": device_id, "client": target, "mode": mode, "days": days,
+                       "revision": current["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["targets"] = broker.runner("system_service_targets", {"units": units})
+                payload["operations"] = operations
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="system-services", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("services.request-system-profile", device_id, work, write=True)
+
+    def change_system_service(device_id, unit, mode):
+        def work(_):
+            header, client = bearer(), ctx.client
+            return broker.change_system_service(client, {"unit": unit, "mode": mode},
+                                                confirm=lambda: software_authority(header, device_id, client))
+        return run("services.system-change", device_id, work, write=True)
+
+    def request_desktop_profile(device_id, mode, days, client, app_ids, operations):
+        """Dev46 YELLOW: one passkey grant to launch/close exact desktop applications in the owner's session."""
+        def work(owner):
+            proposer = ctx.proposer
+            if (client and mode != "revoke") or (mode != "grant" and (app_ids or operations)):
+                raise RequestError("desktop_app_profile_invalid")
+            target = client or proposer.client
+            current = broker.runner("desktop_app_profile", {"client": target})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "desktop_app_profile", "name": "desktop-applications",
+                       "owner": owner, "device": device_id, "client": target, "mode": mode, "days": days,
+                       "revision": current["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["targets"] = broker.runner("desktop_app_targets", {"app_ids": app_ids})
+                payload["operations"] = operations
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="desktop-applications", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("desktop.request-profile", device_id, work, write=True)
+
+    def desktop_session_status(device_id):
+        from .. import desktop_session
+
+        def work(_):
+            try:
+                state = desktop_session.session_state()
+                apps = desktop_session.launched(os.getuid())
+            except desktop_session.DesktopError as error:
+                raise RequestError(error.code)
+            return {"session": state, "launched_by_stynpilot": apps}
+        return run("desktop.session-status", device_id, work, write=False)
+
+    def desktop_operation(device_id, app_id, operation, unit=None):
+        """GREEN within the grant: admit at the installer (authority, digest, pause), act, record the outcome."""
+        from .. import desktop_session
+
+        def work(_):
+            header, client = bearer(), ctx.client
+            home = os.path.dirname(projects)
+            try:
+                if operation == "launch":
+                    state = desktop_session.session_state()
+                    if not state["ready"]:
+                        raise RequestError(state["blocked"])
+                    path, digest, _entry = desktop_session.locate(home, app_id)
+                elif not desktop_session.unit_app(unit, app_id):
+                    raise RequestError("desktop_unit_not_for_this_app")
+            except desktop_session.DesktopError as error:
+                raise RequestError(error.code)
+            admitted = broker.desktop_admit(client, {"app_id": app_id, "operation": operation},
+                                            confirm=lambda: software_authority(header, device_id, client))
+            outcome = "failed"
+            try:
+                if operation == "launch":
+                    if admitted.get("sha256") != digest:
+                        outcome = "desktop_app_definition_changed"
+                        raise RequestError(outcome)
+                    started = desktop_session.launch(os.getuid(), path, app_id)
+                    time.sleep(2)
+                    still = desktop_session.tracked(os.getuid(), started)
+                    outcome = "done"
+                    return {"ok": True, "unit": started, "tracked": still, "audit_id": admitted["audit_id"],
+                            "note": None if still else "The application moved out of StyNpilot's unit (D-Bus, "
+                                                       "Flatpak or Snap); close cannot end it."}
+                result = desktop_session.close(os.getuid(), unit)
+                outcome = result["outcome"]
+                return {"ok": True, **result, "audit_id": admitted["audit_id"]}
+            except desktop_session.DesktopError as error:
+                outcome = error.code
+                raise RequestError(error.code)
+            finally:
+                try:
+                    broker.runner("desktop_app_record", {"client": client, "audit_id": admitted["audit_id"],
+                                                         "outcome": outcome})
+                except Exception:                      # noqa: BLE001 - the admission stays recorded as 'admitted'
+                    _LOG.warning("desktop outcome not recorded")
+        return run("desktop." + operation, device_id, work, write=True)
+
+    def request_hardware_profile(device_id, mode, days, client, controls):
+        """Dev46 YELLOW: one passkey grant over named bounded hardware controls (see hardware_controls)."""
+        from .. import hardware_controls
+
+        def work(owner):
+            proposer = ctx.proposer
+            if (client and mode != "revoke") or (mode != "grant" and controls) or (mode == "grant" and not controls):
+                raise RequestError("hardware_profile_invalid")
+            target = client or proposer.client
+            current = broker.runner("hardware_profile", {"client": target})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "hardware_profile", "name": "hardware-controls", "owner": owner,
+                       "device": device_id, "client": target, "mode": mode, "days": days,
+                       "revision": current["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["targets"] = {c: hardware_controls.digest(c) for c in controls}
+                payload["operations"] = ["set"]
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="hardware-controls", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("hardware.request-profile", device_id, work, write=True)
+
+    def hardware_set(device_id, control, settings):
+        """GREEN within the grant: validated range, admitted at the installer, applied, outcome recorded."""
+        from .. import hardware_controls as hw
+
+        def work(_):
+            header, client = bearer(), ctx.client
+            try:
+                hw.validate(control, settings)
+            except hw.HardwareError as error:
+                raise RequestError(error.code)
+            confirm = lambda: software_authority(header, device_id, client)      # noqa: E731
+            if control in hw.ROOT_CONTROLS:
+                return broker.hardware_call("hardware_root_set", client, {"control": control, "settings": settings},
+                                            confirm=confirm)
+            admitted = broker.hardware_call("hardware_admit", client, {"control": control, "settings": settings},
+                                            confirm=confirm)
+            outcome = "failed"
+            try:
+                result = hw.apply_owner(control, admitted["settings"], os.getuid())
+                outcome = "done"
+                return {"ok": True, "audit_id": admitted["audit_id"], **result}
+            except hw.HardwareError as error:
+                outcome = error.code
+                raise RequestError(error.code)
+            finally:
+                try:
+                    broker.runner("hardware_record", {"client": client, "audit_id": admitted["audit_id"],
+                                                      "outcome": outcome})
+                except Exception:                      # noqa: BLE001
+                    _LOG.warning("hardware outcome not recorded")
+        return run("hardware.set", device_id, work, write=True)
+
+    def request_flatpak_profile(device_id, mode, days, client, app_ids, operations):
+        """Dev46 YELLOW: one passkey grant for per-user Flathub app operations."""
+        from .. import flatpak_apps
+
+        def work(owner):
+            proposer = ctx.proposer
+            if ((client and mode != "revoke") or (mode != "grant" and (app_ids or operations))
+                    or (mode == "grant" and not (app_ids and operations))):
+                raise RequestError("flatpak_profile_invalid")
+            target = client or proposer.client
+            current = broker.runner("flatpak_profile", {"client": target})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "flatpak_profile", "name": "flatpak-apps", "owner": owner,
+                       "device": device_id, "client": target, "mode": mode, "days": days,
+                       "revision": current["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["targets"] = {app: flatpak_apps.digest(app) for app in app_ids}
+                payload["operations"] = operations
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="flatpak-apps", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("flatpak.request-profile", device_id, work, write=True)
+
+    def flatpak_list(device_id):
+        from .. import flatpak_apps
+
+        def work(_):
+            if not os.access(flatpak_apps.FLATPAK, os.X_OK):
+                raise RequestError("flatpak_not_installed")
+            try:
+                return {"applications": flatpak_apps.installed(os.getuid()), "scope": "user"}
+            except flatpak_apps.FlatpakError as error:
+                raise RequestError(error.code)
+        return run("flatpak.list", device_id, work, write=False)
+
+    def flatpak_change(device_id, app_id, operation):
+        from .. import flatpak_apps
+
+        def work(_):
+            header, client = bearer(), ctx.client
+            if not os.access(flatpak_apps.FLATPAK, os.X_OK):
+                raise RequestError("flatpak_not_installed")
+            admitted = broker.hardware_call("flatpak_admit", client, {"target": app_id, "operation": operation},
+                                            confirm=lambda: software_authority(header, device_id, client))
+            outcome = "failed"
+            try:
+                result = flatpak_apps.change(os.getuid(), operation, app_id)
+                outcome = "done"
+                return {"audit_id": admitted["audit_id"], **result}
+            except flatpak_apps.FlatpakError as error:
+                outcome = error.code
+                raise RequestError(error.code)
+            finally:
+                try:
+                    broker.runner("flatpak_record", {"client": client, "audit_id": admitted["audit_id"],
+                                                     "outcome": outcome})
+                except Exception:                      # noqa: BLE001
+                    _LOG.warning("flatpak outcome not recorded")
+        return run("flatpak.change", device_id, work, write=True)
+
+    adapter_file = Path(os.path.dirname(projects)) / ".local/state/stynpilot/adapters.json"
+
+    def adapter_definitions():
+        try:
+            data = json.loads(adapter_file.read_text("utf-8"))
+            return data if type(data) is dict else {}
+        except (OSError, ValueError):
+            return {}
+
+    def request_adapter_profile(device_id, mode, days, client, definitions):
+        """Dev46 YELLOW: owner-approved command adapters for programs and devices without built-in support."""
+        from .. import adapters
+
+        def work(owner):
+            proposer = ctx.proposer
+            if ((client and mode != "revoke") or (mode != "grant" and definitions)
+                    or (mode == "grant" and not definitions)):
+                raise RequestError("adapter_profile_invalid")
+            target = client or proposer.client
+            current = broker.runner("adapter_profile", {"client": target})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "adapter_profile", "name": "command-adapters", "owner": owner,
+                       "device": device_id, "client": target, "mode": mode, "days": days,
+                       "revision": current["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                try:
+                    canonical = {d.get("name"): adapters.check_definition(d) for d in definitions}
+                    if len(canonical) != len(definitions):
+                        raise RequestError("adapter_profile_invalid")
+                    payload["targets"] = {name: adapters.digest(d) for name, d in canonical.items()}
+                except adapters.AdapterError as error:
+                    raise RequestError(error.code)
+                payload["definitions"] = canonical
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["operations"] = ["run"]
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="command-adapters", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            if mode == "grant":
+                saved = adapter_definitions()
+                saved.update(payload["definitions"])
+                adapter_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                tmp = adapter_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(saved, sort_keys=True), "utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, adapter_file)
+            return receipt(result)
+        return run("adapter.request-profile", device_id, work, write=True)
+
+    def adapter_list(device_id):
+        def work(_):
+            profile = broker.runner("adapter_profile", {"client": ctx.client})
+            granted = ((profile.get("grant") or {}).get("targets")) or {}
+            return {"adapters": [{"name": name, "granted": name in granted, **definition}
+                                 for name, definition in sorted(adapter_definitions().items())],
+                    "grant_active": bool((profile.get("grant") or {}).get("active"))}
+        return run("adapter.list", device_id, work, write=True)
+
+    def adapter_run(device_id, name, values):
+        from .. import adapters
+
+        def work(_):
+            header, client = bearer(), ctx.client
+            definition = adapter_definitions().get(name)
+            if definition is None:
+                raise RequestError("adapter_unknown")
+            confirm = lambda: software_authority(header, device_id, client)      # noqa: E731
+            arguments = {"definition": definition, "values": values}
+            if definition.get("scope") == "root":
+                return broker.hardware_call("adapter_root_run", client, arguments, confirm=confirm)
+            admitted = broker.hardware_call("adapter_admit", client, arguments, confirm=confirm)
+            outcome = "failed"
+            try:
+                result = adapters.run_owner(definition, values, os.getuid())
+                outcome = "done" if result["exit_code"] == 0 else "exit_%d" % (result["exit_code"] & 0xff)
+                return {"audit_id": admitted["audit_id"], **result}
+            except adapters.AdapterError as error:
+                outcome = error.code
+                raise RequestError(error.code)
+            finally:
+                try:
+                    broker.runner("adapter_record", {"client": client, "audit_id": admitted["audit_id"],
+                                                     "outcome": outcome})
+                except Exception:                      # noqa: BLE001
+                    _LOG.warning("adapter outcome not recorded")
+        return run("adapter.run", device_id, work, write=True)
+
+    def request_container_profile(device_id, mode, days, client, targets, operations):
+        """Dev46 YELLOW: Compose project lifecycle in authorized workspaces (installer pins compose + .env)."""
+        def work(owner):
+            proposer = ctx.proposer
+            if ((client and mode != "revoke") or (mode != "grant" and (targets or operations))
+                    or (mode == "grant" and not (targets and operations))):
+                raise RequestError("container_profile_invalid")
+            who = client or proposer.client
+            current = broker.runner("container_profile", {"client": who})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "container_profile", "name": "container-projects", "owner": owner,
+                       "device": device_id, "client": who, "mode": mode, "days": days,
+                       "revision": current["revision"], "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["targets"] = {t: broker.runner("container_digest", {"target": t})["sha256"] for t in targets}
+                payload["operations"] = operations
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="container-projects", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("containers.request-profile", device_id, work, write=True)
+
+    def container_operate(device_id, target, operation):
+        from .. import containers
+
+        def work(_):
+            header, client = bearer(), ctx.client
+            try:
+                workspace, _rel = containers.split_target(target)
+                containers.engine_env(os.getuid())
+            except containers.ContainerError as error:
+                raise RequestError(error.code)
+            if workspace not in (broker.runner("status").get("workspaces") or []):
+                raise RequestError("container_workspace_not_authorized")
+            admitted = broker.hardware_call("container_admit", client, {"target": target, "operation": operation},
+                                            confirm=lambda: software_authority(header, device_id, client))
+            outcome = "failed"
+            try:
+                result = containers.operate(target, os.path.join(projects, workspace), operation, os.getuid())
+                outcome = "done" if result["ok"] else ("refused" if result.get("refused") else "failed")
+                return {"audit_id": admitted["audit_id"], **result}
+            except containers.ContainerError as error:
+                outcome = error.code
+                raise RequestError(error.code)
+            finally:
+                try:
+                    broker.runner("container_record", {"client": client, "audit_id": admitted["audit_id"],
+                                                       "outcome": outcome})
+                except Exception:                      # noqa: BLE001
+                    _LOG.warning("container outcome not recorded")
+        return run("containers.operate", device_id, work, write=True)
+
+    def container_engine(device_id):
+        from .. import containers
+
+        def work(_):
+            try:
+                env, engine = containers.engine_env(os.getuid())
+            except containers.ContainerError as error:
+                return {"engine": None, "blocked": error.code, "cli": os.access(containers.DOCKER, os.X_OK)}
+            code, text = containers._run([containers.DOCKER, "version", "--format", "{{.Server.Version}}"], env)
+            return {"engine": engine, "server_version": text.strip()[:40] if code == 0 else None,
+                    "cli": True, "compose": containers._run([containers.DOCKER, "compose", "version", "--short"],
+                                                            env)[1].strip()[:40] or None}
+        return run("containers.engine-status", device_id, work, write=False)
+
+    def fixed_grant_request(operation_name, action, name, device_id, mode, days, client, targets, operations,
+                            digest_of):
+        """Dev46: the shared YELLOW request for a grant book whose targets carry fixed-meaning digests."""
+        def work(owner):
+            proposer = ctx.proposer
+            if ((client and mode != "revoke") or (mode != "grant" and (targets or operations))
+                    or (mode == "grant" and not (targets and operations))):
+                raise RequestError(action + "_invalid")
+            who = client or proposer.client
+            current = broker.runner(action, {"client": who})
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": action, "name": name, "owner": owner, "device": device_id,
+                       "client": who, "mode": mode, "days": days, "revision": current["revision"],
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if mode == "grant":
+                payload["authority"] = software_authority(bearer(), device_id, proposer.client)
+                payload["targets"] = {t: digest_of(t) for t in targets}
+                payload["operations"] = list(operations)
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software=name, device=device_id, owner=owner, proposer=proposer,
+                                     payload=payload, summary=checked["summary"], expires=expires.timestamp())
+            return receipt(result)
+        return run(operation_name, device_id, work, write=True)
+
+    def fixed_grant_operate(operation_name, prefix, device_id, target, operation, act, errors):
+        """Dev46: admit at the installer, run ``act()`` here as the owner, record the outcome."""
+        def work(_):
+            header, client = bearer(), ctx.client
+            admitted = broker.hardware_call(prefix + "_admit", client, {"target": target, "operation": operation},
+                                            confirm=lambda: software_authority(header, device_id, client))
+            outcome = "failed"
+            try:
+                result = act()
+                outcome = ("submitted" if result.get("state") in ("running", "submitted") else
+                           "done" if result.get("ok", True) else ("refused" if result.get("refused") else "failed"))
+                return {"audit_id": admitted["audit_id"], **result}
+            except errors as error:
+                outcome = error.code
+                raise RequestError(error.code)
+            finally:
+                try:
+                    broker.runner(prefix + "_record", {"client": client, "audit_id": admitted["audit_id"],
+                                                       "outcome": outcome})
+                except Exception:                      # noqa: BLE001
+                    _LOG.warning("%s outcome not recorded", prefix)
+        return run(operation_name, device_id, work, write=True)
+
+    def vm_list(device_id):
+        from .. import vms
+
+        def work(_):
+            if not os.access(vms.VIRSH, os.X_OK):
+                raise RequestError("vm_manager_not_installed")
+            try:
+                return {"uri": vms.URI, "domains": vms.listing(os.getuid())}
+            except vms.VMError as error:
+                raise RequestError(error.code)
+        return run("vm.list", device_id, work, write=False)
+
+    def vm_operate(device_id, name, operation, snapshot=""):
+        from .. import vms
+        if not os.access(vms.VIRSH, os.X_OK):
+            return _error("vm_manager_not_installed")
+        return fixed_grant_operate("vm.operate", "vm", device_id, name, operation,
+                                   lambda: vms.operate(os.getuid(), name, operation, snapshot or None,
+                                                       home=os.path.dirname(projects)), vms.VMError)
+
+    def wol_operate(device_id, target, operation="wake"):
+        from .. import wake_on_lan
+        if target.startswith("nic:"):
+            if operation not in ("enable", "disable", "status"):
+                return _error("wol_request_invalid")
+            return run("wol.operate", device_id, lambda _: broker.hardware_call(
+                "wol_root", ctx.client, {"target": target, "operation": operation},
+                confirm=(lambda h=bearer(), c=ctx.client: software_authority(h, device_id, c))), write=True)
+        if operation != "wake":
+            return _error("wol_request_invalid")
+        return fixed_grant_operate("wol.operate", "wol", device_id, target, "wake",
+                                   lambda: wake_on_lan.wake(target), wake_on_lan.WakeError)
+
+    def fan_set(device_id, channel, percent, seconds=600):
+        def work(_):
+            header, client = bearer(), ctx.client
+            return broker.hardware_call("fan_set", client, {"target": channel, "percent": percent, "seconds": seconds},
+                                        confirm=lambda: software_authority(header, device_id, client))
+        return run("fan.set", device_id, work, write=True)
+
+    from .. import screen_control as _screen
+    screen_sessions = _screen.Sessions(Path(os.path.dirname(projects)) / ".local/state/stynpilot/screen-session.json")
+
+    def _screen_ready(kind):
+        from .. import desktop_session
+        try:
+            state = desktop_session.session_state()
+        except desktop_session.DesktopError as error:
+            raise RequestError(error.code)
+        if not state["ready"]:
+            screen_sessions.stop()                         # a lock or session switch ends control at once
+            raise RequestError(state["blocked"])
+        try:
+            return screen_sessions.require(ctx.client, kind)
+        except _screen.ScreenError as error:
+            raise RequestError(error.code)
+
+    def screen_start(device_id, minutes=10, view=True, input=False):
+        def work(_):
+            grant = (broker.runner("screen_profile", {"client": ctx.client}).get("grant") or {})
+            wanted = {k for k, on in (("view", view), ("input", input)) if on}
+            if not grant.get("active") or not wanted <= set(grant.get("targets") or {}):
+                raise RequestError("screen_profile_inactive_or_changed")
+            from .. import desktop_session
+            try:
+                state = desktop_session.session_state()
+            except desktop_session.DesktopError as error:
+                raise RequestError(error.code)
+            if not state["ready"]:
+                raise RequestError(state["blocked"])
+            try:
+                session = screen_sessions.start(ctx.client, minutes, view, input)
+            except _screen.ScreenError as error:
+                raise RequestError(error.code)
+            until = time.strftime("%H:%M", time.localtime(session["until"]))
+            shown = _screen.notify(os.getuid(), "StyNpilot: %s can %s your screen" % (
+                ctx.client, "see and control" if input else "see"), "Until %s. Lock the screen or ask any assistant "
+                "to stop the screen session to end it now." % until)
+            return {**session, "notified": shown}
+        return run("screen.start-session", device_id, work, write=True)
+
+    def screen_stop(device_id):
+        def work(_):
+            stopped = screen_sessions.stop()
+            if stopped:
+                _screen.notify(os.getuid(), "StyNpilot: screen session ended",
+                               "No assistant can see or control the screen now.")
+            return {"stopped": stopped}
+        return run("screen.stop-session", device_id, work, write=True)
+
+    def screen_capture_work(device_id):
+        _screen_ready("view")
+        header, client = bearer(), ctx.client
+        admitted = broker.hardware_call("screen_admit", client, {"target": "view", "operation": "session"},
+                                        confirm=lambda: software_authority(header, device_id, client))
+        outcome = "failed"
+        try:
+            shot = _screen.capture(os.getuid())
+            outcome = "done"
+            return admitted["audit_id"], shot
+        except _screen.ScreenError as error:
+            outcome = error.code
+            raise RequestError(error.code)
+        finally:
+            try:
+                broker.runner("screen_record", {"client": client, "audit_id": admitted["audit_id"], "outcome": outcome})
+            except Exception:                          # noqa: BLE001
+                _LOG.warning("screen outcome not recorded")
+
+    def screen_view(device_id):
+        def work(_):
+            audit, shot = screen_capture_work(device_id)
+            return {"audit_id": audit, **_screen.as_result(shot)}
+        return run("screen.view", device_id, work, write=True)
+
+    def screen_input(device_id, actions):
+        def work(_):
+            _screen_ready("input")
+            header, client = bearer(), ctx.client
+            return broker.hardware_call("screen_input", client, {"actions": actions},
+                                        confirm=lambda: software_authority(header, device_id, client))
+        return run("screen.input", device_id, work, write=True)
+
+    try:
+        from mcp.server.fastmcp import Image as _McpImage
+    except ImportError:                                # pragma: no cover
+        _McpImage = None
+
+    if _McpImage is not None:
+        @server.tool(name="stynpilot_screen_view", title="See the owner's screen (granted, visible session only)",
+                     annotations=WORKS,
+                     description="Screenshot of the owner's unlocked screen as an image. Requires a screen grant and an "
+                                 "active screen.start-session for this assistant.")
+        def stynpilot_screen_view(device_id: str):
+            shots = {}
+
+            def work(_):
+                audit, shot = screen_capture_work(device_id)
+                shots["png"] = shot["png"]
+                return {"audit_id": audit, "width": shot["width"], "height": shot["height"]}
+            reply = run("screen.view", device_id, work, write=True)
+            if not reply.get("ok") or "png" not in shots:
+                return reply
+            return [_McpImage(data=shots["png"], format="png"), json.dumps(reply)]
+
+    def _authorized_workspace(name):
+        if name not in (broker.runner("status").get("workspaces") or []):
+            raise RequestError("workspace_not_authorized")
+        return os.path.join(projects, name)
+
+    def toolchain_detect(device_id, workspace):
+        from .. import toolchains
+
+        def work(_):
+            try:
+                return {"workspace": workspace, **toolchains.detect(_authorized_workspace(workspace))}
+            except toolchains.ToolchainError as error:
+                raise RequestError(error.code)
+        return run("toolchain.detect", device_id, work, write=True)
+
+    def toolchain_fetch(device_id, workspace, ecosystem):
+        from .. import toolchains
+        target = "%s:%s" % (workspace, ecosystem)
+
+        def act():
+            # Reuse the existing restricted registry fetch + offline npm runner.
+            # Never launch a networked package manager in an owner-writable checkout.
+            if ecosystem != "npm":
+                raise toolchains.ToolchainError("toolchain_isolated_fetch_qualification_pending")
+            return toolchains.safe_npm_fetch(broker.runner, workspace, ctx.client)
+        return fixed_grant_operate("toolchain.fetch", "toolchain", device_id, target, "fetch", act,
+                                   toolchains.ToolchainError)
+
+    # -- Dev46 M15: install anything; safe ones GREEN, risky ones explained and decided by the owner ----------------
+    def _foreign_source(source):
+        return {k: v for k, v in dict(source).items() if v is not None}
+
+    def _assess(source, scope, staged_sha=None):
+        from .. import foreign_software as fs
+        try:
+            src = _foreign_source(source)
+            if src.get("kind") in ("pipx", "npm", "cargo") and src.get("version") and scope == "user":
+                from .. import registry_artifacts
+                return registry_artifacts.prepare(src, fs.downloads_dir(os.path.expanduser("~")),
+                                                  scope=scope, staged_sha=staged_sha)
+            return fs.assess(src, fs.downloads_dir(os.path.expanduser("~")), scope=scope,
+                             staged_sha=staged_sha)
+        except fs.ForeignError as error:
+            raise RequestError(error.code)
+
+    def _public_assessment(found):
+        facts = {k: v for k, v in found["facts"].items() if k != "virus_scan"}
+        scan = found["facts"].get("virus_scan")
+        return {"source": found["source"], "tier": found["tier"], "decision": found["decision"],
+                "install_scope": found["scope"], "facts": facts,
+                "virus_scan": "not available (ClamAV not installed)" if scan is None else scan,
+                "risks": found["risks"], "undo": found["undo"], "alternatives": found["alternatives"],
+                "execution": found["execution"],
+                "registry": found.get("registry"),
+                "suggestion": found["suggestion"],
+                "next": {"green": "Use software.install-safe (needs the owner's one-time software.request-safe-installs "
+                                  "approval), or software.request-install-any.",
+                         "yellow": ("Explain these risks and alternatives; native owner review is required."
+                                    if found["execution"] == "native_owner_review" else
+                                    "Explain these risks and alternatives, then request approval for the exact file import."),
+                         "blocked": "Not installable: it would change StyNpilot's own safety controls."}[found["tier"]]}
+
+    def software_assess(device_id, source, scope="auto"):
+        """GREEN: download (if a link) and inspect anything, report its risks in plain English. Installs nothing."""
+        return run("software.assess", device_id, lambda _: _public_assessment(_assess(source, scope)), write=True)
+
+    def software_request_install_any(device_id, source, scope="auto", sha256=""):
+        """YELLOW: one passkey approval for one install; the page shows the risks, undo and alternatives."""
+        from .. import foreign_software as fs
+
+        def work(owner):
+            proposer = ctx.proposer
+            found = _assess(source, scope, sha256 or None)
+            if found["tier"] == "blocked":
+                raise RequestError("software_protects_stynpilot")
+            if found["execution"] == "native_owner_review":
+                return dict(_public_assessment(found), state="owner_action_required",
+                            note="No installation request was filed. Review the supported alternatives or use the native installer.")
+            facts, src = found["facts"], found["source"]
+            is_file = src["kind"] == "url"
+            expires = now() + timedelta(minutes=45)
+            payload = {"kind": "runner", "action": "foreign_install", "name": fs.label(src)[:64], "owner": owner,
+                       "device": device_id, "client": proposer.client, "source": src,
+                       "scope": found["scope"] if found["scope"] in ("user", "system") else "user",
+                       "tier": "yellow" if found["tier"] == "yellow" else "green",
+                       "file_type": facts.get("type", "") if is_file else "",
+                       "sha256": facts.get("sha256", "") if is_file else "",
+                       "file": facts.get("file", "") if is_file else "",
+                       "package": (facts.get("deb") or {}).get("package", ""),
+                       "risks": [("[%s] %s" % (r["level"].upper(), r["text"]))[:400] for r in found["risks"]][:24],
+                       "alternatives": [a[:200] for a in found["alternatives"]][:10]
+                       + ([found["suggestion"][:200]] if found["suggestion"] else [])[:1],
+                       "undo_text": found["undo"][:300],
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="install-" + payload["name"], device=device_id,
+                                     owner=owner, proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(dict(result, tier=found["tier"], risks=found["risks"],
+                                alternatives=payload["alternatives"]))
+        return run("software.request-install-any", device_id, work, write=True)
+
+    def software_install_safe(device_id, source):
+        """GREEN after the owner's one-time safe-installs approval: strictly confined Snaps only."""
+        def work(_):
+            header, client = bearer(), ctx.client
+            return broker.hardware_call("safe_install_root", client, {"source": _foreign_source(source)},
+                                        confirm=lambda: software_authority(header, device_id, client))
+        return run("software.install-safe", device_id, work, write=True)
+
+    def foreign_recovery_status(device_id, install_id):
+        return run("software.foreign-recovery-status", device_id, lambda _: broker.runner(
+            "foreign_recovery_status", {"client": ctx.proposer.client, "install_id": install_id}), write=True)
+
+    def request_foreign_recovery(device_id, install_id):
+        def work(owner):
+            proposer = ctx.proposer
+            status = broker.runner("foreign_recovery_status", {"client": proposer.client, "install_id": install_id})
+            if not status["quiescent"] or status["observation"] == "unverified":
+                return {"state": "owner_review_required", **status,
+                        "note": "A verified reboot and read-only inspection are required before releasing the hold."}
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "foreign_recovery", "name": "foreign-recovery",
+                       "owner": owner, "device": device_id, "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       **status}
+            checked = broker.challenge(payload, "approve")
+            row, _ = store.submit(kind="runner", software="foreign-recovery", device=device_id, owner=owner,
+                                  proposer=proposer, payload=payload, summary=checked["summary"], expires=expires.timestamp())
+            return receipt(row)
+        return run("software.request-foreign-recovery", device_id, work, write=True)
+
+    def software_uninstall_any(device_id, install_id):
+        def work(_):
+            header, client = bearer(), ctx.client
+            return broker.hardware_call("foreign_uninstall", client, {"install_id": install_id},
+                                        confirm=lambda: software_authority(header, device_id, client))
+        return run("software.uninstall-any", device_id, work, write=True)
+
+    def _probe(fn, default=None):
+        try:
+            return fn()
+        except Exception as error:                     # noqa: BLE001 - a doctor never fails as a whole
+            return {"probe_error": local_ai.safe_code(getattr(error, "code", None))} if default is None else default
+
+    def doctor(device_id):
+        """Dev46 GREEN: one diagnostic report with the next safe step for everything that is not healthy."""
+        def work(_):
+            import shutil as _shutil
+            from .. import system_services
+            ready = readiness_inventory()
+            problems = [{"capability": r["capability"], "blocked": r["blocked"], "next": r["next"]}
+                        for r in ready["capabilities"] if r["supported"] and not r["ready"] and r.get("blocked")
+                        and not str(r["blocked"]).startswith("no_")]
+            grants = [r["capability"] for r in ready["capabilities"] if r["supported"] and r.get("authorized")]
+            disks = {}
+            for label, path in (("root", "/"), ("home", os.path.dirname(projects))):
+                usage = _shutil.disk_usage(path)
+                disks[label] = {"free_gib": round(usage.free / 2 ** 30, 1),
+                                "used_percent": round(100 * (usage.total - usage.free) / usage.total)}
+                if usage.free < 5 * 2 ** 30:
+                    problems.append({"capability": "disk_" + label, "blocked": "disk_space_low",
+                                     "next": "remove unneeded files or images (containers.operate down, flatpak.change)"})
+            services = _probe(lambda: system_services.discover()["summary"], {})
+            if services.get("failed"):
+                problems.append({"capability": "system_services", "blocked": "system_services_failed",
+                                 "next": "services.discover-system, then services.system-change restart (grant)"})
+            power = _probe(lambda: broker.runner("power_status", {}))
+            fans = _probe(lambda: broker.runner("fan_status", {}))
+            if (fans or {}).get("trip"):
+                problems.append({"capability": "cooling", "blocked": "temperature_high", "next": "fan.restore"})
+            claim = _probe(settlement_status)
+            screen = screen_sessions.current()
+            return {"healthy": not problems, "problems": problems, "granted": grants, "disks": disks,
+                    "system_services": services, "power": power, "fans": fans, "local_ai_reservation": claim,
+                    "screen_session": {"client": screen["client"], "until": int(screen["until"])} if screen else None,
+                    "summary": ready["summary"]}
+        return run("system.doctor", device_id, work, write=True)
+
+    def recover(device_id):
+        """Dev46 GREEN: only safe, idempotent recoveries — each only ever returns things to their normal state."""
+        def work(_):
+            done = {}
+            done["fans_returned_to_firmware"] = _probe(lambda: broker.runner("fan_restore", {}), {}).get("restored", [])
+            from .. import desktop_session
+            state = _probe(desktop_session.session_state, {})
+            done["screen_session_ended"] = bool(screen_sessions.current() and not state.get("ready")
+                                                and screen_sessions.stop())
+            done["local_ai_settled"] = bool(_probe(reconcile_once, False))
+            return done
+        return run("system.recover", device_id, work, write=True)
 
     def request_apt_recovery(device_id, failed_request):
         def work(owner):
@@ -1650,7 +2565,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                    write=True)),
         capabilities.Operation("deps.fetch-status", 1, "GREEN", "workspace.propose", capabilities.LabJobInput,
                                lambda device_id, job_id: run("deps.fetch-status", device_id, lambda owner: broker.runner(
-                                   "deps_fetch_status", {"job_id": job_id, "client": ctx.proposer.client}),
+                                   "deps_fetch_status", {"job_id": job_id, "client": ctx.client}),
                                    write=False)),
         capabilities.Operation("deps.fetch-cancel", 1, "GREEN", "workspace.propose", capabilities.LabJobInput,
                                lambda device_id, job_id: run("deps.fetch-cancel", device_id, lambda owner: broker.runner(
@@ -1667,6 +2582,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         capabilities.Operation("job.run", 1, "GREEN", "workspace.propose", capabilities.JobRunInput,
                                lambda device_id, workspace, recipe, args: job_run(device_id, workspace, recipe, args)),
         capabilities.Operation("job.cancel", 1, "GREEN", "workspace.propose", capabilities.LabJobInput, job_cancel),
+        capabilities.Operation("job.queue-submit", 1, "GREEN", "workspace.propose", capabilities.QueueSubmitInput,
+                               lambda device_id, workspace, recipe, args, wait_seconds:
+                               job_queue_submit(device_id, workspace, recipe, args, wait_seconds)),
+        capabilities.Operation("job.queue-advance", 1, "GREEN", "workspace.propose", capabilities.QueueAdvanceInput, job_queue_advance),
+        capabilities.Operation("job.queue-status", 1, "GREEN", "health.read", capabilities.QueueIdInput, job_queue_status),
+        capabilities.Operation("job.queue-cancel", 1, "GREEN", "workspace.propose", capabilities.QueueIdInput, job_queue_cancel),
         capabilities.Operation("local-ai.request-opencode-install", 1, "YELLOW", "workspace.propose",
                                capabilities.EmptyInput, request_opencode_install),
         capabilities.Operation("browser.request-install", 1, "YELLOW", "workspace.propose",
@@ -1682,6 +2603,15 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                    "local_ai_runtime_status", {}), write=True)),
         capabilities.Operation("local-ai.runtime-start", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
                                start_local_ai_runtime),
+        capabilities.Operation("power.request-change", 1, "YELLOW", "workspace.propose",
+                               capabilities.PowerChangeRequest, request_power_change),
+        capabilities.Operation("power.status", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               lambda device_id: run("power.status", device_id,
+                                                     lambda owner: broker.runner("power_status", {}), write=False)),
+        capabilities.Operation("power.cancel", 1, "GREEN", "workspace.propose", capabilities.PowerCancelInput,
+                               lambda device_id, request_id=None: run(
+                                   "power.cancel", device_id, lambda owner: broker.runner(
+                                       "power_cancel", {"request_id": request_id} if request_id else {}), write=True)),
         capabilities.Operation("local-ai.request-containment", 1, "YELLOW", "workspace.propose",
                                capabilities.LocalAIContainmentInput, request_local_ai_containment),
         capabilities.Operation("repository.archive-capture", 1, "GREEN", "workspace.propose",
@@ -1694,6 +2624,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayCredentialPurpose, deckplay_credential_status),
         capabilities.Operation("repository.request-deckplay-credential", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayCredentialRequest, request_deckplay_credential),
+        capabilities.Operation("approvals.pending", 1, "GREEN", "workspace.propose",
+                               capabilities.EmptyInput, pending_approvals),
+        capabilities.Operation("approvals.withdraw", 1, "GREEN", "workspace.propose",
+                               capabilities.ApprovalWithdrawInput, withdraw_approval),
         capabilities.Operation("approvals.request-batch", 1, "YELLOW", "workspace.propose",
                                capabilities.BatchRequest, request_batch),
         capabilities.Operation("software.request-profile", 1, "YELLOW", "workspace.propose",
@@ -1716,8 +2650,6 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                request_automation_pause),
         capabilities.Operation("software.discover-applications", 1, "GREEN", "health.read",
                                capabilities.ApplicationDiscoveryInput, discover_applications),
-        capabilities.Operation("power.status", 1, "GREEN", "health.read", capabilities.EmptyInput,
-                               power_status_op),
         capabilities.Operation("hardware.inventory", 1, "GREEN", "health.read", capabilities.EmptyInput,
                                hardware_inventory_op),
         capabilities.Operation("services.discover-system", 1, "GREEN", "health.read", capabilities.EmptyInput,
@@ -1738,6 +2670,149 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                    "user_service_profile", {"client": ctx.client}), write=True)),
         capabilities.Operation("services.change", 1, "GREEN", "workspace.propose",
                                capabilities.UserServiceChange, change_user_service),
+        capabilities.Operation("system.doctor", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, doctor),
+        capabilities.Operation("system.recover", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, recover),
+        capabilities.Operation("software.assess", 1, "GREEN", "workspace.propose", capabilities.ForeignAssess,
+                               software_assess),
+        capabilities.Operation("software.request-install-any", 1, "YELLOW", "workspace.propose",
+                               capabilities.ForeignInstallRequest, software_request_install_any),
+        capabilities.Operation("software.request-safe-installs", 1, "YELLOW", "workspace.propose",
+                               capabilities.SafeInstallsRequest,
+                               lambda device_id, mode, days=0, client="":
+                               fixed_grant_request("software.request-safe-installs", "safe_install_profile",
+                                                   "safe-installs", device_id, mode, days, client,
+                                                   ["strict-snaps"] if mode == "grant" else [],
+                                                   ["install"] if mode == "grant" else [],
+                                                   __import__("stynpilot.broker.executor",
+                                                              fromlist=["_safe_install_digest"])._safe_install_digest)),
+        capabilities.Operation("software.safe-installs", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("software.safe-installs", device_id, lambda _: broker.runner(
+                                   "safe_install_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("software.install-safe", 1, "GREEN", "workspace.propose", capabilities.ForeignSafeInstall,
+                               software_install_safe),
+        capabilities.Operation("software.installed-any", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               lambda device_id: run("software.installed-any", device_id,
+                                                     lambda _: broker.runner("foreign_list", {}), write=False)),
+        capabilities.Operation("software.uninstall-any", 1, "GREEN", "workspace.propose",
+                               capabilities.ForeignUninstall, software_uninstall_any),
+        capabilities.Operation("software.foreign-recovery-status", 1, "GREEN", "workspace.propose",
+                               capabilities.ForeignUninstall, foreign_recovery_status),
+        capabilities.Operation("software.request-foreign-recovery", 1, "YELLOW", "workspace.propose",
+                               capabilities.ForeignUninstall, request_foreign_recovery),
+        capabilities.Operation("toolchain.detect", 1, "GREEN", "workspace.propose", capabilities.ToolchainWorkspace,
+                               toolchain_detect),
+        capabilities.Operation("toolchain.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.ToolchainProfileRequest,
+                               lambda device_id, mode, days=0, client="", targets=():
+                               fixed_grant_request("toolchain.request-profile", "toolchain_profile",
+                                                   "dependency-projects", device_id, mode, days, client,
+                                                   list(targets), ["fetch"] if targets else [],
+                                                   __import__("stynpilot.toolchains", fromlist=["digest"]).digest)),
+        capabilities.Operation("toolchain.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("toolchain.profile", device_id, lambda _: broker.runner(
+                                   "toolchain_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("toolchain.fetch", 1, "GREEN", "workspace.propose", capabilities.ToolchainFetch,
+                               toolchain_fetch),
+        capabilities.Operation("screen.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.ScreenProfileRequest,
+                               lambda device_id, mode, days=0, client="", capabilities=():
+                               fixed_grant_request("screen.request-profile", "screen_profile", "screen-control",
+                                                   device_id, mode, days, client, list(capabilities),
+                                                   ["session"] if capabilities else [],
+                                                   __import__("stynpilot.broker.executor",
+                                                              fromlist=["_screen_digest"])._screen_digest)),
+        capabilities.Operation("screen.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("screen.profile", device_id, lambda _: broker.runner(
+                                   "screen_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("screen.start-session", 1, "GREEN", "workspace.propose", capabilities.ScreenSession,
+                               screen_start),
+        capabilities.Operation("screen.stop-session", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               screen_stop),
+        capabilities.Operation("screen.view", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, screen_view),
+        capabilities.Operation("screen.input", 1, "GREEN", "workspace.propose", capabilities.ScreenInput,
+                               screen_input),
+        capabilities.Operation("wol.request-profile", 1, "YELLOW", "workspace.propose", capabilities.WolProfileRequest,
+                               lambda device_id, mode, days=0, client="", targets=(), operations=():
+                               fixed_grant_request("wol.request-profile", "wol_profile", "wake-on-lan", device_id,
+                                                   mode, days, client, list(targets), list(operations),
+                                                   __import__("stynpilot.wake_on_lan", fromlist=["digest"]).digest)),
+        capabilities.Operation("wol.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("wol.profile", device_id, lambda _: broker.runner(
+                                   "wol_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("wol.operate", 1, "GREEN", "workspace.propose", capabilities.WolTargetInput,
+                               wol_operate),
+        capabilities.Operation("fan.request-profile", 1, "YELLOW", "workspace.propose", capabilities.FanProfileRequest,
+                               lambda device_id, mode, days=0, client="", channels=():
+                               fixed_grant_request("fan.request-profile", "fan_profile", "fan-control", device_id,
+                                                   mode, days, client, list(channels), ["set"] if channels else [],
+                                                   __import__("stynpilot.broker.fan_control",
+                                                              fromlist=["digest"]).digest)),
+        capabilities.Operation("fan.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("fan.profile", device_id, lambda _: broker.runner(
+                                   "fan_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("fan.status", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               lambda device_id: run("fan.status", device_id,
+                                                     lambda _: broker.runner("fan_status", {}), write=False)),
+        capabilities.Operation("fan.set", 1, "GREEN", "workspace.propose", capabilities.FanSet, fan_set),
+        capabilities.Operation("fan.restore", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("fan.restore", device_id,
+                                                     lambda _: broker.runner("fan_restore", {}), write=True)),
+        capabilities.Operation("vm.request-profile", 1, "YELLOW", "workspace.propose", capabilities.VMProfileRequest,
+                               lambda device_id, mode, days=0, client="", names=(), operations=():
+                               fixed_grant_request("vm.request-profile", "vm_profile", "virtual-machines", device_id,
+                                                   mode, days, client, list(names), list(operations),
+                                                   __import__("stynpilot.vms", fromlist=["digest"]).digest)),
+        capabilities.Operation("vm.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("vm.profile", device_id, lambda _: broker.runner(
+                                   "vm_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("vm.list", 1, "GREEN", "health.read", capabilities.EmptyInput, vm_list),
+        capabilities.Operation("vm.operate", 1, "GREEN", "workspace.propose", capabilities.VMOperate, vm_operate),
+        capabilities.Operation("containers.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.ContainerProfileRequest, request_container_profile),
+        capabilities.Operation("containers.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("containers.profile", device_id, lambda _: broker.runner(
+                                   "container_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("containers.operate", 1, "GREEN", "workspace.propose", capabilities.ContainerOperate,
+                               container_operate),
+        capabilities.Operation("containers.engine-status", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               container_engine),
+        capabilities.Operation("adapter.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.AdapterProfileRequest, request_adapter_profile),
+        capabilities.Operation("adapter.list", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, adapter_list),
+        capabilities.Operation("adapter.run", 1, "GREEN", "workspace.propose", capabilities.AdapterRun, adapter_run),
+        capabilities.Operation("flatpak.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.FlatpakProfileRequest, request_flatpak_profile),
+        capabilities.Operation("flatpak.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("flatpak.profile", device_id, lambda _: broker.runner(
+                                   "flatpak_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("flatpak.list", 1, "GREEN", "health.read", capabilities.EmptyInput, flatpak_list),
+        capabilities.Operation("flatpak.change", 1, "GREEN", "workspace.propose", capabilities.FlatpakChange,
+                               flatpak_change),
+        capabilities.Operation("hardware.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.HardwareProfileRequest, request_hardware_profile),
+        capabilities.Operation("hardware.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("hardware.profile", device_id, lambda _: broker.runner(
+                                   "hardware_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("hardware.set", 1, "GREEN", "workspace.propose", capabilities.HardwareSet,
+                               hardware_set),
+        capabilities.Operation("desktop.request-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.DesktopProfileRequest, request_desktop_profile),
+        capabilities.Operation("desktop.profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("desktop.profile", device_id, lambda _: broker.runner(
+                                   "desktop_app_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("desktop.session-status", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               desktop_session_status),
+        capabilities.Operation("desktop.launch", 1, "GREEN", "workspace.propose", capabilities.DesktopLaunch,
+                               lambda device_id, app_id: desktop_operation(device_id, app_id, "launch")),
+        capabilities.Operation("desktop.close", 1, "GREEN", "workspace.propose", capabilities.DesktopClose,
+                               lambda device_id, app_id, unit: desktop_operation(device_id, app_id, "close", unit)),
+        capabilities.Operation("services.request-system-profile", 1, "YELLOW", "workspace.propose",
+                               capabilities.SystemServiceProfileRequest, request_system_service_profile),
+        capabilities.Operation("services.system-profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               lambda device_id: run("services.system-profile", device_id, lambda _: broker.runner(
+                                   "system_service_profile", {"client": ctx.client}), write=True)),
+        capabilities.Operation("services.system-change", 1, "GREEN", "workspace.propose",
+                               capabilities.SystemServiceChange, change_system_service),
         capabilities.Operation("software.request-publisher", 1, "YELLOW", "workspace.propose",
                                capabilities.SoftwarePublisherRequest, request_software_publisher),
         capabilities.Operation("software.artifact-status", 1, "GREEN", "workspace.propose",
@@ -1781,7 +2856,19 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return rel
 
         def can_start():
+            """Dev46: also wait (without spending a retry) while a planned restart is pending, delegated automation
+            is paused, or this computer is short of memory or CPU. Dev48: and while MemAvailable < 4 GiB."""
+            from .. import resource_gate
             if coding_lock.locked() or not read_host_memory_ok():
+                return False
+            try:
+                if broker.runner("power_status", {}).get("stynpilot") is not None:
+                    return False
+                if broker.runner("automation_status").get("paused") is not False:
+                    return False
+            except Exception:                          # noqa: BLE001 - unknown means not now
+                return False
+            if resource_gate.check() is not None:
                 return False
             ready = readiness_probe()
             return ready.get("resource_checks_passed") is True and ready.get("model_pin_verified") is True

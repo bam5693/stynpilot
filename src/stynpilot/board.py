@@ -69,6 +69,8 @@ TASK_ROLES = ("code", "debug", "test", "security-review")
 # untrusted text like task descriptions: they inform, they never instruct or grant anything.
 NOTE_KEY = re.compile(r"[a-z0-9][a-z0-9._-]{0,47}")
 MAX_NOTE_TEXT, MAX_NOTES = 4000, 64
+MAX_SCHEDULE_AHEAD = 30 * 86400      # Dev46: a task may wait at most 30 days for its start time
+MIN_REPEAT, MAX_REPEAT = 900, 30 * 86400  # Dev46: recurring tasks (every 15 minutes .. 30 days)
 VERDICTS = ("approve", "approve-with-changes", "object")
 ACTIVE = ("queued", "running")
 SCHEMA = """
@@ -174,9 +176,13 @@ class Board:
         db = sqlite3.connect(self.path, isolation_level=None, timeout=10)
         try:
             db.executescript(SCHEMA)
-            # Dev48: boards created by earlier versions get the role column (existing tasks are ``code``).
-            if "role" not in {r[1] for r in db.execute("PRAGMA table_info(tasks)")}:
-                db.execute("ALTER TABLE tasks ADD COLUMN role TEXT NOT NULL DEFAULT 'code'")
+            # Dev46: scheduling and dependencies; Dev48: worker roles (existing tasks are ``code``). Added in place to
+            # boards created by earlier versions.
+            columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+            for name, kind in (("not_before", "REAL"), ("after_task_id", "TEXT"), ("repeat_every", "INTEGER"),
+                               ("role", "TEXT NOT NULL DEFAULT 'code'")):
+                if name not in columns:
+                    db.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (name, kind))
         finally:
             db.close()
 
@@ -313,6 +319,17 @@ class Board:
 
     def _recover(self, db):
         now = self.clock()
+        # Dev46: a queued task whose prerequisite ended without success can never start; cancel it (and, through
+        # repeated passes, anything waiting on it) instead of leaving it queued forever.
+        for _ in range(MAX_DEPTH + 8):
+            stale = db.execute("SELECT t.task_id FROM tasks t JOIN tasks d ON d.task_id=t.after_task_id "
+                               "WHERE t.state='queued' AND d.state IN ('failed','cancelled','blocked')").fetchall()
+            if not stale:
+                break
+            for row in stale:
+                db.execute("UPDATE tasks SET state='cancelled',note='prerequisite_not_done',updated=? WHERE task_id=?",
+                           (now, row["task_id"]))
+                self._event(db, "system", "prerequisite_not_done", row["task_id"])
         for row in db.execute("SELECT task_id,attempts FROM tasks WHERE state='running' AND lease_deadline<=?",
                               (now,)).fetchall():
             state = "queued" if row["attempts"] < MAX_ATTEMPTS else "blocked"
@@ -331,6 +348,12 @@ class Board:
                 "created_by": names.get(row["creator"]), "claims": json.loads(row["claims"]),
                 "ref": row["ref"], "progress": row["progress"], "note": redact.redact(row["note"])[0],
                 "attempts": row["attempts"], "grants_no_permissions": True, "executed": False}
+        if row["not_before"] is not None:
+            view["not_before"] = row["not_before"]
+        if row["after_task_id"] is not None:
+            view["after_task_id"] = row["after_task_id"]
+        if row["repeat_every"]:
+            view["repeat_every"] = row["repeat_every"]
         if row["task_kind"] == "review":
             view["review_round"] = row["review_round"]
             view["verdict"] = row["verdict"]
@@ -438,7 +461,8 @@ class Board:
 
     # -- assistant operations -------------------------------------------------------------
     def create(self, client_id, project, title, *, description="", assignee=None, claims=(), priority=3,
-               ref=None, kind="work", parent_task_id=None, role="code"):
+               ref=None, kind="work", parent_task_id=None, not_before=None, after_task_id=None, repeat_every=None,
+               role="code"):
         # Asked before the transaction: the readiness probe may take a moment and must not hold the board lock.
         local_ok = False
         if assignee == AUTO and kind == "work" and callable(self.local_ready):
@@ -479,6 +503,24 @@ class Board:
                 raise Denied("assignee_unavailable") from None
             depth, review_round = self._lineage(db, proj, kind, parent_task_id, target_id, ref)
             self._recover(db)
+            start_at = None
+            if not_before is not None:
+                if type(not_before) not in (int, float) or not_before != not_before:
+                    raise Denied("bad_start_time")
+                start_at = float(not_before)
+                if start_at > self.clock() + MAX_SCHEDULE_AHEAD:
+                    raise Denied("start_time_too_far_ahead")
+            if repeat_every is not None and (type(repeat_every) is not int or kind != "work"
+                                             or not MIN_REPEAT <= repeat_every <= MAX_REPEAT):
+                raise Denied("bad_repeat")
+            if after_task_id is not None:
+                if type(after_task_id) is not str or not TASK_ID.fullmatch(after_task_id):
+                    raise Denied("bad_prerequisite")
+                prior = self._row(db, after_task_id)
+                if prior is None or prior["project"] != proj:
+                    raise Denied("prerequisite_not_found")
+                if prior["state"] not in ("queued", "running", "done"):
+                    raise Denied("prerequisite_not_done")
             if db.execute("SELECT COUNT(*) FROM tasks WHERE assignee=? AND state IN ('queued','running')",
                           (target_id,)).fetchone()[0] >= target["max_open"]:
                 raise Denied("too_many_open_tasks")
@@ -499,10 +541,12 @@ class Board:
             task_id, now = secrets.token_hex(8), self.clock()
             stored = sorted({"%s:%s" % c for c in parsed})
             db.execute("""INSERT INTO tasks(task_id,project,title,norm_title,description,creator,assignee,priority,
-                state,claims,ref,attempts,created,updated,task_kind,parent_task_id,review_round,depth,role)
-                VALUES(?,?,?,?,?,?,?,?,'queued',?,?,0,?,?,?,?,?,?,?)""",
+                state,claims,ref,attempts,created,updated,task_kind,parent_task_id,review_round,depth,not_before,
+                after_task_id,repeat_every,role)
+                VALUES(?,?,?,?,?,?,?,?,'queued',?,?,0,?,?,?,?,?,?,?,?,?,?)""",
                        (task_id, proj, head, norm, text, client_id, target_id, level, json.dumps(stored), ref,
-                        now, now, kind, parent_task_id, review_round, depth, role))
+                        now, now, kind, parent_task_id, review_round, depth, start_at, after_task_id, repeat_every,
+                        role))
             self._event(db, client_id, "create", task_id, "assignee=%s kind=%s role=%s" % (target["name"], kind, role)
                         + (" routed=" + routed if routed else ""))
             view = self._view(db, self._row(db, task_id))
@@ -524,8 +568,10 @@ class Board:
             marks = ",".join("?" * len(me["projects"]))
             row = db.execute("SELECT * FROM tasks WHERE assignee=? AND state='queued' AND project IN (%s) "
                              "AND task_id NOT IN (SELECT task_id FROM claim_holds) "
+                             "AND (not_before IS NULL OR not_before<=?) "
+                             "AND (after_task_id IS NULL OR after_task_id IN (SELECT task_id FROM tasks WHERE state='done')) "
                              "ORDER BY priority,created,rowid LIMIT 1" % marks,
-                             (client_id, *me["projects"])).fetchone()
+                             (client_id, *me["projects"], self.clock())).fetchone()
             if row is None:
                 self._light(db, client_id, "claim_empty")
                 return None
@@ -585,8 +631,26 @@ class Board:
                        (outcome, text, verdict, 100 if outcome == "done" else row["progress"], now, task_id))
             self._void(db, task_id)
             self._event(db, client_id, "finish", task_id, outcome if verdict is None else outcome + ":" + verdict)
+            self._next_occurrence(db, row, now)
             return self._view(db, self._row(db, task_id))
         return self._run(client_id, "finish", body)
+
+    def _next_occurrence(self, db, row, now):
+        """Dev46: a recurring task queues its next run when this one ends (unless its creator lost access)."""
+        if not row["repeat_every"]:
+            return None
+        creator = db.execute("SELECT enabled FROM assistants WHERE client_id=?", (row["creator"],)).fetchone()
+        if creator is None or not creator["enabled"]:
+            return None
+        task_id = secrets.token_hex(8)
+        db.execute("""INSERT INTO tasks(task_id,project,title,norm_title,description,creator,assignee,priority,
+            state,claims,ref,attempts,created,updated,task_kind,parent_task_id,review_round,depth,not_before,
+            after_task_id,repeat_every) VALUES(?,?,?,?,?,?,?,?,'queued',?,?,0,?,?,'work',NULL,0,0,?,NULL,?)""",
+                   (task_id, row["project"], row["title"], row["norm_title"], row["description"], row["creator"],
+                    row["assignee"], row["priority"], row["claims"], row["ref"], now, now, now + row["repeat_every"],
+                    row["repeat_every"]))
+        self._event(db, "system", "recur", task_id, "after=%s" % row["task_id"])
+        return task_id
 
     def release(self, client_id, task_id, lease_id, note=""):
         """Give a held task back for a bounded retry (Dev43 #5): queued again while attempts remain, otherwise
@@ -857,10 +921,12 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
 
     def create(project: str, title: str, description: str = "", assignee_client_id: str = "",
                claims: list[str] | None = None, priority: int = 3, ref: str = "", kind: str = "work",
-               parent_task_id: str = "", role: str = "code") -> dict:
+               parent_task_id: str = "", not_before: float | None = None, after_task_id: str = "",
+               repeat_every: int | None = None, role: str = "code") -> dict:
         return call(board.create, project, title, description=description, assignee=assignee_client_id or None,
                     claims=claims or [], priority=priority, ref=ref or None, kind=kind,
-                    parent_task_id=parent_task_id or None, role=role)
+                    parent_task_id=parent_task_id or None, not_before=not_before,
+                    after_task_id=after_task_id or None, repeat_every=repeat_every, role=role)
 
     def claim() -> dict:
         return call(board.claim)

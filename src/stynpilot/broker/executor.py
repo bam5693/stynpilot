@@ -263,6 +263,33 @@ def _sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _screen_digest(target):
+    import hashlib
+    return hashlib.sha256(("stynpilot-screen-v1:" + target).encode()).hexdigest()
+
+
+def _safe_install_digest(target):
+    """The fixed meaning of the one safe-installs target (changing the meaning changes the digest)."""
+    if target != "strict-snaps":
+        raise service_profiles.ProfileError("safe_install_profile_invalid")
+    return hashlib.sha256(b"stynpilot safe installs v1: strictly confined Snaps from the Snap Store, installed "
+                          b"without --classic/--devmode").hexdigest()
+
+
+def _read_plain(path, limit):
+    """A regular file read without following a final symlink, size-limited (Dev46 compose pins)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        data = os.read(fd, limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise OSError("too large")
+    return data
+
+
 class Executor:
     def __init__(self, *, state_dir, owner, device, verifier, run=apt.real_run, require_root=True,
                  sources_root="/etc/apt", file_root="/", owner_uid=None, release_keys=None, fetch_release=None,
@@ -299,6 +326,56 @@ class Executor:
             (self.dir / sub).mkdir(exist_ok=True, mode=0o700)
         self.owner_uid = owner_uid
         self.services = service_profiles.Services(self.runs, owner_uid)
+        from . import system_service_profiles
+        self.system_services = system_service_profiles.SystemServices(self.runs, self.dir)
+        from . import scoped_grants
+        from .. import desktop_session
+        self.desktop = scoped_grants.GrantBook(self.runs, "desktop", action="desktop_app_profile",
+                                               name="desktop-applications", target=desktop_session.APP_ID,
+                                               operations=("launch", "close"))
+        from .. import hardware_controls
+        self.hardware = scoped_grants.GrantBook(self.runs, "hardware", action="hardware_profile",
+                                                name="hardware-controls", target=hardware_controls.CONTROL,
+                                                operations=("set",), max_targets=len(hardware_controls.CONTROLS))
+        from .. import flatpak_apps
+        self.flatpak = scoped_grants.GrantBook(self.runs, "flatpak", action="flatpak_profile", name="flatpak-apps",
+                                               target=flatpak_apps.APP, operations=flatpak_apps.OPERATIONS,
+                                               max_targets=24)
+        from .. import adapters
+        self.adapters = scoped_grants.GrantBook(self.runs, "adapter", action="adapter_profile",
+                                                name="command-adapters", target=adapters.NAME, operations=("run",),
+                                                max_targets=8, extra_grant_keys=("definitions",))
+        # Dev46: grant books whose targets carry no file to pin (fixed digest of the target's meaning).
+        from .. import containers
+        self.containers = scoped_grants.GrantBook(self.runs, "container", action="container_profile",
+                                                  name="container-projects", target=containers.TARGET,
+                                                  operations=containers.OPERATIONS, max_targets=8)
+        from .. import vms
+        self.vms = scoped_grants.GrantBook(self.runs, "vm", action="vm_profile", name="virtual-machines",
+                                           target=vms.DOMAIN, operations=vms.OPERATIONS)
+        from .. import wake_on_lan
+        from . import fan_control
+        self.wol = scoped_grants.GrantBook(self.runs, "wol", action="wol_profile", name="wake-on-lan",
+                                           target=wake_on_lan.TARGET, operations=wake_on_lan.OPERATIONS)
+        self.fans = scoped_grants.GrantBook(self.runs, "fan", action="fan_profile", name="fan-control",
+                                            target=fan_control.CHANNEL, operations=("set",), max_targets=16)
+        from .. import toolchains
+        self.toolchains = scoped_grants.GrantBook(self.runs, "toolchain", action="toolchain_profile",
+                                                  name="dependency-projects", target=toolchains.TARGET,
+                                                  operations=("fetch",), max_targets=16)
+        self.screen = scoped_grants.GrantBook(self.runs, "screen", action="screen_profile", name="screen-control",
+                                              target=re.compile(r"(?:view|input)\Z"), operations=("session",),
+                                              max_targets=2)
+        # Dev46 M15: the owner's one-time "safe installs" permission (only strictly confined Snaps qualify).
+        self.safe_installs = scoped_grants.GrantBook(self.runs, "safe_install", action="safe_install_profile",
+                                                     name="safe-installs", target=re.compile(r"strict-snaps\Z"),
+                                                     operations=("install",), max_targets=1)
+        self._fixed_books = {"flatpak_profile": (self.flatpak, flatpak_apps.digest), "vm_profile": (self.vms, vms.digest),
+                             "safe_install_profile": (self.safe_installs, _safe_install_digest),
+                             "screen_profile": (self.screen, _screen_digest),
+                             "toolchain_profile": (self.toolchains, toolchains.digest),
+                             "wol_profile": (self.wol, wake_on_lan.digest), "fan_profile": (self.fans, fan_control.digest),
+                             "container_profile": (self.containers, self._container_digest)}
         self.npm_plans = None                      # Dev43 dependency plans (created on first use)
         self.inference_settlement_fence = None
         self.upgrader = Upgrader(self, keys=release_keys, fetch=fetch_release, launch=launch_worker,
@@ -567,6 +644,16 @@ class Executor:
             return self._check_software_profile(payload)
         if payload.get("kind") == "runner" and payload.get("action") == service_profiles.ACTION:
             return self._check_service_profile(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == "system_service_profile":
+            return self._check_system_service_profile(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == "desktop_app_profile":
+            return self._check_desktop_profile(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == "hardware_profile":
+            return self._check_hardware_profile(payload)
+        if payload.get("kind") == "runner" and payload.get("action") in self._fixed_books:
+            return self._check_fixed_book(payload)
+        if payload.get("kind") == "runner" and payload.get("action") == "adapter_profile":
+            return self._check_adapter_profile(payload)
         if payload.get("kind") == "runner" and payload.get("action") == APT_RECOVERY:
             return self._check_apt_recovery(payload)
         if payload.get("kind") == "runner" and payload.get("action") == automation_policy.ACTION:
@@ -637,6 +724,14 @@ class Executor:
                 raise ExecutionDenied("software_profile_requires_passkey")
             if payload.get("action") == service_profiles.ACTION:
                 raise ExecutionDenied("service_profile_requires_passkey")
+            if payload.get("action") == "system_service_profile":
+                raise ExecutionDenied("system_service_profile_requires_passkey")
+            if payload.get("action") == "desktop_app_profile":
+                raise ExecutionDenied("desktop_app_profile_requires_passkey")
+            if payload.get("action") == "hardware_profile":
+                raise ExecutionDenied("hardware_profile_requires_passkey")
+            if payload.get("action") in self._fixed_books or payload.get("action") == "adapter_profile":
+                raise ExecutionDenied(payload["action"] + "_requires_passkey")
             if payload.get("action") == APT_RECOVERY:
                 raise ExecutionDenied("apt_recovery_requires_passkey")
             if payload.get("action") == automation_policy.ACTION:
@@ -663,12 +758,16 @@ class Executor:
                 raise ExecutionDenied("local_ai_containment_requires_passkey")
             if payload.get("action") == "local_ai_runtime":
                 raise ExecutionDenied("local_ai_runtime_requires_passkey")
+            if payload.get("action") == "power_change":
+                raise ExecutionDenied("power_change_requires_passkey")
             if payload.get("action") == "repository_mirror_sync":
                 raise ExecutionDenied("mirror_requires_passkey")
             if payload.get("action") == "board_enroll":
                 raise ExecutionDenied("board_enrollment_requires_passkey")
             if payload.get("action") == "tool_install":
                 raise ExecutionDenied("tool_install_requires_passkey")
+            if payload.get("action") in ("foreign_install", "foreign_recovery"):
+                raise ExecutionDenied(payload["action"] + "_requires_passkey")
         self._used_passkey(passkey, rid, decision)
         self.runs.consume(challenge=challenge, request_id=rid, decision=decision, proof=fingerprint, kind=kind,
                           initial_result=initial_result)
@@ -971,10 +1070,16 @@ class Executor:
             return self._check_contain_payload(payload)
         if action == "local_ai_runtime":
             return self._check_runtime_payload(payload)
+        if action == "power_change":
+            return self._check_power_payload(payload)
         if action in ("repository_mirror_sync", "mirror_destination"):
             return self._check_mirror_payload(payload)
         if action == "board_enroll":
             return self._check_board_payload(payload)
+        if action == "foreign_install":
+            return self._check_foreign_payload(payload)
+        if action == "foreign_recovery":
+            return self._check_foreign_recovery(payload)
         if action == "tool_install":
             if (set(payload) != self._RUNNER_KEYS | {"client"} or payload["name"] not in ("opencode", "browser")
                     or payload["owner"] != self.owner or payload["device"] != self.device
@@ -1305,6 +1410,47 @@ class Executor:
             raise ExecutionDenied("local_ai_runtime_decision_unavailable")
         return payload
 
+    def _power_quiet(self, own):
+        """A planned restart never interrupts managed work or a change in progress."""
+        try:
+            if managed_activity.held(self.dir):
+                raise ExecutionDenied("managed_activity_busy")
+        except managed_activity.ActivityError as error:
+            raise ExecutionDenied(error.code) from None
+        if root_restore.held(self.dir):
+            raise ExecutionDenied("root_restore_in_progress")
+        if self.needs_attention():
+            raise ExecutionDenied("owner_intervention_required")
+        if [r for r in self.runs.running() if r != own]:
+            raise ExecutionDenied("another_change_is_still_running")
+        if self.jobs is not None and any(row["state"] == "running" for row in self.jobs.recent(50, None)):
+            raise ExecutionDenied("runner_jobs_still_running")
+        if self.npm_plans is not None and self.npm_plans.busy():
+            raise ExecutionDenied("dependency_fetch_still_running")
+
+    def _check_power_payload(self, payload):
+        from . import power
+        keys = self._RUNNER_KEYS | {"client", "mode", "delay_minutes"}
+        if (set(payload) != keys or payload["owner"] != self.owner or payload["device"] != self.device
+                or payload["name"] != "this-computer" or type(payload["client"]) is not str
+                or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("power_change_invalid")
+        try:
+            power.check(payload)
+        except power.PowerError as error:
+            raise ExecutionDenied(error.code) from None
+        if self.passkeys is None:
+            raise ExecutionDenied("power_change_unavailable")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("power_change_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("power_change_decision_unavailable")
+        return payload
+
     def _runtime_identity(self):
         from . import ollama_runtime
         from .. import local_ai_containment
@@ -1425,8 +1571,31 @@ class Executor:
                 result = {"ok": False, "stopped": denied.code, "changed_anything": False}
             self._record_result(rid, "done" if result["ok"] else "failed", result)
             return result
+        if type(payload) is dict and payload.get("action") in ("desktop_app_profile", "hardware_profile",
+                                                                "adapter_profile", *self._fixed_books):
+            book = self._grant_book_for(payload["action"])
+            {"desktop_app_profile": self._check_desktop_profile, "hardware_profile": self._check_hardware_profile,
+             "adapter_profile": self._check_adapter_profile}.get(payload["action"], self._check_fixed_book)(payload)
+            rid = self._decide(payload, proof_token, challenge, "approve", "runner")
+            try:
+                result = book.apply(payload, rid)
+            except service_profiles.ProfileError as denied:
+                result = {"ok": False, "stopped": denied.code, "changed_anything": False}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
+        if type(payload) is dict and payload.get("action") == "system_service_profile":
+            self._check_system_service_profile(payload)
+            rid = self._decide(payload, proof_token, challenge, "approve", "runner")
+            try:
+                result = self.system_services.apply(payload, rid)
+            except service_profiles.ProfileError as denied:
+                result = {"ok": False, "stopped": denied.code, "changed_anything": False}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
         if type(payload) is dict and payload.get("action") == APT_RECOVERY:
             return self._recover_apt_request(payload, proof_token, challenge)
+        if type(payload) is dict and payload.get("action") == "foreign_recovery":
+            return self._recover_foreign_request(payload, proof_token, challenge)
         if type(payload) is dict and payload.get("action") == automation_policy.ACTION:
             self._check_automation_pause(payload)
             rid = self._decide(payload, proof_token, challenge, "approve", "runner")
@@ -1646,8 +1815,24 @@ class Executor:
             raise ExecutionDenied("workspace_name_invalid")
         return os.path.join(self.jobs.projects_dir, name)
 
+    def _grant_book_for(self, action):
+        """Dev46: the book that applies a scoped grant (also used for grants inside a batch)."""
+        books = {"service_profile": self.services, "system_service_profile": self.system_services,
+                 "desktop_app_profile": self.desktop, "hardware_profile": self.hardware}
+        books.update({name: entry[0] for name, entry in self._fixed_books.items()})
+        books["adapter_profile"] = self.adapters
+        return books.get(action)
+
     def _runner_do(self, payload):
         action = payload["action"]
+        if action in batch.GRANT_ACTIONS:
+            book = self._grant_book_for(action)
+            if book is None:
+                return {"ok": False, "stopped": action + "_unavailable", "changed_anything": False}
+            try:
+                return {**book.apply(payload, payload_hash(payload)[0]), "action": action}
+            except service_profiles.ProfileError as denied:
+                return {"ok": False, "stopped": denied.code, "changed_anything": False, "action": action}
         if action == "software_publisher":
             return self.software_artifacts.grant(payload, payload_hash(payload)[0])
         if action == gitlab_service.REVOKE:
@@ -1690,8 +1875,21 @@ class Executor:
             return self._local_ai_contain(payload)
         if action == "local_ai_runtime":
             return self._local_ai_runtime(payload)
+        if action == "power_change":
+            # Dev46: quiet check and fence write in the same exclusive approving admission (review R2).
+            from . import power
+            from .. import inference_settlement
+            request_id = payload_hash(payload)[0]
+            self._power_quiet(request_id)
+            try:
+                return {"ok": True, "action": action,
+                        **power.arm(self.dir, request_id, payload, inference_settlement.boot_id())}
+            except power.PowerError as error:
+                raise managed_activity.ActivityError(error.code) from None
         if action == "board_enroll":
             return {"ok": True, "action": action, "client": payload["client"], "state": "approved"}
+        if action == "foreign_install":
+            return self._foreign_install(payload)
         if action == "tool_install":
             from . import tools
             try:
@@ -1826,6 +2024,30 @@ class Executor:
         if call in ("user_service_list", "user_service_status", "user_service_profile", "user_service_targets",
                     "user_service_change"):
             return self._user_services(call, args, confirm)
+        if call in ("system_service_profile", "system_service_targets", "system_service_change"):
+            return self._system_services(call, args, confirm)
+        if call in ("desktop_app_profile", "desktop_app_targets", "desktop_app_admit", "desktop_app_record"):
+            return self._desktop_apps(call, args, confirm)
+        if call in ("hardware_profile", "hardware_admit", "hardware_record", "hardware_root_set"):
+            return self._hardware(call, args, confirm)
+        if call == "container_digest":
+            if type(args) is not dict or set(args) != {"target"}:
+                raise ExecutionDenied("container_request_invalid")
+            try:
+                return {"sha256": self._container_digest(args["target"])}
+            except service_profiles.ProfileError as error:
+                raise ExecutionDenied(error.code) from None
+        if call in ("adapter_profile", "adapter_admit", "adapter_record", "adapter_root_run"):
+            return self._adapter_call(call, args, confirm)
+        if call == "screen_input":
+            return self._screen_input(args, confirm)
+        if call in ("wol_root", "fan_set", "fan_status", "fan_restore"):
+            return self._root_device_call(call, args, confirm)
+        if call in ("foreign_list", "foreign_uninstall", "foreign_recovery_status", "safe_install_root", "safe_install_profile"):
+            return self._foreign_call(call, args, confirm)
+        if re.fullmatch(r"(flatpak|container|vm|wol|toolchain|fan|screen)_(profile|admit|record)", str(call)):
+            action = call.split("_", 1)[0] + "_profile"
+            return self._fixed_book_call(action, call.split("_", 1)[1], args, confirm)
         if call in ("software_artifact_change", "software_artifact_status", "software_publisher_revision"):
             from .software_profiles import CLIENT, ProfileError
             client = args.get("client")
@@ -1866,6 +2088,21 @@ class Executor:
             return self._archive_call(call, args)
         if call == "mirror_plan":
             return self._mirror_plan(args)
+        if call in ("power_status", "power_cancel"):
+            # Dev46: GREEN. Reading or cancelling StyNpilot's own planned change only ever keeps the computer on;
+            # systemd's schedule (possibly set by the owner elsewhere) is read, never changed.
+            from . import power
+            if call == "power_status":
+                if args:
+                    raise ExecutionDenied("runner_call_invalid")
+                return power.status(self.dir)
+            if set(args) - {"request_id"} or ("request_id" in args and (type(args["request_id"]) is not str
+                                                                        or not power._ID.fullmatch(args["request_id"]))):
+                raise ExecutionDenied("runner_call_invalid")
+            try:
+                return power.cancel(self.dir, args.get("request_id"))
+            except power.PowerError as error:
+                raise ExecutionDenied(error.code) from None
         if call == "worker_tools_status":
             # Dev45: GREEN, read-only. Re-verifies the root-held pinned tools; booleans and fixed codes only.
             if args:
@@ -2181,10 +2418,15 @@ class Executor:
         if call == "status":
             enabled = jobs.enabled()
             test = jobs.selftest_state()
-            return {"enabled": enabled, "selftest": self._safe_selftest(test) if test.get("ran") else {"ran": False, "ok": False},
-                    "gate_open": not root_restore.held(self.dir) and enabled and test.get("ok") is True and test.get("version") == jobs.version,
-                    "workspaces": [name_of(w["path"]) for w in jobs.workspaces() if visible(w["path"])],
-                    "recipes": {rid: r.title for rid, r in sorted(runner_policy.RECIPES.items())}}
+            result = {"enabled": enabled, "selftest": self._safe_selftest(test) if test.get("ran") else {"ran": False, "ok": False},
+                      "gate_open": not root_restore.held(self.dir) and enabled and test.get("ok") is True and test.get("version") == jobs.version,
+                      "workspaces": [name_of(w["path"]) for w in jobs.workspaces() if visible(w["path"])],
+                      "recipes": {rid: r.title for rid, r in sorted(runner_policy.RECIPES.items())}}
+            from .jobs import JobRunner
+            if isinstance(jobs, JobRunner):
+                result["gate_open"] = jobs.gate_open()
+                result["capacity"] = jobs.capacity_status()
+            return result
         if call == "inference_claim_status":
             if args:
                 raise ExecutionDenied("activity_claim_invalid")
@@ -2265,6 +2507,13 @@ class Executor:
             return (jobs.coding_state if call == "coding_job_state" else jobs.settle)(args["job_id"])
         if call == "selftest":
             return self._safe_selftest(jobs.selftest())
+        if call == "workspace_edit_check":
+            if set(args) != {"workspace", "client"} or type(client) is not str or not lab.CLIENT.fullmatch(client):
+                raise ExecutionDenied("runner_call_invalid")
+            path = self._workspace_path(args["workspace"])
+            if not visible(path):
+                raise ExecutionDenied("workspace_not_authorized")
+            return jobs.check_edit_idle(path)
         if call == "workspaces":
             return {"workspaces": [{"name": name_of(w["path"]), "enrolled_at": w["enrolled_at"]}
                                    for w in jobs.workspaces() if visible(w["path"])]}
@@ -2772,6 +3021,656 @@ class Executor:
         if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
             raise ExecutionDenied("already_decided_or_used")
         return payload
+
+    def _check_system_service_profile(self, payload):
+        from . import system_service_profiles
+        if self.passkeys is None:
+            raise ExecutionDenied("system_service_profile_requires_passkey")
+        try:
+            system_service_profiles.check(payload, self.owner, self.device, self.runs.clock())
+            if self.system_services.status(payload["client"])["revision"] != payload["revision"]:
+                raise ExecutionDenied("system_service_profile_changed")
+            if payload["mode"] == "grant" and any(
+                    self.system_services.identity(unit) != digest for unit, digest in payload["targets"].items()):
+                raise ExecutionDenied("system_service_definition_changed")
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("already_decided_or_used")
+        return payload
+
+    def _desktop_digest(self, app_id):
+        """Root-side SHA-256 of the .desktop file the owner's session would use for ``app_id``."""
+        import pwd
+        from .. import desktop_session
+        try:
+            home = pwd.getpwuid(self.owner_uid).pw_dir
+            return desktop_session.locate(home, app_id)[1]
+        except (KeyError, TypeError):
+            raise ExecutionDenied("desktop_owner_unknown") from None
+        except desktop_session.DesktopError as error:
+            raise ExecutionDenied(error.code) from None
+
+    def _check_desktop_profile(self, payload):
+        if self.passkeys is None or type(self.owner_uid) is not int or self.owner_uid <= 0:
+            raise ExecutionDenied("desktop_app_profile_requires_passkey")
+        try:
+            self.desktop.check(payload, self.owner, self.device, self.runs.clock())
+            if self.desktop.status(payload["client"])["revision"] != payload["revision"]:
+                raise ExecutionDenied("desktop_app_profile_changed")
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        if payload["mode"] == "grant" and any(self._desktop_digest(app) != digest
+                                              for app, digest in payload["targets"].items()):
+            raise ExecutionDenied("desktop_app_definition_changed")
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("already_decided_or_used")
+        return payload
+
+    def _check_hardware_profile(self, payload):
+        from .. import hardware_controls
+        if self.passkeys is None:
+            raise ExecutionDenied("hardware_profile_requires_passkey")
+        try:
+            self.hardware.check(payload, self.owner, self.device, self.runs.clock())
+            if self.hardware.status(payload["client"])["revision"] != payload["revision"]:
+                raise ExecutionDenied("hardware_profile_changed")
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        if payload["mode"] == "grant" and any(hardware_controls.digest(control) != value
+                                              for control, value in payload["targets"].items()):
+            raise ExecutionDenied("hardware_profile_invalid")
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("already_decided_or_used")
+        return payload
+
+    def _check_fixed_book(self, payload):
+        book, digest = self._fixed_books[payload["action"]]
+        if self.passkeys is None:
+            raise ExecutionDenied(payload["action"] + "_requires_passkey")
+        try:
+            book.check(payload, self.owner, self.device, self.runs.clock())
+            if book.status(payload["client"])["revision"] != payload["revision"]:
+                raise ExecutionDenied(payload["action"] + "_changed")
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        try:
+            changed = payload["mode"] == "grant" and any(digest(t) != v for t, v in payload["targets"].items())
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        if changed:
+            raise ExecutionDenied(payload["action"] + "_invalid")
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("already_decided_or_used")
+        return payload
+
+    def _container_digest(self, target):
+        """Dev46: SHA-256 over the compose file and the project's .env, inside an ENROLLED workspace only."""
+        import hashlib
+        from .. import containers
+        try:
+            workspace, rel = containers.split_target(target)
+        except containers.ContainerError as error:
+            raise service_profiles.ProfileError(error.code) from None
+        if self.jobs is None:
+            raise service_profiles.ProfileError("container_workspace_not_authorized")
+        path = self._workspace_path(workspace)
+        if not any(row["path"] == path for row in self.jobs.workspaces()):
+            raise service_profiles.ProfileError("container_workspace_not_authorized")
+        digest = hashlib.sha256(b"stynpilot-compose-v1\0")
+        for name in (rel, os.path.join(os.path.dirname(rel), ".env")):
+            full = os.path.join(path, name)
+            if os.path.realpath(full) != os.path.normpath(full):
+                raise service_profiles.ProfileError("container_file_is_a_link")
+            try:
+                data = _read_plain(full, 262144)
+            except FileNotFoundError:
+                if name == rel:
+                    raise service_profiles.ProfileError("container_compose_file_missing") from None
+                data = b""
+            except OSError:
+                raise service_profiles.ProfileError("container_compose_file_unreadable") from None
+            digest.update(hashlib.sha256(data).digest())
+        return digest.hexdigest()
+
+    def _screen_input(self, args, confirm):
+        """Dev46: keyboard/pointer input within the screen grant (the owner service checked the visible session)."""
+        from . import uinput_input
+        if (type(args) is not dict or set(args) != {"client", "actions"} or type(args["client"]) is not str
+                or not service_profiles.CLIENT.fullmatch(args["client"])):
+            raise ExecutionDenied("input_request_invalid")
+        try:
+            actions = [uinput_input.validate(a) for a in args["actions"]] if type(args["actions"]) is list else None
+        except uinput_input.InputError as error:
+            raise ExecutionDenied(error.code) from None
+        if not actions or len(actions) > 20:
+            raise ExecutionDenied("input_actions_invalid")
+        if confirm is None:
+            raise ExecutionDenied("software_dispatch_confirmation_required")
+        try:
+            audit = self.screen.admit(args["client"], "input", _screen_digest("input"), "session", confirm())
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        outcome = "failed"
+        try:
+            sent = uinput_input.perform(actions)
+            outcome = "done"
+            return {"audit_id": audit, "sent": sent}
+        except uinput_input.InputError as error:
+            outcome = error.code
+            raise ExecutionDenied(error.code) from None
+        finally:
+            self.screen.record(args["client"], audit, outcome)
+
+    # -- Dev46 M15: install anything, owner decides ------------------------------------------------------------
+    _FOREIGN_KEYS = {"client", "source", "scope", "tier", "file_type", "sha256", "file", "package", "risks",
+                     "alternatives", "undo_text"}
+
+    def _owner_account(self):
+        if type(self.owner_uid) is not int or self.owner_uid <= 0:
+            raise ExecutionDenied("foreign_install_unavailable")
+        try:
+            entry = pwd.getpwuid(self.owner_uid)
+        except KeyError:
+            raise ExecutionDenied("foreign_install_unavailable") from None
+        return entry.pw_uid, entry.pw_gid, entry.pw_dir
+
+    def _foreign_runner(self):
+        from .. import foreign_software
+        uid, gid, home = self._owner_account()
+        return foreign_software.Runner(uid, gid, home)
+
+    def _check_foreign_payload(self, payload):
+        from .. import foreign_software as fs
+        if set(payload) != self._RUNNER_KEYS | self._FOREIGN_KEYS or payload["owner"] != self.owner \
+                or payload["device"] != self.device or type(payload["client"]) is not str \
+                or not lab.CLIENT.fullmatch(payload["client"]):
+            raise ExecutionDenied("foreign_install_invalid")
+        try:
+            source = fs.check_source(payload["source"])
+        except fs.ForeignError:
+            raise ExecutionDenied("foreign_install_invalid") from None
+        is_file = source["kind"] == "url"
+        if (source != payload["source"] or payload["name"] != fs.label(source)[:64]
+                or payload["tier"] not in ("green", "yellow") or payload["scope"] not in ("user", "system")
+                or (payload["file_type"] not in fs.FILE_TYPES if is_file else payload["file_type"] != "")
+                or not (fs._match(payload["sha256"], fs.SHA256) if is_file else payload["sha256"] == "")
+                or not (fs._match(payload["file"], fs.FILENAME) and payload["file"] == fs.file_name(source["url"])
+                        if is_file else payload["file"] == "")
+                or not (fs._match(payload["package"], fs.DEB_NAME) if payload["file_type"] == "deb"
+                        else payload["package"] == "")
+                or type(payload["risks"]) is not list or len(payload["risks"]) > 24
+                or not all(type(r) is str and len(r) <= 400 for r in payload["risks"])
+                or type(payload["alternatives"]) is not list or len(payload["alternatives"]) > 10
+                or not all(type(r) is str and len(r) <= 200 for r in payload["alternatives"])
+                or type(payload["undo_text"]) is not str or len(payload["undo_text"]) > 300):
+            raise ExecutionDenied("foreign_install_invalid")
+        # Scope follows the type (only a script may be run as the user OR as administrator).
+        wanted = {"snap": "system", "ppa": "system", "pipx": "user", "npm": "user", "cargo": "user"}.get(source["kind"])
+        if is_file:
+            wanted = {"deb": payload["scope"], "script": payload["scope"]}.get(payload["file_type"], "user")
+        if payload["scope"] != wanted:
+            raise ExecutionDenied("foreign_install_invalid")
+        if fs.native_review_required(source, payload["file_type"], payload["scope"]):
+            raise ExecutionDenied("native_owner_review_required")
+        # The one hard no: StyNpilot's own control system.
+        if fs.protected_name(payload["name"]) or fs.protected_name(payload["package"]) or (
+                source["kind"] == "ppa" and any(fs.protected_name(p) for p in source["packages"])):
+            raise ExecutionDenied("foreign_install_protects_stynpilot")
+        if self.passkeys is None:
+            raise ExecutionDenied("foreign_install_unavailable")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("foreign_install_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("foreign_install_decision_unavailable")
+        return payload
+
+    def _foreign_stage(self, payload):
+        """Copy the owner's downloaded file into the installer's own folder and check it is byte-for-byte the file the
+        owner approved. Returns the root-held path; nothing the owner account controls is used after this."""
+        from .. import foreign_software as fs
+        _uid, _gid, home = self._owner_account()
+        src = fs.downloads_dir(home) / payload["sha256"] / payload["file"]
+        folder = Path(self.dir) / "foreign"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        target = folder / ("%s-%s" % (payload["sha256"][:16], payload["file"]))
+        temp = folder / (".in-" + secrets.token_hex(6))
+        digest, size = hashlib.sha256(), 0
+        # Resolve every directory without following owner-controlled symlinks. Root must never
+        # become a reader of privileged files on behalf of a foreign download request.
+        parent = None
+        try:
+            if not src.is_absolute():
+                raise OSError("nonabsolute download path")
+            parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            for component in src.parts[1:-1]:
+                child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=parent)
+                os.close(parent)
+                parent = child
+            if os.fstat(parent).st_uid != _uid:
+                raise OSError("download directory owner changed")
+            fd = os.open(src.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+        except OSError:
+            raise ExecutionDenied("foreign_install_file_missing") from None
+        finally:
+            if parent is not None:
+                os.close(parent)
+        try:
+            with os.fdopen(fd, "rb") as inp, open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                                          0o600), "wb") as out:
+                info = os.fstat(inp.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != _uid or info.st_nlink != 1:
+                    raise ExecutionDenied("foreign_install_file_missing")
+                for block in iter(lambda: inp.read(1 << 20), b""):
+                    size += len(block)
+                    if size > fs.MAX_DOWNLOAD:
+                        raise ExecutionDenied("foreign_install_file_changed")
+                    digest.update(block)
+                    out.write(block)
+                out.flush()
+                os.fsync(out.fileno())
+            if digest.hexdigest() != payload["sha256"]:
+                raise ExecutionDenied("foreign_install_file_changed")
+            os.chmod(temp, 0o644)
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+        return target
+
+    def _foreign_install(self, payload):
+        from .. import foreign_software as fs
+        if managed_activity.held(self.dir):
+            raise JobError("managed_activity_busy")
+        runner = self._foreign_runner()
+        staged, handle = None, None
+        rid = payload_hash(payload)[0]
+        rows, row = None, None
+        try:
+            if payload["source"]["kind"] == "url":
+                staged = self._foreign_stage(payload)
+                if fs.detect(staged) != payload["file_type"]:
+                    return {"ok": False, "action": "foreign_install", "stopped": "foreign_install_file_changed",
+                            "changed_anything": False}
+                if payload["file_type"] == "deb":
+                    facts = fs.inspect_deb(staged)
+                    if facts["package"] != payload["package"] or facts["touches_stynpilot"]:
+                        return {"ok": False, "action": "foreign_install", "stopped": "foreign_install_protects_stynpilot"
+                                if facts["touches_stynpilot"] else "foreign_install_file_changed", "changed_anything": False}
+                handle = open(staged, "rb")
+            folder, target = fs.import_destination(payload, runner.home)
+            rows, row = fs.ledger_begin(self.dir, {"id": rid[:16], "request_id": rid, "client": payload["client"],
+                         "destination": folder + "/" + target,
+                         "name": payload["name"], "source": payload["source"], "file_type": payload["file_type"],
+                         "sha256": payload["sha256"], "scope": payload["scope"], "at": int(time.time())})
+            done = fs.perform(dict(payload, _root_path=str(staged) if staged else ""), handle, runner)
+            if done["ok"]:
+                row.update(phase="installed", installed=done["installed"], undo=done["undo"])
+            else:
+                row.update(phase="uncertain", stopped=done.get("stopped", "import_failed"))
+            fs.ledger_save(self.dir, rows)
+        except (fs.ForeignError, ExecutionDenied, OSError) as error:
+            # A durable installing record survives any crash or error after dispatch.
+            return {"ok": False, "action": "foreign_install", "stopped": getattr(error, "code", "foreign_io_failed"),
+                    "changed_anything": None if row is not None else False,
+                    "needs_owner_intervention": row is not None}
+        finally:
+            if handle is not None:
+                handle.close()
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        return {"action": "foreign_install", "changed_anything": True if done["ok"] else None, "install_id": rid[:16],
+                "needs_owner_intervention": not done["ok"],
+                **{k: v for k, v in done.items() if k != "undo"}, "undoable": bool(done.get("undo"))}
+
+    def _check_foreign_recovery(self, payload):
+        from .. import foreign_software as fs
+        keys = {"install_id", "client", "record_sha256", "phase", "destination", "observation", "quiescent", "boot"}
+        if (set(payload) != self._RUNNER_KEYS | keys or not self.passkeys
+                or payload["name"] != "foreign-recovery" or payload["owner"] != self.owner
+                or payload["device"] != self.device or type(payload["client"]) is not str
+                or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("foreign_recovery_invalid")
+        try:
+            expiry = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            _, _, context = fs.recovery_context(self.dir, payload["install_id"], payload["client"], self._foreign_runner())
+        except (ValueError, TypeError, fs.ForeignError) as error:
+            raise ExecutionDenied(getattr(error, "code", "foreign_recovery_invalid")) from None
+        if (not 0 < expiry.timestamp() - self.runs.clock() <= 3600
+                or self.runs.status(payload_hash(payload)[0])["state"] != "not_started"):
+            raise ExecutionDenied("foreign_recovery_decision_unavailable")
+        if any(payload[k] != context[k] for k in keys):
+            raise ExecutionDenied("foreign_recovery_evidence_changed")
+        if not context["quiescent"] or context["observation"] == "unverified":
+            raise ExecutionDenied("foreign_recovery_unverified")
+        return payload
+
+    def _recover_foreign_request(self, payload, proof, challenge):
+        from .. import foreign_software as fs
+        if self.runs.running() or managed_activity.held(self.dir):
+            raise ExecutionDenied("managed_activity_busy")
+        self._check_foreign_recovery(payload)
+        rid = self._decide(payload, proof, challenge, "approve", "runner")
+        try:
+            context = {k: v for k, v in payload.items() if k not in self._RUNNER_KEYS}
+            result = fs.acknowledge_recovery(self.dir, context, self._foreign_runner(), rid)
+        except (fs.ForeignError, OSError) as error:
+            result = {"ok": False, "stopped": getattr(error, "code", "foreign_recovery_io_failed"),
+                      "changed_anything": None, "needs_owner_intervention": True}
+        self._record_result(rid, "done" if result["ok"] else "needs_owner_intervention", result)
+        return result
+
+    def _foreign_call(self, call, args, confirm):
+        from .. import foreign_software as fs
+        if call == "foreign_recovery_status":
+            if (type(args) is not dict or set(args) != {"client", "install_id"}
+                    or type(args["client"]) is not str or not lab.CLIENT.fullmatch(args["client"])):
+                raise ExecutionDenied("foreign_recovery_invalid")
+            try:
+                return fs.recovery_context(self.dir, args["install_id"], args["client"], self._foreign_runner())[2]
+            except fs.ForeignError as error:
+                raise ExecutionDenied(error.code) from None
+        if call == "safe_install_profile":
+            return self._fixed_book_call("safe_install_profile", "profile", args, confirm)
+        if call == "foreign_list":
+            if args:
+                raise ExecutionDenied("foreign_request_invalid")
+            return {"installs": [{k: r.get(k) for k in ("id", "client", "name", "source", "file_type", "scope",
+                                                         "installed", "destination", "at", "removed", "phase", "stopped")} |
+                                 {"undoable": bool(r.get("undo")) and r.get("phase", "installed") == "installed"}
+                                 for r in fs.ledger_load(self.dir)][-100:]}
+        if confirm is None:
+            raise ExecutionDenied("software_dispatch_confirmation_required")
+        if call == "foreign_uninstall":
+            if (type(args) is not dict or set(args) != {"client", "install_id"}
+                    or not re.fullmatch(r"[0-9a-f]{16}", str(args["install_id"]))):
+                raise ExecutionDenied("foreign_request_invalid")
+            confirm()
+            rows = fs.ledger_load(self.dir)
+            row = next((r for r in rows if r.get("id") == args["install_id"] and r.get("client") == args["client"]
+                        and not r.get("removed")), None)
+            if row is None:
+                raise ExecutionDenied("foreign_install_not_found")
+            if not row.get("undo") or row.get("phase", "installed") != "installed":
+                raise ExecutionDenied("software_not_undoable")
+            row.update(phase="removing", dispatch_boot=fs.boot_id())
+            fs.ledger_save(self.dir, rows)
+            try:
+                result = fs.undo(row, self._foreign_runner())
+            except fs.ForeignError as error:
+                row.update(phase="uncertain", stopped=error.code)
+                fs.ledger_save(self.dir, rows)
+                raise ExecutionDenied(error.code) from None
+            if result["ok"]:
+                row.update(phase="removed", removed=True, removed_at=int(time.time()), removed_by=args["client"])
+            else:
+                row.update(phase="uncertain", stopped="foreign_remove_unconfirmed")
+            fs.ledger_save(self.dir, rows)
+            return {"install_id": row["id"], "removed": result["ok"], "output": result["output"],
+                    "needs_owner_intervention": not result["ok"]}
+        # safe_install_root: a strictly confined Snap, within the owner's one-time safe-installs permission.
+        if (type(args) is not dict or set(args) != {"client", "source"} or type(args["client"]) is not str
+                or not service_profiles.CLIENT.fullmatch(args["client"])):
+            raise ExecutionDenied("safe_install_request_invalid")
+        try:
+            source = fs.check_source(args["source"])
+        except fs.ForeignError:
+            raise ExecutionDenied("safe_install_request_invalid") from None
+        if source["kind"] != "snap" or source.get("classic") or fs.protected_name(source["name"]):
+            raise ExecutionDenied("safe_install_needs_approval")
+        if fs.native_review_required(source, ""):
+            raise ExecutionDenied("safe_install_revision_review_required")
+        try:
+            audit = self.safe_installs.admit(args["client"], "strict-snaps", _safe_install_digest("strict-snaps"),
+                                             "install", confirm())
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        outcome = "failed"
+        try:
+            done = fs.perform({"source": source, "scope": "system", "file_type": ""}, None, self._foreign_runner())
+            outcome = "done" if done["ok"] else done["stopped"]
+        except fs.ForeignError as error:
+            outcome = error.code
+            raise ExecutionDenied(error.code) from None
+        finally:
+            self.safe_installs.record(args["client"], audit, outcome)
+        if done["ok"]:
+            rows = fs.ledger_load(self.dir)
+            rows.append({"id": secrets.token_hex(8),
+                         "request_id": None, "client": args["client"], "name": source["name"], "source": source,
+                         "file_type": "", "sha256": "", "scope": "system", "installed": done["installed"],
+                         "undo": done["undo"], "at": int(time.time()), "removed": False})
+            fs.ledger_save(self.dir, rows)
+            done["install_id"] = rows[-1]["id"]
+        return {"audit_id": audit, **{k: v for k, v in done.items() if k != "undo"}}
+
+    def _root_device_call(self, call, args, confirm):
+        """Dev46: installer-side Wake-on-LAN card settings and supervised fan control, within their grants."""
+        from .. import wake_on_lan
+        from . import fan_control
+        if call == "fan_status":
+            if args:
+                raise ExecutionDenied("fan_request_invalid")
+            try:
+                hottest, tripped = fan_control.temperatures()
+            except (fan_control.FanError, OSError):
+                hottest, tripped = None, None
+            return {"channels": fan_control.channels(), "supervised": sorted(k for k in fan_control._load(self.dir)
+                                                                            if not k.startswith("__")),
+                    "hottest_c": hottest, "trip": tripped}
+        if call == "fan_restore":
+            if args:
+                raise ExecutionDenied("fan_request_invalid")
+            return {"restored": fan_control.restore_all(self.dir)}       # only ever returns control to firmware
+        keys = {"wol_root": {"client", "target", "operation"}, "fan_set": {"client", "target", "percent", "seconds"}}
+        if (type(args) is not dict or set(args) != keys[call] or type(args["client"]) is not str
+                or not service_profiles.CLIENT.fullmatch(args["client"])):
+            raise ExecutionDenied(call.split("_")[0] + "_request_invalid")
+        if confirm is None:
+            raise ExecutionDenied("software_dispatch_confirmation_required")
+        book, digest = (self.wol, wake_on_lan.digest) if call == "wol_root" else (self.fans, fan_control.digest)
+        operation = args["operation"] if call == "wol_root" else "set"
+        if call == "wol_root" and (operation not in ("enable", "disable", "status")
+                                   or not wake_on_lan.NIC.fullmatch(str(args["target"]))):
+            raise ExecutionDenied("wol_request_invalid")
+        try:
+            audit = book.admit(args["client"], args["target"], digest(args["target"]) if book.valid_target(
+                args["target"]) else "0" * 64, operation, confirm())
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        outcome = "failed"
+        try:
+            if call == "wol_root":
+                result = (wake_on_lan.nic_status(args["target"]) if operation == "status"
+                          else wake_on_lan.nic_set(args["target"], operation == "enable"))
+            else:
+                result = fan_control.set_duty(self.dir, args["target"], args["percent"], args["seconds"])
+            outcome = "done"
+            return {"audit_id": audit, **result}
+        except (wake_on_lan.WakeError, fan_control.FanError) as error:
+            outcome = error.code
+            raise ExecutionDenied(error.code) from None
+        finally:
+            book.record(args["client"], audit, outcome)
+
+    def _check_adapter_profile(self, payload):
+        from .. import adapters
+        if self.passkeys is None:
+            raise ExecutionDenied("adapter_profile_requires_passkey")
+        try:
+            self.adapters.check(payload, self.owner, self.device, self.runs.clock())
+            if self.adapters.status(payload["client"])["revision"] != payload["revision"]:
+                raise ExecutionDenied("adapter_profile_changed")
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+        if payload["mode"] == "grant":
+            definitions = payload["definitions"]
+            if type(definitions) is not dict or set(definitions) != set(payload["targets"]):
+                raise ExecutionDenied("adapter_profile_invalid")
+            try:
+                for name, definition in definitions.items():
+                    if (type(definition) is not dict or definition.get("name") != name
+                            or adapters.digest(definition) != payload["targets"][name]):
+                        raise ExecutionDenied("adapter_definition_changed")
+            except adapters.AdapterError as error:
+                raise ExecutionDenied(error.code) from None
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("already_decided_or_used")
+        return payload
+
+    def _adapter_call(self, call, args, confirm):
+        """Dev46: profile | admit {client, definition, values} (owner-scope; the owner service runs it) |
+        record {client, audit_id, outcome} | root_run {client, definition, values} (admit, run here, record)."""
+        from .. import adapters
+        keys = {"adapter_profile": {"client"}, "adapter_record": {"client", "audit_id", "outcome"},
+                "adapter_admit": {"client", "definition", "values"}, "adapter_root_run": {"client", "definition", "values"}}
+        if (type(args) is not dict or set(args) != keys[call] or type(args["client"]) is not str
+                or not service_profiles.CLIENT.fullmatch(args["client"])):
+            raise ExecutionDenied("adapter_request_invalid")
+        try:
+            if call == "adapter_profile":
+                return self.adapters.status(args["client"])
+            if call == "adapter_record":
+                return self.adapters.record(args["client"], args["audit_id"], args["outcome"])
+            definition = adapters.check_definition(args["definition"])
+            if (definition["scope"] == "root") != (call == "adapter_root_run"):
+                raise ExecutionDenied("adapter_scope_mismatch")
+            command = adapters.argv(definition, args["values"])
+            if confirm is None:
+                raise ExecutionDenied("software_dispatch_confirmation_required")
+            audit = self.adapters.admit(args["client"], definition["name"], adapters.digest(definition), "run",
+                                        confirm())
+            if call == "adapter_admit":
+                return {"audit_id": audit, "argv": command}
+            outcome = "failed"
+            try:
+                result = adapters.run_root(definition, args["values"])
+                outcome = "done" if result["exit_code"] == 0 else "exit_%d" % (result["exit_code"] & 0xff)
+                return {"audit_id": audit, **result}
+            finally:
+                self.adapters.record(args["client"], audit, outcome)
+        except adapters.AdapterError as error:
+            raise ExecutionDenied(error.code) from None
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+
+    def _fixed_book_call(self, action, verb, args, confirm):
+        """profile {client} | admit {client, target, operation} (confirmed authority) | record {client, audit_id,
+        outcome}. The owner service performs the admitted operation itself (owner-scope tools)."""
+        book, digest = self._fixed_books[action]
+        keys = {"profile": {"client"}, "admit": {"client", "target", "operation"},
+                "record": {"client", "audit_id", "outcome"}}
+        if (type(args) is not dict or set(args) != keys[verb] or type(args["client"]) is not str
+                or not service_profiles.CLIENT.fullmatch(args["client"])):
+            raise ExecutionDenied(action.replace("_profile", "") + "_request_invalid")
+        try:
+            if verb == "profile":
+                return book.status(args["client"])
+            if verb == "record":
+                return book.record(args["client"], args["audit_id"], args["outcome"])
+            if confirm is None:
+                raise ExecutionDenied("software_dispatch_confirmation_required")
+            if not book.valid_target(args["target"]):
+                raise ExecutionDenied(action.replace("_profile", "") + "_request_invalid")
+            return {"audit_id": book.admit(args["client"], args["target"], digest(args["target"]), args["operation"],
+                                           confirm())}
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+
+    def _hardware(self, call, args, confirm):
+        """Dev46: bounded hardware controls within the owner's grant. Owner-session controls are admitted here and
+        run by the owner service; the backlight (sysfs, root) is admitted and written here."""
+        from .. import hardware_controls as hw
+        keys = {"hardware_profile": {"client"}, "hardware_admit": {"client", "control", "settings"},
+                "hardware_record": {"client", "audit_id", "outcome"},
+                "hardware_root_set": {"client", "control", "settings"}}
+        if type(args) is not dict or set(args) != keys[call]:
+            raise ExecutionDenied("hardware_request_invalid")
+        if type(args["client"]) is not str or not service_profiles.CLIENT.fullmatch(args["client"]):
+            raise ExecutionDenied("hardware_request_invalid")
+        try:
+            if call == "hardware_profile":
+                return self.hardware.status(args["client"])
+            if call == "hardware_record":
+                return self.hardware.record(args["client"], args["audit_id"], args["outcome"])
+            settings = hw.validate(args["control"], args["settings"])
+            if (args["control"] in hw.ROOT_CONTROLS) != (call == "hardware_root_set"):
+                raise ExecutionDenied("hardware_request_invalid")
+            if confirm is None:
+                raise ExecutionDenied("software_dispatch_confirmation_required")
+            audit = self.hardware.admit(args["client"], args["control"], hw.digest(args["control"]), "set", confirm())
+            if call == "hardware_admit":
+                return {"audit_id": audit, "settings": settings}
+            outcome = "failed"
+            try:
+                result = hw.apply_root(args["control"], settings)
+                outcome = "done"
+                return {"ok": True, "audit_id": audit, **result}
+            except hw.HardwareError as error:
+                outcome = error.code
+                raise ExecutionDenied(error.code) from None
+            finally:
+                self.hardware.record(args["client"], audit, outcome)
+        except hw.HardwareError as error:
+            raise ExecutionDenied(error.code) from None
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+
+    def _desktop_apps(self, call, args, confirm):
+        """Dev46: the root-held grant for owner-session application launch/close (the owner service launches)."""
+        keys = {"desktop_app_profile": {"client"}, "desktop_app_targets": {"app_ids"},
+                "desktop_app_admit": {"client", "app_id", "operation"}, "desktop_app_record": {"client", "audit_id",
+                                                                                             "outcome"}}
+        if type(args) is not dict or set(args) != keys[call]:
+            raise ExecutionDenied("desktop_request_invalid")
+        if "client" in args and (type(args["client"]) is not str or not service_profiles.CLIENT.fullmatch(args["client"])):
+            raise ExecutionDenied("desktop_request_invalid")
+        try:
+            if call == "desktop_app_profile":
+                return self.desktop.status(args["client"])
+            if call == "desktop_app_targets":
+                apps = args["app_ids"]
+                if (type(apps) is not list or not 1 <= len(apps) <= self.desktop.max_targets
+                        or len(set(apps)) != len(apps) or not all(self.desktop.valid_target(a) for a in apps)):
+                    raise ExecutionDenied("desktop_request_invalid")
+                return {app: self._desktop_digest(app) for app in apps}
+            if call == "desktop_app_record":
+                return self.desktop.record(args["client"], args["audit_id"], args["outcome"])
+            if confirm is None:
+                raise ExecutionDenied("software_dispatch_confirmation_required")
+            authority = confirm()
+            digest = self._desktop_digest(args["app_id"]) if self.desktop.valid_target(args["app_id"]) else ""
+            return {"audit_id": self.desktop.admit(args["client"], args["app_id"], digest or "0" * 64,
+                                                   args["operation"], authority), "sha256": digest}
+        except service_profiles.ProfileError as error:
+            raise ExecutionDenied(error.code) from None
+
+    def _system_services(self, call, args, confirm):
+        """Dev46: system service lifecycle within an owner-approved, per-client, per-unit grant."""
+        keys = {"system_service_profile": {"client"}, "system_service_targets": {"units"},
+                "system_service_change": {"client", "unit", "mode"}}
+        if type(args) is not dict or set(args) != keys[call]:
+            raise ExecutionDenied("system_service_request_invalid")
+        if "client" in args and (type(args["client"]) is not str or not service_profiles.CLIENT.fullmatch(args["client"])):
+            raise ExecutionDenied("system_service_request_invalid")
+        try:
+            if call == "system_service_profile":
+                return self.system_services.status(args["client"])
+            if call == "system_service_targets":
+                return self.system_services.targets(args["units"])
+            if confirm is None:
+                raise ExecutionDenied("software_dispatch_confirmation_required")
+            with statelock.operation(self.dir):
+                self._no_other_change()
+                if managed_activity.held(self.dir):
+                    raise ExecutionDenied("managed_activity_busy")
+                return self.system_services.change(args["client"], args["unit"], args["mode"], confirm)
+        except (service_profiles.ProfileError, statelock.Busy, managed_activity.ActivityError) as error:
+            raise ExecutionDenied(error.code) from None
 
     def _check_automation_pause(self, payload):
         if self.passkeys is None:

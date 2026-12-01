@@ -56,7 +56,7 @@ def extract_and_check(proc, folder, *, extract, refusal, exit_codes,
         raise refusal(exit_codes.get(status, worker_failed))
 
 
-_FETCH_UNIT = re.compile(r"stynpilot-(?:npm|lab-guest)-fetch-[a-f0-9]{16}\.service\Z")
+_FETCH_UNIT = re.compile(r"stynpilot-(?:npm|lab-guest|python)-fetch-[a-f0-9]{16}\.service\Z")
 RESERVATION = ".active-fetch"
 
 

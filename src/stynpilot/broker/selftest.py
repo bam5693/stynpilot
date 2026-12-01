@@ -370,12 +370,47 @@ def _prepare_scratch(scratch, owner, jr):
 
 
 def run_selftest(jr, *, timeout=60):
-    """Run the live confinement test. Always records the outcome; only a full pass opens the gate."""
-    from .. import projects_helper
+    """Close the gate first and qualify every added identity, then publish one verdict."""
     from .jobs import JobError, _write_json
-    if not jr.enabled():
-        raise JobError("runner_not_set_up")
-    uid, gid = jr.ensure_user()
+    with jr._ws_lock:
+        if not jr.enabled():
+            raise JobError("runner_not_set_up")
+        with jr._lock:
+            if jr._live:
+                raise JobError("sandbox_selftest_requires_idle_runner")
+        _write_json(jr._selftest_file, {"ok": False, "ran": False, "version": jr.version})
+        jr.ensure_user()
+        identities = [list(jr.ids(name)) for name in jr.pool]
+        # Keep the legacy two-slot probe; every added slot must itself act as
+        # the probe while a distinct neighboring slot is running a decoy.
+        pairs = [(0, 1)] if len(jr.pool) == 2 else [
+            (i, (i + 1) % len(jr.pool)) for i in range(len(jr.pool))]
+        reports = []
+        for probe, decoy in pairs:
+            report = _run_selftest_pair(jr, jr.pool[probe], jr.pool[decoy], timeout=timeout)
+            reports.append(report)
+            if not report["ok"]:
+                break
+        result = dict(reports[0])
+        result["ok"] = len(reports) == len(pairs) and all(r["ok"] for r in reports)
+        result["passed"] = sorted(set.intersection(*(set(r["passed"]) for r in reports)))
+        result["failed"] = sorted(set().union(*(r["failed"] for r in reports)))
+        result["unverified"] = sorted(set().union(*(r.get("unverified", []) for r in reports)))
+        result["pool_accounts"] = list(jr.pool)
+        result["pool_ids"] = identities
+        result["slot_checks"] = [{"probe": jr.pool[probe], "decoy": jr.pool[decoy],
+                                  "ok": report["ok"], "failed": report["failed"]}
+                                 for (probe, decoy), report in zip(pairs, reports)]
+        result["seconds"] = round(sum(r["seconds"] for r in reports), 1)
+        _write_json(jr._selftest_file, result)
+        return result
+
+
+def _run_selftest_pair(jr, probe_user, decoy_user, *, timeout=60):
+    """Run the existing full confinement probe against one distinct pair."""
+    from .. import projects_helper
+    from .jobs import JobError
+    uid, gid = jr.ids(probe_user)
     owner = pwd.getpwuid(jr.owner_uid)
     root = Path(jr.selftest_root)
     root.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -401,7 +436,7 @@ def run_selftest(jr, *, timeout=60):
             home_names = []
         strict = bool(getattr(jr.backend, "enforces_limits", False))
         io_devs = projects_helper.block_devices(ws) if strict else []
-        config = {"run_user": jr.pool[0], "run_uid": uid, "run_gid": gid, "owner_uid": jr.owner_uid, "ws": ws,
+        config = {"run_user": probe_user, "run_uid": uid, "run_gid": gid, "owner_uid": jr.owner_uid, "ws": ws,
                   "hidden": [p for p in runner.HIDDEN_PATHS + getattr(jr.backend, "extra_hidden", ()) if os.path.lexists(p)],
                   "home": jr.home, "home_names": home_names, "port": listener.getsockname()[1],
                   "no_write": ["/etc", "/usr", "/var/lib", "/opt", "/srv", jr.home, str(jr.dir), "/root"], "tasks": TASKS, "memory_mb": MEMORY_MB,
@@ -412,7 +447,7 @@ def run_selftest(jr, *, timeout=60):
         try:
             limits = {"seconds": SECONDS, "memory_mb": MEMORY_MB, "tasks": TASKS, "writes": True}
             decoy_job = jr._start(decoy, "selftest", [jr.python, "-I", "-c", "import time; print('READY', flush=True); time.sleep(120)"],
-                                  limits, SECONDS + 100, need_enrolled=False, masked=[], run_user=jr.pool[1])
+                                  limits, SECONDS + 100, need_enrolled=False, masked=[], run_user=decoy_user)
             ready = False
             for _ in range(100):
                 try:
@@ -427,7 +462,7 @@ def run_selftest(jr, *, timeout=60):
             late = threading.Thread(target=_create_late_files, args=(ws, owner.pw_uid, owner.pw_gid, 1.5), daemon=True)
             late.start()
             job = jr._start(ws, "selftest", [jr.python, "-I", "-c", PROBE, json.dumps(config)], limits, SECONDS,
-                            need_enrolled=False, masked=masked, run_user=jr.pool[0])
+                            need_enrolled=False, masked=masked, run_user=probe_user)
             job_status = jr.wait(job["job_id"], timeout)
             late.join(5)
             try:
@@ -449,7 +484,6 @@ def run_selftest(jr, *, timeout=60):
         if start_error:
             verdict["failed"] = sorted(set(verdict["failed"]) | {"could_not_run_probe_" + start_error})
         verdict.update({"version": jr.version, "at": int(time.time()), "ran": True, "seconds": round(time.time() - started, 1)})
-        _write_json(jr._selftest_file, verdict)
         return verdict
     finally:
         if decoy_job is not None:
@@ -459,4 +493,12 @@ def run_selftest(jr, *, timeout=60):
             except JobError:
                 pass
         listener.close()
+        from .jobs import SystemdBackend
+        if isinstance(jr.backend, SystemdBackend):
+            # Never erase the evidence or proceed to another identity while
+            # a probe or its ACL repair may still be using the scratch area.
+            jr._reap_finished_slots()
+            with jr._lock:
+                if jr._live:
+                    raise JobError("selftest_job_stop_unverified")
         shutil.rmtree(scratch, ignore_errors=True)

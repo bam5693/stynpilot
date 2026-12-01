@@ -72,14 +72,137 @@ def repository_credential_nonce(nonce, digest):
                           + bytes.fromhex(digest)).hexdigest()
 
 
+GRANT_WORDING = {
+    "safe_install_profile": ("safe installs",
+                             "Only strictly confined Snaps from the Snap Store qualify: they run in a sandbox and Snap "
+                             "itself refuses to install a 'classic' (unsandboxed) one this way. Every other install "
+                             "still asks you each time, with its risks explained. Each install is logged and can be "
+                             "removed again."),
+    "screen_profile": ("screen permissions (view = screenshots, input = keyboard and mouse)",
+                       "Each use also needs a visible, time-limited control session (at most 30 minutes, announced "
+                       "on your screen) and works only while your screen is unlocked. VT switching, SysRq and "
+                       "Ctrl+Alt+Delete are never sent. Any assistant or you can end the session at once."),
+    "fan_profile": ("fan and pump channels",
+                    "Each change is temporary (at most 1 hour) and supervised every 2 seconds: never below 35% (70% "
+                    "for pumps), and control goes straight back to the firmware on any hot sensor (80 °C or near its "
+                    "limit), a stopped fan, a read error, an installer restart or when time is up."),
+    "vm_profile": ("virtual machines of your user account (libvirt session)",
+                   "They run as your user. Starting is refused for machines that pass host hardware through, use disks "
+                   "outside your home or the libvirt images folder, or show their screen beyond this computer."),
+    "wol_profile": ("Wake-on-LAN targets",
+                    "Waking sends a standard magic packet on the local network; enabling Wake-on-LAN on this "
+                    "computer's network card changes only that card's wake setting."),
+    "toolchain_profile": ("programming-language dependency projects",
+                          "Dependencies are fetched only from each language's official registry, pinned by the "
+                          "project's lock file, into the project folder, as your user, with a time limit."),
+}
+
+
+def foreign_summary(payload):
+    """Dev46 M15: the owner decides with the risks, the undo and the safer alternatives in front of him."""
+    from .. import foreign_software as fs
+    source = payload.get("source") or {}
+    what = {"url": lambda: "%s downloaded from %s (SHA-256 %s...)" % (
+                fs.FILE_TYPES.get(payload.get("file_type"), "file"), source.get("url"), str(payload.get("sha256"))[:16]),
+            "snap": lambda: "the Snap '%s'%s" % (source.get("name"), " (classic)" if source.get("classic") else ""),
+            "ppa": lambda: "%s from the PPA %s" % (", ".join(source.get("packages") or []), source.get("ppa")),
+            }.get(source.get("kind"), lambda: "the %s package '%s'%s" % (
+                source.get("kind"), source.get("name"), " " + source["version"] if source.get("version") else ""))()
+    who = "as ADMINISTRATOR" if payload.get("scope") == "system" else "for your user only"
+    lines = ["%s asks to install %s, %s." % (payload.get("client"), what, who)]
+    if payload.get("package"):
+        lines.append("Package name: %s." % payload["package"])
+    lines.append("RISKS:" if payload.get("risks") else "No special risks were found.")
+    lines += ["  - " + text for text in payload.get("risks") or []]
+    if payload.get("undo_text"):
+        lines.append("UNDO: " + payload["undo_text"])
+    if payload.get("alternatives"):
+        lines.append("SAFER ALTERNATIVES FOUND:")
+        lines += ["  - " + text for text in payload["alternatives"]]
+    lines.append("The installer imports the exact SHA-256 file as your user without running it. Existing files "
+                 "are not overwritten. Running an imported program later is a separate decision.")
+    lines.append("You decide: approve the file import, or deny and ask for an alternative.")
+    return lines
+
+
 def render_summary(payload):
     """Plain-English text of an install or rollback payload, produced by the root installer itself."""
+    if payload.get("kind") == "runner" and payload.get("action") == "foreign_recovery":
+        return ["Acknowledge interrupted software operation %s (%s)." % (payload["install_id"], payload["phase"]),
+                "Recorded destination: %s." % payload["destination"],
+                "After reboot, the read-only inspection reported: %s." % payload["observation"].replace("_", " "),
+                "This does not prove the original installation succeeded or failed. Review the destination before approving.",
+                "Approval records your acknowledgement and releases the foreign-install hold. It does not run, delete, "
+                "overwrite, adopt or retry any software or file. Automatic uninstall of this record remains disabled."]
     if payload.get("kind") == "runner" and payload.get("action") == "batch":
         from .batch import summary as batch_summary
         return batch_summary(payload, render_summary)
     if payload.get("kind") == "runner" and payload.get("action") == "software_profile":
         from .software_profiles import summary
         return summary(payload)
+    if payload.get("kind") == "runner" and payload.get("action") in GRANT_WORDING:
+        what, note = GRANT_WORDING[payload["action"]]
+        if payload.get("mode") != "grant":
+            return ["%s %s permissions on device ending %s."
+                    % (str(payload.get("mode")).capitalize(), what, str(payload.get("device"))[-4:])]
+        return ["Allow %s to %s these %s for %d days:" % (payload["client"], ", ".join(payload["operations"]), what,
+                                                          payload["days"]),
+                *sorted(payload["targets"]), note, "The grant can be revoked or suspended."]
+    if payload.get("kind") == "runner" and payload.get("action") == "container_profile":
+        if payload.get("mode") != "grant":
+            return ["%s container project permissions on device ending %s."
+                    % (str(payload.get("mode")).capitalize(), str(payload.get("device"))[-4:])]
+        return ["Allow %s to %s these Docker Compose projects for %d days:"
+                % (payload["client"], ", ".join(payload["operations"]), payload["days"]),
+                *["%s (files %s)" % (t, d[:12]) for t, d in sorted(payload["targets"].items())],
+                "Containers may not be privileged, add capabilities or devices, share the host's network or "
+                "processes, or mount anything outside their project folder (including the Docker socket).",
+                "A changed compose or .env file stops the grant for that project. It can be revoked or suspended."]
+    if payload.get("kind") == "runner" and payload.get("action") == "adapter_profile":
+        if payload.get("mode") != "grant":
+            return ["%s command adapter permissions on device ending %s."
+                    % (str(payload.get("mode")).capitalize(), str(payload.get("device"))[-4:])]
+        from .. import adapters
+        lines = ["Allow %s to run these exact commands for %d days, only with values matching each rule:"
+                 % (payload["client"], payload["days"])]
+        for name in sorted(payload["definitions"]):
+            lines.extend(adapters.summary_lines(payload["definitions"][name]))
+        lines.append("No shell is used. A changed command or an updated program stops it until you approve again.")
+        return lines
+    if payload.get("kind") == "runner" and payload.get("action") == "flatpak_profile":
+        if payload.get("mode") != "grant":
+            return ["%s Flatpak permissions on device ending %s."
+                    % (str(payload.get("mode")).capitalize(), str(payload.get("device"))[-4:])]
+        return ["Allow %s to %s these Flatpak apps from Flathub for your user account for %d days:"
+                % (payload["client"], ", ".join(payload["operations"]), payload["days"]),
+                *sorted(payload["targets"]),
+                "Apps install only for your user (no administrator rights) and run in Flatpak's sandbox with the "
+                "permissions each app declares; installed permissions are reported back. Uninstall keeps app data.",
+                "The grant can be revoked or suspended."]
+    if payload.get("kind") == "runner" and payload.get("action") == "hardware_profile":
+        if payload.get("mode") != "grant":
+            return ["%s hardware control permissions on device ending %s."
+                    % (str(payload.get("mode")).capitalize(), str(payload.get("device"))[-4:])]
+        ranges = {"audio.volume": "speaker volume 0-100% and mute", "bluetooth.power": "Bluetooth on/off",
+                  "bluetooth.connect": "connect/disconnect already-paired Bluetooth devices",
+                  "rgb.color": "RGB lighting colour (OpenRGB)", "display.brightness": "built-in screen brightness 10-100%"}
+        return ["Allow %s to change these settings on this computer for %d days:" % (payload["client"], payload["days"]),
+                *[ranges.get(control, control) for control in sorted(payload["targets"])],
+                "Fan and pump speeds, new Bluetooth pairings and anything outside these ranges are never included.",
+                "The grant can be revoked or suspended."]
+    if payload.get("kind") == "runner" and payload.get("action") == "desktop_app_profile":
+        if payload.get("mode") != "grant":
+            return ["%s desktop application permissions on device ending %s."
+                    % (str(payload.get("mode")).capitalize(), str(payload.get("device"))[-4:])]
+        return ["Allow %s to %s these desktop applications in your signed-in, unlocked session for %d days:"
+                % (payload["client"], " and ".join(payload["operations"]), payload["days"]),
+                *["%s (entry %s)" % (app, digest[:12]) for app, digest in sorted(payload["targets"].items())],
+                "Nothing opens while the screen is locked or another session is in front. Close ends only what "
+                "StyNpilot opened. No screenshots or keyboard/mouse input are included.",
+                "The grant can be revoked or suspended. A changed application entry stops it for that application."]
+    if payload.get("kind") == "runner" and payload.get("action") == "system_service_profile":
+        from .system_service_profiles import summary as system_summary
+        return system_summary(payload)
     if payload.get("kind") == "runner" and payload.get("action") == "service_profile":
         from .service_profiles import summary
         return summary(payload)
@@ -243,6 +366,11 @@ def render_summary(payload):
                     "Enter a Forgejo access token for that repository only (repository read and write). The phone binds it "
                     "to your passkey approval; only the installer stores it and no AI can read it.",
                     "This approval does not push anything; each mirror sync is approved separately.", expires]
+        if payload.get("action") == "power_change":
+            from . import power
+            return power.summary(payload) + [expires]
+        if payload.get("action") == "foreign_install":
+            return foreign_summary(payload) + [expires]
         if payload.get("action") == "local_ai_runtime" and payload.get("mode") == "grant":
             return ["Allow the AI assistants to start your local AI service (Ollama) when it is stopped, as asked by %s."
                     % payload.get("client"),

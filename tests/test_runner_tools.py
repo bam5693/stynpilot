@@ -31,7 +31,7 @@ AUDIENCE = "https://ryzen.example.test/mcp"
 BOTH = frozenset({"health.read", "workspace.propose"})
 NEW_TOOLS = {"commander_request_runner_setup", "commander_request_workspace_authorization", "commander_request_workspace_removal",
              "runner_status", "workspace_list", "workspace_files", "workspace_read", "jobs_list", "job_status", "job_output",
-             "workspace_write", "workspace_edit", "workspace_move", "workspace_delete", "job_run", "job_cancel", "runner_selftest"}
+             "workspace_write", "workspace_edit", "workspace_edit_batch", "workspace_move", "workspace_delete", "job_run", "job_cancel", "runner_selftest"}
 
 
 @dataclass(frozen=True)
@@ -889,6 +889,58 @@ class RunnerToolTests(unittest.TestCase):
         self.assertFalse((self.projects / "app" / "x.txt").exists())
 
     # -- files ---------------------------------------------------------------------------------------------------
+    def test_queue_mcp_busy_retry_authority_and_cancellation(self):
+        from stynpilot.job_queue import Queue
+        queue = Queue(self.tmp / "test-queue.sqlite3")
+        self.addCleanup(queue.close)
+        self.server = self.make_server(job_queue=queue)
+        self.authorize("app")
+        original = self.broker.runner
+        busy = [True]
+        def broker_runner(call, args=None):
+            if call == "run" and busy[0]:
+                raise Refused("too_many_jobs_running")
+            return original(call, args)
+        self.broker.runner = broker_runner
+        args = self.d(workspace_name="app", recipe="pytest", args=["-q"])
+        self.assertFalse(self.call("job_queue_submit", args, "readonly")["ok"])
+        got = self.call("job_queue_submit", args)
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["result"]["state"], "queued")
+        item = self.d(queue_id=got["result"]["id"])
+        self.assertFalse(self.call("job_queue_advance", item, "claude")["ok"])
+        self.assertFalse(self.call("job_queue_cancel", item, "claude")["ok"])
+        self.assertFalse(self.call("job_queue_status", item, "claude")["ok"])
+        busy[0] = False
+        got = self.call("job_queue_advance", item)
+        self.assertEqual(got["result"]["state"], "submitted")
+        self.assertEqual(got["result"]["job_id"], "a"*32)
+        self.assertEqual(self.call("job_queue_advance", item)["result"]["state"], "submitted")
+        self.assertEqual(len([call for call, _ in self.broker.calls if call == "run"]), 1)
+        busy[0] = True
+        queued = self.call("job_queue_submit", args)["result"]["id"]
+        self.assertEqual(self.call("job_queue_cancel", self.d(queue_id=queued))["result"]["state"], "cancelled")
+        held = self.call("job_queue_submit", args)["result"]["id"]
+        self.clients.revoke("chatgpt-connector")
+        busy[0] = False
+        self.assertFalse(self.call("job_queue_advance", self.d(queue_id=held))["ok"])
+        self.assertEqual(len([call for call, _ in self.broker.calls if call == "run"]), 1)
+
+    def test_batch_edit_is_authorized_and_checksum_bound(self):
+        self.authorize("app")
+        import hashlib
+        path = self.projects / "app" / "a.txt"
+        path.write_text("before")
+        args = self.d(workspace_name="app", edits=[{"path": "a.txt",
+            "sha256": hashlib.sha256(b"before").hexdigest(), "old": "before", "new": "after"}])
+        self.assertFalse(self.call("workspace_edit_batch", args, "readonly")["ok"])
+        self.assertEqual(path.read_text(), "before")
+        got = self.call("workspace_edit_batch", args)
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["result"]["state"], "done")
+        self.assertEqual(path.read_text(), "after")
+        self.assertEqual(self.call("workspace_edit_batch", args)["error"], "batch_edit_stale_file")
+
     def test_files_can_be_created_read_edited_moved_and_trashed_in_an_authorized_folder_only(self):
         self.authorize("app")
         w = lambda **kw: self.call("workspace_write", self.d(workspace_name="app", **kw))
@@ -1229,7 +1281,7 @@ class RunnerToolTests(unittest.TestCase):
         got = {row["capability"]: row for row in out["result"]["capabilities"]}
         self.assertTrue(got["runner"]["ready"])
         self.assertEqual(got["local_ai_inference"]["reserved"], True)
-        self.assertFalse(got["containers"]["supported"])
+        self.assertFalse(got["containers"]["ready"])
         direct = self.call("stynpilot_readiness", self.d())
         self.assertEqual([r["capability"] for r in direct["result"]["capabilities"]], list(got))
         self.assertFalse(self.call("stynpilot_readiness", self.d(), "stranger")["ok"])

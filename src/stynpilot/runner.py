@@ -22,7 +22,7 @@ import os
 import re
 from dataclasses import dataclass
 
-from . import repo_git, safefs
+from . import archive_extract, repo_git, safefs
 from .workspace import WorkspaceError
 
 RUN_USER = "stynpilot-run"
@@ -108,6 +108,7 @@ class Recipe:
     tasks: int = 256
     writes: bool = True               # may the command write inside the workspace (ProtectSystem + ReadWritePaths)
     tmp_mb: int = 256                 # size of the private memory-backed /tmp (counts against memory_mb)
+    python_cache: bool = False        # root-held verified wheelhouse, read-only
     npm_cache: bool = False           # Dev43: this workspace's verified plan cache, bound READ-ONLY; still no network
     coding_worker: bool = False       # Dev43: ONLY via the owner-side coordinator, under the inference claim
     browser: bool = False             # Dev43: the root-held browser tool bound read-only; loopback of its OWN namespace only
@@ -139,6 +140,12 @@ RECIPES = {r.id: r for r in (
             "--globalconfig=/nonexistent/stynpilot-npmrc", "--cache=/run/stynpilot-npm-cache",
             "--logs-dir=/tmp/npm-logs", "--update-notifier=false"),
            max_extra=0, seconds=900, memory_mb=2048, tasks=256, npm_cache=True),
+    # Dev46 Python dependency setup: project-local verified wheelhouse, no network.
+    Recipe("python-deps-offline", "Install hash-locked Python wheels offline",
+           ("/usr/bin/python3", "-IB", "-c",
+            "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';sys.path.insert(0,'/usr/lib/stynpilot/lib');"
+            "from stynpilot.python_offline import main;raise SystemExit(main())"),
+           max_extra=0, seconds=900, memory_mb=2048, tasks=128, tmp_mb=768, python_cache=True),
     # Dev43 local AI coding worker: OpenCode (root-held, digest-verified) on the pinned local model, reaching it ONLY
     # through the owner's per-job relay socket. The job keeps PrivateNetwork=yes; AF_INET exists only for its own
     # empty network namespace's loopback (forwarder to the relay).
@@ -168,11 +175,20 @@ RECIPES = {r.id: r for r in (
     Recipe(repo_git.BRANCH, "Create and switch to a StyNpilot work branch",
            _GIT_WORKER + (repo_git.BRANCH,), max_extra=2, seconds=60),
     Recipe(repo_git.COMMIT, "Commit selected files on a StyNpilot work branch",
-           _GIT_WORKER + (repo_git.COMMIT,), max_extra=11, seconds=120),
+           _GIT_WORKER + (repo_git.COMMIT,), max_extra=repo_git.MAX_COMMIT_FILES + 3, seconds=120),
     Recipe(repo_git.SWITCH, "Switch to an exact StyNpilot work branch",
            _GIT_WORKER + (repo_git.SWITCH,), max_extra=3, seconds=60),
     Recipe(repo_git.FAST_FORWARD, "Fast-forward a StyNpilot work branch to a local commit",
            _GIT_WORKER + (repo_git.FAST_FORWARD,), max_extra=3, seconds=60),
+    Recipe(repo_git.SHOW, "Read an exact local Git file version",
+           _GIT_WORKER + (repo_git.SHOW,), max_extra=2, seconds=60, writes=False),
+    Recipe(repo_git.MERGE_PREVIEW, "Preview a three-way file merge without changing the checkout",
+           _GIT_WORKER + (repo_git.MERGE_PREVIEW,), max_extra=4, seconds=120, writes=False),
+    Recipe(archive_extract.RECIPE, "Extract a bounded TAR or ZIP into a new workspace folder",
+           ("/usr/bin/python3", "-IB", "-c",
+            "import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';sys.path.insert(0,'/usr/lib/stynpilot/lib');"
+            "from stynpilot.archive_extract import main;raise SystemExit(main())"),
+           max_extra=2, seconds=180, memory_mb=768, tasks=32),
     Recipe("git-status", "git status", _GIT + ("status", "--short", "--branch"), max_extra=0, seconds=60, writes=False),
     Recipe("git-diff", "git diff", _GIT + ("diff", "--no-ext-diff", "--no-textconv"),
            flags=frozenset({"--stat", "--cached", "--name-only"}), positional="relpath", seconds=60, writes=False),
@@ -201,11 +217,18 @@ def build_argv(recipe_id, args, workspace):
     recipe = RECIPES.get(recipe_id) if type(recipe_id) is str else None
     if recipe is None:
         raise RunnerError("unknown_recipe")
-    if type(args) not in (list, tuple) or len(args) > min(recipe.max_extra, MAX_ARGS):
+    arg_limit = repo_git.MAX_COMMIT_FILES + 3 if recipe_id == repo_git.COMMIT else MAX_ARGS
+    if type(args) not in (list, tuple) or len(args) > min(recipe.max_extra, arg_limit):
         raise RunnerError("too_many_arguments")
     for a in args:
         if type(a) is not str or not a or len(a) > MAX_ARG_LEN or any(ord(c) < 32 or ord(c) == 127 for c in a):
             raise RunnerError("argument_invalid")
+    if recipe_id == archive_extract.RECIPE:
+        try:
+            archive_extract.validate(args)
+        except WorkspaceError as error:
+            raise RunnerError(error.code) from None
+        return recipe.argv + tuple(args)
     if recipe_id in repo_git.RECIPES:
         try:
             repo_git.validate(recipe_id, args, workspace)
@@ -256,7 +279,7 @@ IO_WRITE_BPS = 64 * 1024 * 1024    # EXACT bytes per second ceiling per disk (sy
 RESOLVER_FILE = "/run/systemd/resolve/stub-resolv.conf"
 
 
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None, browser=None, writable=None):
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None, browser=None, writable=None, python_cache=None, cpu_quota=200):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -267,6 +290,8 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
     for number in (seconds, memory_mb, tasks):
         if type(number) is not int or not 0 < number <= 86400:
             raise RunnerError("limit_invalid")
+    if type(cpu_quota) is not int or cpu_quota not in (100, 200, 300, 400):
+        raise RunnerError("limit_invalid")
     if type(tmp_mb) is not int or not 16 <= tmp_mb <= 4096 or (tmp_mb != TMP_MB and tmp_mb >= memory_mb):
         raise RunnerError("limit_invalid")         # a bigger /tmp (memory-backed) must still fit in the memory limit
     if not argv or any(type(a) is not str or "\x00" in a for a in argv) or not os.path.isabs(argv[0]):
@@ -299,7 +324,7 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         "PrivateNetwork=yes" if not network else "PrivateNetwork=no",
         "RestrictAddressFamilies=AF_UNIX" if not network else "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
         # how much it can use
-        "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=200%",
+        "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=%d%%" % cpu_quota,
         "KillMode=control-group", "TimeoutStopSec=5",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
     if coding is not None:
@@ -333,6 +358,12 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
                   # answered with EPERM instead of killing the browser. Nothing more is allowed.
                   "SystemCallErrorNumber=EPERM",
                   "BindReadOnlyPaths=%s:/run/stynpilot-browser" % browser]
+    if python_cache is not None:
+        if (network or coding is not None or browser is not None or npm_cache is not None
+                or type(python_cache) is not str
+                or not re.fullmatch(r"/var/lib/stynpilot-python-plans/[0-9a-f]{64}", python_cache)):
+            raise RunnerError("python_cache_invalid")
+        props.append("BindReadOnlyPaths=%s:/run/stynpilot-python-cache" % python_cache)
     if npm_cache is not None:
         if type(npm_cache) is not str or not re.fullmatch(r"/var/lib/stynpilot-npm-plans/[0-9a-f]{64}", npm_cache):
             raise RunnerError("npm_cache_invalid")

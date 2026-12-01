@@ -21,9 +21,13 @@ DECKPLAY_ORIGIN = "https://github.com/bam5693/Deckplay-hq.git"
 LOCAL_ORIGINS = {WORKSPACE: ORIGIN, DECKPLAY_WORKSPACE: DECKPLAY_ORIGIN}
 BRANCH, COMMIT = "git-work-branch", "git-work-commit"
 SWITCH, FAST_FORWARD = "git-work-switch", "git-work-fast-forward"
-RECIPES = frozenset((BRANCH, COMMIT, SWITCH, FAST_FORWARD))
+SHOW, MERGE_PREVIEW = "git-show-base", "git-merge-preview"
+READ_RECIPES = frozenset((SHOW, MERGE_PREVIEW))
+RECIPES = frozenset((BRANCH, COMMIT, SWITCH, FAST_FORWARD)) | READ_RECIPES
 FETCH, EXPORT = "git-verified-fetch", "git-approved-export"
-MUTATIONS = RECIPES | {FETCH}
+MUTATIONS = (RECIPES - READ_RECIPES) | {FETCH}
+MAX_HISTORY_TEXT = 128 * 1024
+MAX_COMMIT_FILES = 128
 BUNDLE_LIMIT = 32 << 20
 BUNDLE_REF = "refs/heads/stynpilot-import"
 VERIFIED_REF_PREFIX = "refs/stynpilot/verified/"
@@ -57,8 +61,19 @@ def read_bundle(commit, digest, stream):
 
 
 def validate(recipe, args, workspace):
+    if recipe in READ_RECIPES:
+        if Path(workspace).name not in LOCAL_ORIGINS:
+            raise WorkspaceError("git_workspace_not_bound")
+        count = 2 if recipe == SHOW else 4
+        if len(args) != count or any(not _SHA.fullmatch(sha) for sha in args[:-1]):
+            raise WorkspaceError("git_request_invalid")
+        path = args[-1]
+        if (not (parts := parts_of(path)) or path != "/".join(parts)
+                or "review_inputs" in parts):
+            raise WorkspaceError("git_path_invalid")
+        return
     fixed_count = {BRANCH: 2, SWITCH: 3, FAST_FORWARD: 3}
-    valid_count = len(args) == fixed_count[recipe] if recipe in fixed_count else recipe == COMMIT and 4 <= len(args) <= 11
+    valid_count = len(args) == fixed_count[recipe] if recipe in fixed_count else recipe == COMMIT and 4 <= len(args) <= MAX_COMMIT_FILES + 3
     if Path(workspace).name not in LOCAL_ORIGINS:
         raise WorkspaceError("git_workspace_not_bound")
     if not valid_count or not _REF.fullmatch(args[0]) or not _SHA.fullmatch(args[1]):
@@ -70,7 +85,8 @@ def validate(recipe, args, workspace):
         if not message.strip() or message.startswith("-") or len(set(paths)) != len(paths):
             raise WorkspaceError("git_request_invalid")
         for path in paths:
-            if not (parts := parts_of(path)) or path != "/".join(parts):
+            if (not (parts := parts_of(path)) or path != "/".join(parts)
+                    or "review_inputs" in parts):
                 raise WorkspaceError("git_path_invalid")
 
 
@@ -145,6 +161,49 @@ def run(recipe, args, folder):
             origins.append(value)
     if origins != [LOCAL_ORIGINS[folder.name]]:
         raise WorkspaceError("git_workspace_origin_mismatch")
+    if recipe in READ_RECIPES:
+        path = args[-1]
+        # An exact local commit must be reachable from an ordinary local branch,
+        # not merely an arbitrary dangling object or a private archive.
+        def history_text(commit):
+            if git("rev-parse", "--verify", commit + "^{commit}").strip() != commit.encode("ascii"):
+                raise WorkspaceError("git_target_not_commit")
+            if not git("for-each-ref", "--contains", commit, "--format=%(refname)", "refs/heads/").strip():
+                raise WorkspaceError("git_history_not_reachable")
+            entry = git("ls-tree", "-z", "--full-tree", commit, "--", path)
+            fields, sep, name = entry.partition(b"\t")
+            bits = fields.split()
+            if (not sep or name != path.encode() + b"\0" or len(bits) != 3
+                    or bits[0] not in (b"100644", b"100755") or bits[1] != b"blob"):
+                raise WorkspaceError("git_history_not_plain_file")
+            oid = bits[2].decode("ascii")
+            if int(git("cat-file", "-s", oid)) > MAX_HISTORY_TEXT:
+                raise WorkspaceError("git_history_file_too_large")
+            raw = git("cat-file", "blob", oid)
+            if len(raw) > MAX_HISTORY_TEXT or b"\0" in raw:
+                raise WorkspaceError("git_history_not_text")
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise WorkspaceError("git_history_not_text") from None
+
+        if recipe == SHOW:
+            return history_text(args[0])
+        base, ours, theirs = (history_text(sha) for sha in args[:3])
+        # The preview uses private temporary files only; no index, ref,
+        # workspace, merge state or tracked file is modified.
+        with tempfile.TemporaryDirectory(prefix="stynpilot-merge-preview-") as scratch:
+            files = [Path(scratch) / name for name in ("ours", "base", "theirs")]
+            for target, content in zip(files, (ours, base, theirs)):
+                target.write_bytes(content.encode("utf-8"))
+            result = subprocess.run(command + ["merge-file", "-p", "-L", "ours", "-L", "base",
+                                               "-L", "theirs", *map(str, files)],
+                                    cwd=folder, env=_ENV, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=20, check=False)
+            if not 0 <= result.returncode <= 127 or len(result.stdout) > 4 * MAX_HISTORY_TEXT:
+                raise WorkspaceError("git_merge_preview_refused")
+            return "conflicts: %d\n" % result.returncode + result.stdout.decode("utf-8")
     if recipe == FETCH:
         commit, digest = args
         data = read_bundle(commit, digest, sys.stdin.buffer)
@@ -263,6 +322,8 @@ def main():
         result = run(sys.argv[1], sys.argv[2:], Path.cwd())
         if sys.argv[1] == EXPORT:
             sys.stdout.buffer.write(result)
+        elif sys.argv[1] in READ_RECIPES:
+            sys.stdout.write(result)
         else:
             print(result)
     except WorkspaceError as error:

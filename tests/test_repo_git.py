@@ -90,6 +90,66 @@ class WorkspaceGitTests(unittest.TestCase):
         self.assertEqual("second.txt", self.git("diff", "--cached", "--name-only"))
         self.assertEqual("other.txt", self.git("ls-files", "--others", "--exclude-standard"))
 
+    def test_commit_many_explicit_files_with_bounded_arguments(self):
+        self.run_recipe(repo_git.BRANCH, "work/one", self.base)
+        paths = [f"file-{i:03}.txt" for i in range(128)]
+        for path in paths:
+            (self.folder / path).write_text("synthetic\n")
+        (self.folder / "unrelated.txt").write_text("leave untouched\n")
+        args = ["work/one", self.base, "bulk test", *paths]
+        for extra in ("one-too-many.txt",):
+            with self.assertRaises(runner.RunnerError):
+                runner.build_argv(repo_git.COMMIT, [*args, extra], str(self.folder))
+            with self.assertRaises(WorkspaceError):
+                repo_git.validate(repo_git.COMMIT, [*args, extra], self.folder)
+        commit = self.run_recipe(repo_git.COMMIT, *args)
+        self.assertEqual(set(paths), set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", commit).splitlines()))
+        self.assertEqual("unrelated.txt", self.git("ls-files", "--others", "--exclude-standard"))
+        self.assertEqual(self.base, self.git("rev-parse", "main"))
+
+    def test_historical_read_and_merge_preview_do_not_mutate_checkout(self):
+        self.run_recipe(repo_git.BRANCH, "work/ours", self.base)
+        (self.folder / "first.txt").write_text("ours\n")
+        ours = self.run_recipe(repo_git.COMMIT, "work/ours", self.base, "ours", "first.txt")
+        self.git("switch", "-c", "work/theirs", self.base)
+        (self.folder / "first.txt").write_text("theirs\n")
+        theirs = self.run_recipe(repo_git.COMMIT, "work/theirs", self.base, "theirs", "first.txt")
+        (self.folder / "second.txt").write_text("uncommitted\n")
+        before = self.git("status", "--porcelain")
+        self.assertEqual("original\n", self.run_recipe(repo_git.SHOW, self.base, "first.txt"))
+        self.assertEqual("ours\n", self.run_recipe(repo_git.SHOW, ours, "first.txt"))
+        merged = self.run_recipe(repo_git.MERGE_PREVIEW, self.base, ours, theirs, "first.txt")
+        self.assertTrue(merged.startswith("conflicts: 1\n"), merged)
+        self.assertIn("<<<<<<< ours\n", merged)
+        clean = self.run_recipe(repo_git.MERGE_PREVIEW, self.base, self.base, theirs, "first.txt")
+        self.assertEqual("conflicts: 0\ntheirs\n", clean)
+        self.assertEqual(theirs, self.git("rev-parse", "HEAD"))
+        self.assertEqual(before, self.git("status", "--porcelain"))
+        self.assertEqual("theirs\n", (self.folder / "first.txt").read_text())
+        self.assertFalse(runner.RECIPES[repo_git.SHOW].writes)
+        self.assertFalse(runner.RECIPES[repo_git.MERGE_PREVIEW].writes)
+
+    def test_history_refuses_protected_and_non_plain_files(self):
+        self.run_recipe(repo_git.BRANCH, "work/one", self.base)
+        (self.folder / "binary.bin").write_bytes(b"x\x00y")
+        (self.folder / "large.txt").write_bytes(b"a" * (repo_git.MAX_HISTORY_TEXT + 1))
+        (self.folder / "link.txt").symlink_to("first.txt")
+        self.git("add", "binary.bin", "large.txt", "link.txt")
+        self.git("commit", "-m", "fixture only")
+        head = self.git("rev-parse", "HEAD")
+        for path in (".git/config", "review_inputs/private.txt", "src/.env", "../outside"):
+            with self.subTest(path=path), self.assertRaises(runner.RunnerError):
+                runner.build_argv(repo_git.SHOW, [head, path], str(self.folder))
+        for path in ("binary.bin", "large.txt", "link.txt", "missing.txt"):
+            with self.subTest(path=path), self.assertRaises(WorkspaceError):
+                self.run_recipe(repo_git.SHOW, head, path)
+        with self.assertRaises(runner.RunnerError):
+            runner.build_argv(repo_git.SHOW, ["HEAD", "first.txt"], str(self.folder))
+        self.git("switch", "main")
+        self.git("branch", "-D", "work/one")
+        with self.assertRaisesRegex(WorkspaceError, "git_history_not_reachable"):
+            self.run_recipe(repo_git.SHOW, head, "first.txt")
+
     def test_switch_and_fast_forward_are_exact_and_preserve_dirty_workspace(self):
         self.run_recipe(repo_git.BRANCH, "work/one", self.base)
         self.run_recipe(repo_git.BRANCH, "test/two", self.base)
@@ -111,7 +171,7 @@ class WorkspaceGitTests(unittest.TestCase):
         for branch in ("main", "refs/heads/work/one", "work/-flag", "work/../main"):
             with self.subTest(branch=branch), self.assertRaises(runner.RunnerError):
                 runner.build_argv(repo_git.BRANCH, [branch, self.base], str(self.folder))
-        for path in (".git/config", "src/.env", "../outside", "tests/"):
+        for path in (".git/config", "src/.env", "../outside", "tests/", "review_inputs/private.txt"):
             with self.subTest(path=path), self.assertRaises(runner.RunnerError):
                 runner.build_argv(repo_git.COMMIT, ["work/one", self.base, "message", path], str(self.folder))
         with self.assertRaisesRegex(runner.RunnerError, "git_workspace_not_bound"):

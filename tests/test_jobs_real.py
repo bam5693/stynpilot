@@ -243,8 +243,8 @@ class Real(unittest.TestCase):
         for recipe in ("writer", "slow"):
             with self.assertRaisesRegex(JobError, "workspace_busy_with_delegated_coding"):
                 self.jr.run(self.ws, recipe, [])
-        reader = self.jr.run(self.ws, "reader", [])                  # cannot change anything: allowed
-        self.assertEqual(self.jr.wait(reader["job_id"])["state"], "done")
+        with self.assertRaisesRegex(JobError, "workspace_busy_with_delegated_coding"):
+            self.jr.run(self.ws, "reader", [])  # admission itself changes ACLs; wait for the writer
         self.stop(coding["job_id"])
         self.assertTrue(self.jr.status(coding["job_id"])["stopped"])
         self.assertEqual(self.jr.wait(self.jr.run(self.ws, "writer", [])["job_id"])["state"], "done")
@@ -341,9 +341,16 @@ class Real(unittest.TestCase):
 
     def test_the_number_of_concurrent_jobs_is_limited(self):
         self.jr.enroll(self.ws)
-        a, b = self.jr.run(self.ws, "slow", []), self.jr.run(self.ws, "slow", [])
-        with self.assertRaises(JobError) as caught:
+        second = os.path.join(os.path.dirname(self.ws), "second")
+        third = os.path.join(os.path.dirname(self.ws), "third")
+        self.jr.enroll(second)
+        self.jr.enroll(third)
+        a = self.jr.run(self.ws, "slow", [])
+        with self.assertRaisesRegex(JobError, "workspace_busy_with_job"):
             self.jr.run(self.ws, "slow", [])
+        b = self.jr.run(second, "slow", [])
+        with self.assertRaises(JobError) as caught:
+            self.jr.run(third, "slow", [])
         self.assertEqual(caught.exception.code, "too_many_jobs_running")
         for j in (a, b):
             self.jr.cancel(j["job_id"])

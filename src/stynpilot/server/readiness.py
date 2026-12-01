@@ -15,6 +15,7 @@ paths outside fixed names, or credentials.
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 
@@ -23,19 +24,8 @@ _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 # Capabilities the handoff names that this build deliberately does NOT delegate. Reported honestly instead of
 # being silently absent. ``next`` is the owner-controlled path that exists today.
 NOT_IN_BUILD = (
-    ("system_service_changes", "Start/stop/startup changes to system (root) services",
-     "Not delegated: read-only services.discover-system and services.system-status are available"),
-    ("desktop_applications", "Desktop application launch/close in the owner session",
-     "Not delegated: needs owner-session consent and lock-state checks first; discovery is available"),
-    ("gui_interaction", "Screen capture and input in the owner session",
-     "Not delegated: no hidden capture or input is permitted"),
-    ("flatpak", "Flatpak applications", "Use signed Ubuntu packages (software.*) or publisher artifacts"),
-    ("containers", "Rootless containers and Compose", "Not delegated: no container socket is exposed"),
-    ("virtual_machines", "General virtual machines", "Only the fixed disposable KVM lab (dev-lab.*) is available"),
-    ("hardware_controls", "RGB/radiator lighting, fan curves, Bluetooth pairing, audio/display changes",
-     "Not delegated: read-only hardware.inventory reports sensors, fans, USB, radios, audio, displays and tools"),
-    ("power_changes", "Planned restart/shutdown, Wake-on-LAN, firmware power-loss",
-     "Not delegated in this build (Dev46: durable admission fence); power.status reads a scheduled change"),
+    ("firmware_power_settings", "BIOS/UEFI settings such as power-loss restore and firmware wake",
+     "Not delegated: change them in the firmware setup; wol.operate covers the network card's wake flag"),
 )
 
 
@@ -233,6 +223,103 @@ def build(probes, *, clock=time.time):
                      operations=("deps.fetch-npm", "job.run")))
     rows.append(_row("hardware_inventory", "Sensors, fans, USB, Bluetooth, audio, displays (read-only)",
                      installed=True, authorized=None, ready=True, operations=("hardware.inventory",)))
+    for key, capability, title, ops in (
+            ("wol_profile", "wake_on_lan", "Wake other computers; enable this computer's network-card wake flag",
+             ("wol.request-profile", "wol.profile", "wol.operate")),
+            ("fan_profile", "fan_and_pump_control", "Temporary, supervised fan/pump speeds (auto-restore)",
+             ("fan.status", "fan.request-profile", "fan.profile", "fan.set", "fan.restore")),
+            ("toolchain_profile", "language_dependencies", "Lock-file-pinned dependency fetch (npm, Python, Rust, Go)",
+             ("toolchain.detect", "toolchain.request-profile", "toolchain.profile", "toolchain.fetch")),
+            ("screen_profile", "gui_interaction", "See the screen and use keyboard/mouse in a visible session",
+             ("screen.request-profile", "screen.profile", "screen.start-session", "screen.view", "screen.input",
+              "screen.stop-session", "stynpilot_screen_view"))):
+        book, book_error = get(key)
+        grant = (book or {}).get("grant") or {}
+        rows.append(_row(capability, title, installed=book is not None, authorized=bool(grant.get("active")),
+                         ready=bool(grant.get("active")), blocked=book_error or "no_" + key.replace("_profile", "") +
+                         "_grant", next_step=[o for o in ops if o.endswith("request-profile")][0] + " (owner passkey)",
+                         operations=ops))
+    safe, safe_error = get("safe_install_profile")
+    safe_grant = (safe or {}).get("grant") or {}
+    rows.append(_row("install_anything", "Assess foreign software and import exact files; other sources need native owner review",
+                     installed=True, authorized=None, ready=False, blocked=safe_error or "foreign_dispatch_qualification_pending",
+                     next_step="software.assess (exact-file imports supported; other sources require separate review)",
+                     operations=("software.assess", "software.request-install-any", "software.installed-any",
+                                 "software.uninstall-any")))
+    rows.append(_row("safe_installs", "Automatic Snap installs: publisher, permissions and exact revision verification pending",
+                     installed=os.access("/usr/bin/snap", os.X_OK), authorized=bool(safe_grant.get("active")),
+                     ready=False, blocked="snap_revision_review_required",
+                     next_step="software.assess (review before installation)",
+                     operations=("software.request-safe-installs", "software.safe-installs", "software.install-safe")))
+    vm, vm_error = get("vm_profile")
+    vm_grant = (vm or {}).get("grant") or {}
+    rows.append(_row("virtual_machines", "Your own libvirt session VMs (start/stop/snapshot, no host passthrough)",
+                     installed=os.access("/usr/bin/virsh", os.X_OK), authorized=bool(vm_grant.get("active")),
+                     ready=os.access("/usr/bin/virsh", os.X_OK) and bool(vm_grant.get("active")),
+                     blocked=vm_error or ("vm_manager_not_installed" if not os.access("/usr/bin/virsh", os.X_OK)
+                                          else "no_vm_grant"),
+                     next_step="vm.request-profile (owner passkey); libvirt-clients via a software profile",
+                     operations=("vm.list", "vm.request-profile", "vm.profile", "vm.operate")))
+    container, container_error = get("container_profile")
+    container_grant = (container or {}).get("grant") or {}
+    rows.append(_row("containers", "Docker/Compose projects in authorized workspaces (validated, no host escape)",
+                     installed=os.access("/usr/bin/docker", os.X_OK), authorized=bool(container_grant.get("active")),
+                     ready=bool(container_grant.get("active")), blocked=container_error or "no_container_grant",
+                     next_step="containers.request-profile (owner passkey)",
+                     operations=("containers.engine-status", "containers.request-profile", "containers.profile",
+                                 "containers.operate")))
+    adapter, adapter_error = get("adapter_profile")
+    adapter_grant = (adapter or {}).get("grant") or {}
+    rows.append(_row("command_adapters", "Owner-approved command adapters for unfamiliar programs and devices",
+                     installed=adapter is not None, authorized=bool(adapter_grant.get("active")),
+                     ready=bool(adapter_grant.get("active")), blocked=adapter_error or "no_adapter_grant",
+                     next_step="adapter.request-profile (owner passkey)",
+                     operations=("adapter.request-profile", "adapter.list", "adapter.run")))
+    flatpak, flatpak_error = get("flatpak_profile")
+    flatpak_grant = (flatpak or {}).get("grant") or {}
+    flatpak_tool = os.access("/usr/bin/flatpak", os.X_OK)
+    rows.append(_row("flatpak", "Per-user Flathub applications (install/update/uninstall)",
+                     installed=flatpak_tool, authorized=bool(flatpak_grant.get("active")),
+                     ready=flatpak_tool and bool(flatpak_grant.get("active")),
+                     blocked=flatpak_error or ("flatpak_not_installed" if not flatpak_tool else "no_flatpak_grant"),
+                     next_step=("software.install-routine packages=[\"flatpak\"] (within a software profile)" if not flatpak_tool
+                                else "flatpak.request-profile (owner passkey)"),
+                     operations=("flatpak.request-profile", "flatpak.profile", "flatpak.list", "flatpak.change")))
+    hardware, hardware_error = get("hardware_profile")
+    hardware_grant = (hardware or {}).get("grant") or {}
+    rows.append(_row("hardware_controls", "Volume/mute, Bluetooth power and paired connections, RGB colour, "
+                     "built-in brightness (bounded)", installed=hardware is not None,
+                     authorized=bool(hardware_grant.get("active")), ready=bool(hardware_grant.get("active")),
+                     blocked=hardware_error or "no_hardware_grant",
+                     next_step="hardware.request-profile (owner passkey)",
+                     operations=("hardware.request-profile", "hardware.profile", "hardware.set",
+                                 "hardware.inventory")))
+    desktop, desktop_error = get("desktop_profile")
+    desktop_grant = (desktop or {}).get("grant") or {}
+    rows.append(_row("desktop_applications", "Launch/close granted desktop applications in the unlocked session",
+                     installed=desktop is not None, authorized=bool(desktop_grant.get("active")),
+                     ready=bool(desktop_grant.get("active")),
+                     blocked=desktop_error or "no_desktop_app_grant",
+                     next_step="desktop.request-profile (owner passkey)",
+                     operations=("desktop.request-profile", "desktop.profile", "desktop.session-status",
+                                 "desktop.launch", "desktop.close", "software.discover-applications")))
+    system_profile, system_error = get("system_service_profile")
+    grant = (system_profile or {}).get("grant") or {}
+    rows.append(_row("system_service_changes", "Start/stop/restart/reload/enable/disable granted system services",
+                     installed=system_profile is not None, authorized=bool(grant.get("active")),
+                     ready=bool(grant.get("active")),
+                     blocked=system_error or ("system_service_profile_suspended" if (system_profile or {}).get(
+                         "suspended") else "no_system_service_grant"),
+                     next_step="services.request-system-profile (owner passkey)",
+                     operations=("services.request-system-profile", "services.system-profile",
+                                 "services.system-change", "services.discover-system", "services.system-status")))
+    power, power_error = get("power")
+    pending = (power or {}).get("stynpilot")
+    rows.append(_row("power_changes", "Planned restart or shutdown of this computer (owner passkey, fenced)",
+                     installed=power is not None, authorized=None, ready=power is not None and pending is None,
+                     blocked=power_error or ("power_change_pending" if pending else None),
+                     next_step="power.status" if pending else "installer service (sudo systemctl status stynpilot-installer)",
+                     operations=("power.request-change", "power.status", "power.cancel")))
     rows.append(_row("files_and_git", "Authorized workspace files and Git", installed=enabled,
                      authorized=bool(workspaces), ready=bool(workspaces),
                      blocked="no_workspace_authorized", next_step="commander_request_workspace_authorization (owner passkey)",

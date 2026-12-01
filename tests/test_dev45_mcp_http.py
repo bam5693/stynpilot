@@ -132,7 +132,7 @@ class StreamableHTTPTests(unittest.TestCase):
         self.assertTrue(ready["ok"], ready)
         rows = {row["capability"]: row for row in ready["result"]["capabilities"]}
         self.assertTrue(rows["runner"]["ready"])
-        self.assertFalse(rows["containers"]["supported"])
+        self.assertFalse(rows["containers"]["ready"])
 
         self.broker.inference_claim = {"kind": "inference", "job_id": "c" * 32}
         self.broker.idle_refusal = "inference_quiescence_unverified"

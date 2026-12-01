@@ -14,6 +14,8 @@ REAL in a root sandbox, and is never used on the owner's machine.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+from functools import wraps
 import json
 import os
 import pwd
@@ -29,7 +31,7 @@ import threading
 import time
 from pathlib import Path
 
-from .. import managed_activity, redact, repo_git, runner, safefs, vault
+from .. import managed_activity, redact, repo_git, resource_gate, runner, runner_capacity, safefs, vault
 from . import apt
 from ..projects_helper import block_devices
 from .helper import MEASURE_TIMEOUT, SLACK, STOP_WAIT, HelperError, LocalHelper, SystemdHelper, checkout_unit
@@ -144,6 +146,18 @@ def _kill_group(proc):
         pass
 
 
+def _fenced(method):
+    """Serialize short admission and checkout-changing broker operations with owner edits."""
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        try:
+            with self.edit_fence():
+                return method(self, *args, **kwargs)
+        except managed_activity.ActivityError as error:
+            raise JobError(error.code) from None
+    return call
+
+
 class JobRunner:
     def __init__(self, state_dir, *, owner_uid, home, backend=None, run=apt.real_run, run_user=runner.RUN_USER, clock=time.time,
                  max_running=2, extra_deny=(), projects_dir=None, disk_start_free=6 << 30, disk_kill_free=4 << 30, disk_growth=4 << 30,
@@ -158,10 +172,12 @@ class JobRunner:
         self.version, self.gate, self.selftest_root, self.python = str(version), bool(gate), str(selftest_root), python
         (self.dir / "jobs").mkdir(parents=True, exist_ok=True, mode=0o700)
         self.owner_uid, self.home, self.run_user = owner_uid, os.path.abspath(home), run_user
-        # Two sandbox accounts: jobs that run at the same time never share a uid, so one cannot read another's files, processes
-        # (/proc/<pid>/root) or memory. The pool size is also the cap on concurrent jobs.
-        self.pool = [run_user, run_user + "-2"]
+        # Separate, bounded identities. Capacity is a ceiling, not permission
+        # to oversubscribe the host; resource admission is checked per job.
+        self.pool = runner_capacity.pool_names(run_user, max(2, int(max_running)))
         self.max_running = min(int(max_running), len(self.pool))
+        self._resource_admission = max_running > 2 and bool(
+            getattr(backend or SystemdBackend(), "enforces_limits", False))
         self._user_of, self._info = {}, {}
         owner = pwd.getpwuid(owner_uid)
         self.owner_name = owner.pw_name
@@ -170,10 +186,15 @@ class JobRunner:
         self.backend, self.runcmd, self.clock = backend or SystemdBackend(), run, clock
         self.extra_deny = tuple(str(p) for p in extra_deny) + (str(self.dir),)
         self._lock = threading.Lock()
-        self.disk_start_free, self.disk_kill_free, self.disk_growth, self.disk_poll = int(disk_start_free), int(disk_kill_free), int(disk_growth), float(disk_poll)
+        self.disk_growth, self.disk_poll = int(disk_growth), float(disk_poll)
         self.inode_start, self.inode_kill, self.inode_growth, self.measure_timeout = inode_start, inode_kill, inode_growth, float(measure_timeout)
+        if disk_start_free is None and disk_kill_free is None:
+            self.disk_start_free, self.disk_kill_free = runner_capacity.disk_floors(self.worst_overshoot())
+        else:
+            self.disk_start_free, self.disk_kill_free = int(disk_start_free), int(disk_kill_free)
         if getattr(self.backend, "enforces_limits", False) and self.disk_kill_free < self.worst_overshoot():
             raise ValueError("disk_reserve_smaller_than_what_two_writers_can_add_before_they_are_stopped")   # production never starts so configured
+        self.edit_fence = nullcontext  # fixed production service replaces this with the root-owned fence
         self._ws_lock = threading.RLock()                 # enrol/unenrol/job start never interleave
         self._live = {}                                   # job id -> (thread, process)
         self._pids = {}                                   # job id -> process (group) id, kept until confirmed stopped
@@ -189,6 +210,11 @@ class JobRunner:
         if "quiesced" not in {r[1] for r in self._db.execute("pragma table_info(jobs)")}:
             # Dev43 review: 1 = proven stopped (unit inactive, cgroup empty). Recorded durably; never assumed from time.
             self._db.execute("alter table jobs add column quiesced integer")
+        columns = {r[1] for r in self._db.execute("pragma table_info(jobs)")}
+        if "run_user" not in columns:
+            self._db.execute("alter table jobs add column run_user text")
+        if "repair_id" not in columns:
+            self._db.execute("alter table jobs add column repair_id text")
         self._workspace_policy = self.dir / "deckplay-workspace-authority.json"
         # Older releases read this table. Keep it empty even if a legacy
         # runner database was carried forward. A new grant needs a passkey.
@@ -198,6 +224,8 @@ class JobRunner:
     def ensure_user(self):
         """Create (once) and verify every sandbox account; returns the primary account's (uid, gid)."""
         primary = None
+        seen_uids, seen_gids = set(), set()
+        owner_gid = pwd.getpwuid(self.owner_uid).pw_gid
         for name in self.pool:
             try:
                 pw = pwd.getpwnam(name)
@@ -208,6 +236,11 @@ class JobRunner:
                 pw = pwd.getpwnam(name)
             if pw.pw_uid in (0, self.owner_uid) or pw.pw_shell not in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/nologin"):
                 raise JobError("runner_user_is_not_locked_down")
+            if (pw.pw_uid in seen_uids or pw.pw_gid in seen_gids
+                    or pw.pw_gid in (0, owner_gid)):
+                raise JobError("runner_identity_not_unique")
+            seen_uids.add(pw.pw_uid)
+            seen_gids.add(pw.pw_gid)
             primary = primary or (pw.pw_uid, pw.pw_gid)
         return primary
 
@@ -246,6 +279,21 @@ class JobRunner:
             raise JobError("workspace_must_be_a_folder_directly_inside_the_projects_folder")
         return self._ask("check", name=os.path.basename(path))["path"]
 
+    def python_lock(self, path):
+        import base64
+        import hashlib
+        from .. import python_lock
+        real = self._workspace_ok(path)
+        answer = self._ask("python_lock", 20, name=os.path.basename(real))
+        try:
+            raw = base64.b64decode(answer.get("data", ""), validate=True)
+            if hashlib.sha256(raw).hexdigest() != answer.get("sha256"):
+                raise ValueError
+            python_lock.parse(raw)
+        except (ValueError, TypeError, python_lock.LockRefused):
+            raise JobError("python_lock_snapshot_invalid") from None
+        return raw
+
     def dependency_files(self, path):
         """Dev43: the workspace's npm manifest/lock as owner-read byte snapshots (root never opens workspace paths)."""
         import base64
@@ -276,6 +324,7 @@ class JobRunner:
             raise JobError("claimed_paths_invalid")
         return [os.path.join(real, n) for n in sorted(names)]
 
+    @_fenced
     def enroll(self, path):
         """The workspace folder is created (if missing), checked and given its access by the OWNER-side helper in one step; this
         root-side code never looks at the home folder."""
@@ -305,8 +354,10 @@ class JobRunner:
                 self._db.execute("insert into workspaces values(?,?,?)", (path, int(self.clock()), done["skipped"]))
         return {"workspace": path, "entries": done["entries"], "skipped": done["skipped"]}
 
+    @_fenced
     def unenroll(self, path):
         with self._ws_lock:
+            self._exclusion(path, "unenroll", {})
             with self._lock:
                 if self._db.execute("select 1 from jobs j where j.workspace=? and j.state='running'", (path,)).fetchone():
                     raise JobError("a_job_is_running_in_this_workspace")
@@ -350,26 +401,31 @@ class JobRunner:
         except (OSError, vault.VaultError):
             raise JobError("workspace_authority_untrusted") from None
 
+    @_fenced
     def set_workspace_clients(self, path, clients, revision):
         """Write current authority independently of recoverable runner records."""
         if os.path.basename(path) != repo_git.DECKPLAY_WORKSPACE or not self._valid_workspace_clients(clients):
             raise JobError("workspace_access_invalid")
-        with self._ws_lock, self._lock:
-            if revision != self.workspace_authority()["revision"]:
-                raise JobError("workspace_access_changed")
-            if not self._db.execute("select 1 from workspaces where path=?", (path,)).fetchone():
-                raise JobError("workspace_not_enrolled")
-            if self._db.execute("select 1 from jobs where workspace=? and state='running'", (path,)).fetchone():
-                raise JobError("workspace_git_busy")
-            self._save_workspace_authority(clients)
+        with self._ws_lock:
+            self._exclusion(path, "workspace-access", {})
+            with self._lock:
+                if revision != self.workspace_authority()["revision"]:
+                    raise JobError("workspace_access_changed")
+                if not self._db.execute("select 1 from workspaces where path=?", (path,)).fetchone():
+                    raise JobError("workspace_not_enrolled")
+                if self._db.execute("select 1 from jobs where workspace=? and state='running'", (path,)).fetchone():
+                    raise JobError("workspace_git_busy")
+                self._save_workspace_authority(clients)
 
     def workspace_allowed(self, path, client):
         return os.path.basename(path) != repo_git.DECKPLAY_WORKSPACE or client in (self.workspace_authority()["clients"] or [])
 
+    @_fenced
     def import_checkout(self, workspace, commit, digest, bundle):
         self.require_ready()
         real = self._workspace_ok(workspace)
         with self._ws_lock:
+            self._exclusion(real, "checkout-operation", {})
             with self._lock:
                 if not self._db.execute("select 1 from workspaces where path=?", (real,)).fetchone():
                     raise JobError("workspace_not_enrolled")
@@ -385,6 +441,7 @@ class JobRunner:
             except HelperError as error:
                 raise JobError(error.code) from None
 
+    @_fenced
     def deckplay_snapshot(self, workspace, client, archive_id, ref, commit, plan_sha256=None):
         """Owner-side review or approved materialization under workspace exclusion."""
         self.require_ready()
@@ -392,6 +449,7 @@ class JobRunner:
         if os.path.basename(real) != repo_git.DECKPLAY_WORKSPACE:
             raise JobError("git_workspace_not_bound")
         with self._ws_lock:
+            self._exclusion(real, "checkout-operation", {})
             with self._lock:
                 if not self._db.execute("select 1 from workspaces where path=?", (real,)).fetchone():
                     raise JobError("workspace_not_enrolled")
@@ -409,6 +467,7 @@ class JobRunner:
             except HelperError as error:
                 raise JobError(error.code) from None
 
+    @_fenced
     def deckplay_publication(self, workspace, client, plan, plan_sha256, snapshot_commit, branch, work_commit, work_tree,
                              expected_remote, work_bundle):
         """Owner-uid helper, no network, under workspace exclusion: the reviewed publication bundle on original ancestry."""
@@ -421,6 +480,7 @@ class JobRunner:
                    "plan_sha256": plan_sha256, "snapshot_commit": snapshot_commit, "branch": branch,
                    "work_commit": work_commit, "work_tree": work_tree, "expected_remote": expected_remote}
         with self._ws_lock:
+            self._exclusion(real, "publication", {})
             with self._lock:
                 if self._db.execute("select 1 from jobs where workspace=? and state='running'", (real,)).fetchone():
                     raise JobError("workspace_git_busy")
@@ -474,10 +534,12 @@ class JobRunner:
         job = self._start(real, repo_git.FETCH, argv, limits, 90, input_data=bundle)
         return {"job_id": job["job_id"], "verified_ref": repo_git.VERIFIED_REF_PREFIX + commit}
 
+    @_fenced
     def export_push(self, workspace, branch, commit):
         self.require_ready()
         real = self._workspace_ok(workspace)
         with self._ws_lock:
+            self._exclusion(real, "export", {})
             with self._lock:
                 if not self._db.execute("select 1 from workspaces where path=?", (real,)).fetchone():
                     raise JobError("workspace_not_enrolled")
@@ -558,6 +620,19 @@ class JobRunner:
                 limits["browser"] = tools.verified_browser()            # every file re-hashed now, bound read-only
             except tools.ToolError as error:
                 raise JobError(error.code) from None
+        if recipe.python_cache:
+            from . import python_fetch
+            from .. import python_lock
+            if not getattr(self.backend, "enforces_limits", False):
+                raise JobError("python_cache_needs_the_systemd_sandbox")
+            raw = self.python_lock(real)
+            try:
+                plan = python_fetch.checked_plan(os.path.basename(real), raw)
+            except python_lock.LockRefused as error:
+                raise JobError(error.code) from None
+            if plan is None:
+                raise JobError("python_plan_missing_for_exact_lock")
+            limits["python_cache"] = str(plan)
         if recipe.npm_cache:
             # Admission: re-snapshot the files NOW and bind only the plan published for exactly these bytes.
             from . import npm_plans
@@ -618,7 +693,7 @@ class JobRunner:
     def stopped(self, job_id):
         if job_id in self._confirmed:
             return True
-        row = self._db.execute("select quiesced from jobs where id=?", (job_id,)).fetchone()
+        row = self._db.execute("select quiesced,repair_id from jobs where id=?", (job_id,)).fetchone()
         if row is not None and row["quiesced"] == 1:
             self._confirmed.add(job_id)
             return True
@@ -628,6 +703,9 @@ class JobRunner:
             pid = self._pids.get(job_id)
         try:
             done = self.backend.stopped(job_id, pid)
+            if done is True and row is not None and row["repair_id"] is not None:
+                # A second unit can still be repairing ACLs in this checkout.
+                done = self.backend.stopped(row["repair_id"], None)
         except Exception:                                 # noqa: BLE001 - doubt is "not stopped"
             done = False
         if done is True:
@@ -636,23 +714,63 @@ class JobRunner:
             self._pids.pop(job_id, None)
         return done is True
 
+    def _reap_finished_slots(self):
+        """Do not reuse an identity until the old job AND its repair have stopped.
+
+        The installer can restart while a systemd unit survives. Legacy rows
+        without a known runner identity conservatively hold all slots until
+        proven stopped. Live jobs already have their resource reservations.
+        """
+        rows = self._db.execute(
+            "select id,run_user from jobs where quiesced is not 1").fetchall()
+        for row in rows:
+            with self._lock:
+                if row["id"] in self._live:
+                    continue
+            if not self.stopped(row["id"]):
+                raise JobError("runner_previous_job_stop_unverified")
+            with self._lock:
+                self._user_of.pop(row["id"], None)
+                self._info.pop(row["id"], None)
+
+    def check_edit_idle(self, path):
+        """Called while the owner holds the same cross-process admission fence."""
+        with self._ws_lock:
+            if not self._db.execute("select 1 from workspaces where path=?", (path,)).fetchone():
+                raise JobError("workspace_not_enrolled")
+            if os.path.basename(path) == repo_git.DECKPLAY_WORKSPACE:
+                claim = managed_activity.current(self.dir)
+                if claim and claim["kind"] == "deckplay_checkout":
+                    raise JobError("deckplay_checkout_in_progress")
+            self._exclusion(path, "owner-edit", {"writes": True})
+            return {"idle": True}
+
     def _exclusion(self, real, label, limits):
         exclusive = label in self.EXCLUSIVE or bool(limits.get("writable"))
         # Every job of this workspace not yet PROVEN stopped, however old (no time-based release, Dev43 review).
         rows = self._db.execute("select id, recipe from jobs where workspace=? and quiesced is not 1",
                                 (real,)).fetchall()
         for row in rows:
-            if row["id"] in self._confirmed:
+            if row["id"] in self._confirmed or self.stopped(row["id"]):
                 continue
-            if exclusive or (row["recipe"] in self.EXCLUSIVE and limits.get("writes", True)):
-                if not self.stopped(row["id"]):
-                    raise JobError("workspace_busy_for_delegated_coding" if exclusive
-                                   else "workspace_busy_with_delegated_coding")
+            if exclusive:
+                raise JobError("workspace_busy_for_delegated_coding")
+            if row["recipe"] in self.EXCLUSIVE:
+                raise JobError("workspace_busy_with_delegated_coding")
+            # Even a read-only recipe performs the admission ACL sweep. It
+            # must not touch a checkout used by a live or unproven job.
+            # Parallel jobs belong in independently enrolled checkouts.
+            raise JobError("workspace_busy_with_job")
 
+    @_fenced
     def _start(self, real, label, argv, limits, seconds, need_enrolled=True, masked=None, run_user=None, input_data=None,
                job_id=None):
-        self.ensure_user()
         with self._ws_lock:
+            if isinstance(self.backend, SystemdBackend):
+                self._reap_finished_slots()
+            self.ensure_user()
+            if need_enrolled:
+                self.require_ready()
             if need_enrolled and os.path.basename(real) == repo_git.DECKPLAY_WORKSPACE:
                 claim = managed_activity.current(self.dir)
                 if claim and claim["kind"] == "deckplay_checkout":
@@ -691,14 +809,27 @@ class JobRunner:
                     raise JobError("job_id_in_use")
                 if len(self._live) >= self.max_running:
                     raise JobError("too_many_jobs_running")
+                if need_enrolled and self._resource_admission:
+                    facts = resource_gate.snapshot()
+                    reason = runner_capacity.admission(
+                        facts, [info.get("memory_mb", 0) for info in self._info.values()],
+                        limits["memory_mb"], slots=self.max_running)
+                    if reason:
+                        raise JobError(reason)
+                    quota = runner_capacity.cpu_quota(
+                        facts, [info.get("cpu_quota", 200) for info in self._info.values()], label)
+                    if quota is None:
+                        raise JobError("host_cpu_busy")
+                    limits = dict(limits, cpu_quota=quota)
                 busy = set(self._user_of.values())
                 user = run_user if run_user is not None else next((u for u in self.pool if u not in busy), None)
                 if user is None or user in busy:
                     raise JobError("too_many_jobs_running")
-                self._db.execute("insert into jobs(id,workspace,recipe,argv,state,created) values(?,?,?,?,?,?)",
-                                 (job_id, real, label, json.dumps(argv), "running", int(self.clock())))
+                self._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,run_user) values(?,?,?,?,?,?,?)",
+                                 (job_id, real, label, json.dumps(argv), "running", int(self.clock()), user))
                 self._user_of[job_id] = user
-                self._info[job_id] = {"base": base, "masked": masked}
+                self._info[job_id] = {"base": base, "masked": masked, "memory_mb": limits["memory_mb"],
+                                      "cpu_quota": limits.get("cpu_quota", 200)}
                 try:
                     kwargs = {"masked": masked, "io_devices": base["devices"]}
                     if input_data is None:
@@ -772,6 +903,39 @@ class JobRunner:
             state = self.selftest_state()
             if state.get("ok") is not True or state.get("version") != self.version:
                 raise JobError("sandbox_self_test_required")
+            if len(self.pool) > 2:
+                try:
+                    identities = [list(self.ids(name)) for name in self.pool]
+                except KeyError:
+                    raise JobError("sandbox_self_test_required") from None
+                if not runner_capacity.verified_pool(state, self.pool, identities):
+                    raise JobError("sandbox_self_test_required")
+
+    def capacity_status(self):
+        """Aggregate machine capacity only; never reveal another client's jobs or paths."""
+        with self._lock:
+            memory = [info.get("memory_mb", 0) for info in self._info.values()]
+            facts = resource_gate.snapshot()
+            reason = runner_capacity.admission(facts, memory, 2048, slots=self.max_running)
+            return {"max_slots": self.max_running, "active_slots": len(memory),
+                    "cpu_quota_percent_per_job": 200,
+                    "adaptive_cpu_quota_percent_max": 400 if self._resource_admission else 200,
+                    "reserved_cpu_quota_percent": sum(info.get("cpu_quota", 200) for info in self._info.values()),
+                    "logical_cpus": facts.get("cpus"),
+                    "available_memory_mb": (facts["available_bytes"] // (1 << 20)
+                                            if "available_bytes" in facts else None),
+                    "reserved_job_memory_mb": sum(memory),
+                    "disk_start_free_bytes": self.disk_start_free,
+                    "disk_kill_free_bytes": self.disk_kill_free,
+                    "resource_admission": self._resource_admission,
+                    "next_standard_job_blocker": reason}
+
+    def gate_open(self):
+        try:
+            self.require_ready()
+            return True
+        except JobError:
+            return False
 
     def selftest(self):
         from .selftest import run_selftest
@@ -820,7 +984,9 @@ class JobRunner:
                 if len(chunk) > max(room, 0):
                     truncated = 1                               # keep draining so the process never blocks on a full pipe
             code = proc.wait()
-            self._repair(job_id, local)
+            # Do not launch repair in parallel with a possibly surviving job.
+            if not isinstance(self.backend, SystemdBackend) or self.backend.stopped(job_id, proc.pid):
+                self._repair(job_id, local)
         finally:
             timer.cancel()
             stop_watch.set()
@@ -849,7 +1015,10 @@ class JobRunner:
         code = ("import sys; sys.path.insert(0, %r); from stynpilot import acl_repair; acl_repair.main()" % LIB)
         argv = [self.python, "-I", "-c", code, json.dumps({"owner": self.owner_name, "users": list(self.pool)})]
         try:
-            proc = self.backend.start(secrets.token_hex(16), argv, row["workspace"],
+            repair_id = secrets.token_hex(16)
+            if isinstance(self.backend, SystemdBackend):
+                self._db.execute("update jobs set repair_id=? where id=?", (repair_id, job_id))
+            proc = self.backend.start(repair_id, argv, row["workspace"],
                                       {"seconds": 60, "memory_mb": 128, "tasks": 16, "writes": True}, user, masked=info["masked"],
                                       io_devices=info["base"]["devices"])
             proc.stdout.read()
@@ -896,7 +1065,7 @@ class JobRunner:
             raw = path.read_bytes()[:MAX_OUT]
         except OSError:
             raw = b""
-        clean, found = redact.redact(raw.decode("utf-8", "replace"))          # the WHOLE text is cleaned before any slicing
+        clean, found = redact.redact(raw.decode("utf-8", "replace"), job_paths=True)          # the WHOLE text is cleaned before any slicing
         window = clean[offset:offset + limit]
         return {"text": window, "offset": offset, "next_offset": offset + len(window), "total": len(clean),
                 "redactions": found, "note": safefs.UNTRUSTED}

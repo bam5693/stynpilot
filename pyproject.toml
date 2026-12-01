@@ -20,4 +20,8 @@ server = ["mcp>=1.26,<2", "PyJWT[crypto]>=2.10"]
 where = ["src"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+# Source first; the installed, root-owned package ships the pinned MCP SDK here.
+# A missing directory on ordinary development hosts is harmless.
+pythonpath = ["src", "/usr/lib/stynpilot/vendor"]
+# Report every skipped test reason in regression evidence.
+addopts = "-rs"

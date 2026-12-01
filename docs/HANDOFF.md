@@ -68,6 +68,180 @@ Full suite (same workspace, as root): candidate 1408 passed, 47 failed, 92 skipp
 Next: ChatGPT independent review of the exact SHA; Ryzen authority build and full suite; live `browser.test` with
 DeckPlay's config in the installed sandbox (mobile + desktop), and the self-test's new check on the Ryzen.
 
+<!-- Dev49 merge: the reconstructed Dev46 (M1-M15) handoff follows; both kept. -->
+
+## Dev46 general-purpose control and AI workforce (Claude branch `claude/dev46`, base Dev45 candidate `ac1ec08`)
+
+### M1 — planned restart/shutdown with a durable admission fence (review R2)
+- `power.request-change` (YELLOW, passkey): quiet check (no managed activity, restore, owner attention, other change,
+  running job or npm fetch) and the root-held `power-fence.json` write happen in the SAME exclusive approving admission.
+- While the fence exists the broker admits only an explicit allowlist of reads, cancels and finishes
+  (`broker/power.FENCED_OPS/FENCED_CALLS`); everything else, including new approvals and unknown future calls, gets
+  `power_change_pending`. An unreadable record fences too and never powers anything off.
+- StyNpilot keeps the countdown itself (no `shutdown +N`). At the due time the broker reconciler takes exclusive
+  admission, re-checks quiet and only then runs `systemctl reboot|poweroff`; busy or missed (>120 s late) means the
+  change is abandoned and the computer stays on. Previous-boot records settle as `completed` /
+  `superseded_by_other_restart`; an `executing` record that never restarted settles `failed_to_start` after 5 min.
+- `power.cancel` (GREEN) removes only StyNpilot's own record, optionally only for an exact `request_id`; systemd's
+  schedule (owner-made elsewhere) is read by `power.status`, never changed. History keeps the last 20 outcomes.
+- Not fenced: owner-service-only edits inside authorized workspaces (no broker call); Wake-on-LAN/firmware power.
+
+### M2 — workforce scheduling, prerequisites and resource-aware dispatch
+- Board tasks take `not_before` (Unix time, at most 30 days ahead) and `after_task_id` (same project). A task is
+  claimed only after its time and after its prerequisite finished `done`; a prerequisite that fails, is withdrawn or
+  is blocked cancels everything waiting on it (`prerequisite_not_done`). Old boards gain the columns in place.
+  This makes multistep pipelines across assistants (implement → test → review → document) durable and ordered,
+  with the existing leases, claims, retries, per-identity caps and audit events as the job/event history.
+- The local OpenCode dispatcher now waits, without spending a retry, while a planned restart is pending, delegated
+  automation is paused, or the host is short of resources (`resource_gate`: MemAvailable ≥ 3 GiB, 1-min load ≤
+  1.5 × CPUs, memory PSI avg10 ≤ 20 %; unreadable figures mean "not now").
+
+### M3 — system (root) service lifecycle adapter
+- `services.request-system-profile` (YELLOW, passkey): one assistant, ≤12 exact existing system services, chosen
+  operations from start/stop/restart/reload/enable/disable, ≤30 days. Each unit is pinned by a digest of its loaded
+  definition (fragment path under /usr/lib|/lib|/etc systemd dirs, drop-ins, unit text, Exec lines, user, type);
+  transient/generated units and `PROTECTED` prefixes (remote access, networking/VPN incl. Tailscale, sign-in/display,
+  security, updates/packages, firmware, storage, power targets, StyNpilot, Ollama) are never delegable.
+- `services.system-change` (GREEN within the grant): installer runs fixed `systemctl --system --job-mode=fail <op>`
+  (enable/disable without --now) under exclusive admission, the state operation lock, no other change and a
+  `service_change` managed-activity claim; checks client authority, grant, digest, pause and automation; verifies
+  the outcome; records it. `services.system-profile` shows grant and last 20 outcomes. Revoke/suspend/resume.
+- Fenced by a pending planned restart. Readiness row `system_service_changes` now reports grant state.
+
+### M4 — desktop application launch/close (owner session) and a reusable scoped-grant book
+- `broker/scoped_grants.GrantBook`: shared root-held bookkeeping for "one assistant, exact targets pinned by digest,
+  chosen operations, ≤30 days, bound to the assistant's authority": check/apply/status/admit/record, suspend/resume/
+  revoke, last-20 history. Desktop applications are its first adapter; later adapters reuse it.
+- `desktop.request-profile` (YELLOW, passkey): exact application ids from `software.discover-applications`; the
+  installer itself digests each .desktop entry the owner session would use (XDG precedence, export-tree links only).
+  Terminal and hidden entries are refused.
+- `desktop.launch` (GREEN within grant): owner session must be graphical, local, active and NOT locked (loginctl
+  LockedHint; unknown = locked). Installer admits (authority, digest, pause, automation) and the owner service runs
+  `gio launch <entry>` in its own transient user unit `stynpilot-app-<id>-<hex>.service` with `ExitType=cgroup`;
+  the reply says whether the app stayed tracked. `desktop.close` stops only such a unit for that app id; an app that
+  moved out (D-Bus activation, Flatpak/Snap scope) is reported `not_running_or_moved`, never hunted down.
+  `desktop.session-status` (GREEN read) shows lock/active state and StyNpilot-launched apps. Outcomes are recorded.
+- Residual: the owner service launches the path it located; a same-UID process could swap a per-user entry between
+  the installer's digest and the launch. Screen capture and input (GUI interaction) remain not delegated.
+
+### M5 — bounded hardware controls
+- `hardware.request-profile` (YELLOW, passkey) grants chosen controls via the shared grant book; `hardware.set`
+  (GREEN within grant) validates the range BEFORE any command: `audio.volume` 0–100 % + mute (`wpctl`, owner
+  session), `bluetooth.power`, `bluetooth.connect` for already-paired addresses only (`bluetoothctl`), `rgb.color`
+  static #RRGGBB on all devices (`openrgb` CLI if installed), `display.brightness` 10–100 % of the built-in backlight
+  written by the installer (never 0). Outcomes recorded.
+- Not delegated: fan/pump curves (overheating risk without closed-loop supervision), new Bluetooth pairing,
+  external-monitor DDC, Wake-on-LAN/firmware power.
+
+### M6 — per-user Flathub applications
+- `flatpak.request-profile` (YELLOW, passkey): exact Flathub app ids and install/update/uninstall, via the shared
+  grant book (fixed-meaning digest per id). `flatpak.change` (GREEN within grant) runs as the OWNER only
+  (`flatpak --user`, never root), adds the `flathub` remote per-user from its fixed URL when missing, runs the
+  operation in a transient user unit with RuntimeMaxSec=1800, verifies the installed state, and returns the app's
+  declared sandbox permissions. Uninstall keeps app data. `flatpak.list` (GREEN read) lists user apps.
+- Readiness row `flatpak` reports tool presence and grant state. If flatpak itself is missing it is installed through
+  the existing signed Ubuntu software profile path.
+
+### M7 — one phone approval for several grants
+- Every scoped grant action (user/system services, desktop, hardware, Flatpak, containers, VMs, adapters, WoL,
+  fans, screen, toolchains) is an allowed step of the existing Dev39 batch: `approvals.request-batch` groups the
+  assistant's pending grant requests; each step is re-validated before and after approval exactly as if filed alone;
+  only a passkey approves; the consolidated page shows every step's own summary.
+
+### M8 — reusable command adapters (unfamiliar programs and devices)
+- `adapter.request-profile` (YELLOW): declarative definitions — absolute program in a system directory (never a
+  shell, interpreter, package manager or other command runner), literal args or whole-argument `{slot}` /
+  `prefix{slot}` with typed params (regex / int range / enum), timeout ≤600 s, scope owner or root (root: root-owned,
+  non-writable program in /usr/bin|/usr/sbin|/bin|/sbin). The grant pins SHA-256 of the canonical definition plus the
+  program file, so a changed definition or updated binary needs a new approval. `adapter.run` (GREEN): no shell;
+  owner scope in a bounded user unit, root scope from the installer; output bounded and secret-redacted; audited.
+
+### M9 — Docker/Compose projects
+- `containers.request-profile` pins `<workspace>:<compose file>` by SHA-256 of the compose file and `.env` (installer
+  reads them in an ENROLLED workspace only). Before up/restart/pull/build the resolved config is refused when
+  privileged, cap_add, devices, host network/pid/ipc/uts/userns, unconfined security_opt, cgroup_parent, bind sources
+  outside the project, or any engine socket mount. Engine: rootless Docker/Podman socket preferred, system socket only
+  if the owner already reaches it. Verified LIVE in the workspace with Docker 29.9.3 + Compose: up/status/down of a
+  project, and a privileged `/etc` bind refused before anything ran.
+
+### M10 — libvirt session VMs
+- `vm.list`, `vm.request-profile`, `vm.operate` (start/shutdown/reboot/force-off/snapshot/revert/status) on
+  `qemu:///session` as the owner; start/revert refused for hostdev/raw qemu args, host block devices, disks outside
+  home or /var/lib/libvirt/images, consoles beyond loopback. The fixed system lab is unchanged.
+
+### M11 — Wake-on-LAN and supervised fans/pumps
+- `wol.operate`: magic packet to a granted MAC (owner service); `nic:<card>` enable/disable/status via fixed `ethtool`
+  from the installer, verified. Firmware/BIOS power settings stay not delegated.
+- `fan.set` (granted `hwmonN/pwmM`): temporary (≤1 h), floor 35 % (70 % for pump/AIO/cool labels), originals recorded
+  root-side BEFORE writing; broker supervisor every 2 s restores firmware control on expiry, any sensor ≥80 °C or
+  within 5 °C of its max/crit, a 0-RPM fan, any read error; restored at installer start. `fan.restore` GREEN.
+
+### M12 — screen viewing and keyboard/mouse
+- Grant (`screen.request-profile` view/input) + a visible, ≤30-minute control session (`screen.start-session`,
+  desktop notification naming the assistant and end time; one assistant at a time; lock or session switch ends it)
+  + per-call unlocked/active check and installer admission. Capture via the desktop's own tool (gnome-screenshot,
+  spectacle, grim, import); `stynpilot_screen_view` returns an MCP image. Input via a short-lived uinput virtual
+  device from the installer (absolute pointer, clicks, scroll, ASCII text, key combos; never VT switch, SysRq,
+  Ctrl+Alt+Del/Backspace). Not verifiable in the cloud workspace (no /dev/uinput, no desktop) — needs Ryzen live test.
+
+### M13 — language toolchains and dependencies
+- `toolchain.detect` (ecosystems, installed toolchains with versions, Ubuntu packages to install via the software
+  profile); `toolchain.fetch` within a grant: `npm ci --ignore-scripts`, Python venv + `pip --require-hashes
+  --only-binary=:all:` or `uv sync --frozen --no-build`, `cargo fetch --locked`, `go mod download`, in a bounded
+  user unit. npm path verified LIVE (registry fetch into the project).
+
+### M14 — persistent automation, diagnostics, recovery
+- Board tasks take `repeat_every` (15 min–30 days): finishing queues the next run; withdrawing ends the series.
+- `system.doctor`: readiness problems with next steps, granted capabilities, disk space, failed system services,
+  power/fan/screen/local-AI state. `system.recover`: only returning things to normal (fans to firmware, ending a
+  screen session when locked, local-AI settlement/runtime restart).
+
+### M15 — install anything: safe ones GREEN, risky ones explained, the owner decides
+Owner request: "if it's safe yall do it with green, if it has risk yellow approval, explain what's risky, suggest an
+alternative and I make the decision". Replaces the flat "not on a list" refusal for software from outside Ubuntu/Flathub.
+* `software.assess` (GREEN, installs nothing): downloads an https link into `~/.local/state/stynpilot/downloads/<sha256>/`
+  (public addresses only, pinned, ≤2 GiB, checked redirects), identifies it by content (.deb, AppImage, Linux program,
+  tar/zip, install script; rpm/unknown refused as unsupported formats) and inspects it: .deb control fields, maintainer
+  scripts, setuid files, added apt sources, services, cron (via `dpkg-deb -f/-I/-c`, nothing unpacked); archive entries,
+  unsafe paths, setuid; 13 script warning signs (sudo, curl|sh, rm -rf, /etc changes, new sources, services, kernel/boot,
+  users/sudoers, firewall, obfuscation, embedded payload, mentions StyNpilot). ClamAV scan when installed. Also Snap
+  (strict/classic), PPA + packages, pipx / npm -g (into ~/.local) / cargo. Returns tier, plain-English risks, what can be
+  undone, safer alternatives (apt-cache / flatpak / snap search) and one suggestion.
+* Tiers: `green` = strictly confined Snap (installed without `--classic/--devmode`, so snapd itself guarantees the
+  sandbox); `yellow` = everything else; `blocked` = the single hard no: anything named for, replacing/conflicting with, or
+  writing into StyNpilot's own package, files, units or policy.
+* `software.request-install-any` (YELLOW, client-scoped, passkey): payload carries source, exact sha256/file name/type,
+  deb package name, scope, the risk lines, undo text and alternatives. `proof.foreign_summary` renders them on the phone
+  page ("RISKS / UNDO / SAFER ALTERNATIVES FOUND / You decide"). Deliberately NOT batchable (same reason as generic
+  packages: each risky install gets its own full page).
+* Installer execution (`Executor._foreign_install`): copies the owner's staged file (O_NOFOLLOW, regular file, ≤2 GiB)
+  into root-held `<state>/foreign/`, re-checks sha256 and type, re-inspects a .deb (package name must match, StyNpilot
+  protection re-applied), then runs fixed commands only: `apt-get install <rootcopy>` / `snap install [--classic]` /
+  `add-apt-repository` + `apt-get install` (PPA removed again if the install fails). User-scope items run as the owner via
+  `systemd-run --uid --wait --pipe` with bytes streamed on stdin from the root copy: AppImage → `~/Applications` +
+  desktop entry, program → `~/.local/bin`, archive → `~/.local/opt/<name>` (GNU tar/unzip skip escaping paths), user
+  scripts, pipx/npm/cargo. A ROOT script runs in a transient unit with StyNpilot's directories read-only and without
+  CAP_SYS_ADMIN/CAP_SYS_PTRACE; the page says plainly that a root script cannot be undone or fully contained.
+  A changed file → `foreign_install_file_changed`, nothing runs. Root copy deleted afterwards.
+* Ledger `<state>/foreign-installs.json` (last 500): `software.installed-any` (GREEN, fenced-allowed read) and
+  `software.uninstall-any` (GREEN, confirmed authority) which runs only the installer-recorded undo commands.
+* `software.request-safe-installs` (YELLOW once, fixed grant book `safe_install`, target `strict-snaps`, batchable) then
+  `software.install-safe` (GREEN, admit+act+record at the installer; classic → `safe_install_needs_approval`).
+* Readiness rows `install_anything`, `safe_installs`. Power fence: `foreign_list`, `safe_install_profile` allowed reads.
+* Tests: `tests/test_foreign_software.py` (12) and the HTTP E2E
+  `test_install_anything_risk_explained_owner_decides_safe_ones_green_and_undo` (assess → request → page text → approve →
+  install of the exact root copy → list → undo; StyNpilot-touching .deb refused; swapped file refused at install time;
+  safe-installs grant → strict Snap GREEN, classic refused).
+* Ryzen live qualification still needed: a real .deb/AppImage/script download (this workspace has no direct internet or
+  apt sources), real `systemd-run --uid` user installs, snapd, pipx/npm/cargo, ClamAV if installed.
+
+### Dev46 end-to-end evidence
+- `tests/test_dev46_mcp_http.py`: official MCP client over Streamable HTTP → owner tools → BrokerClient → real
+  BrokerService/Executor on a Unix socket: the assistant files three YELLOW grants, groups them, one simulated phone
+  passkey approval applies all three, then GREEN `adapter.run` really executes (/usr/bin/echo), hardware and Flatpak
+  use the live authority binding, out-of-grant/out-of-range calls are refused, readiness flips to ready, a pending
+  planned restart fences use, and doctor/recover run against the real installer.
+
 ## Dev45 reliability and owner-authorized control (Claude branch `claude/dev45`, base `346f89f`)
 
 Candidate package version `0.1.0~dev45`. Local evidence (Claude cloud workspace, Python 3.13, non-root, not the release authority): full suite 1355 passed, 121 skipped, 581 subtests passed, 6 failed, identical to the unmodified Dev44 baseline in the same workspace (1319 passed, 6 failed: three `test_lab_guest` and three `test_npm_dependencies` loopback/fetch fixtures that also fail on clean `346f89f` there). Two local builds with `SOURCE_DATE_EPOCH=1764460800` were byte-identical (534556 bytes); the Dev45 tests also pass against the extracted package's `usr/lib/stynpilot/lib`. The Ryzen release authority must still build, run the full suite and inspect the exact commit.

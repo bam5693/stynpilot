@@ -265,6 +265,75 @@ class Workspace:
             os.close(parent)
         return {"path": "/".join(parts), "replacements": count if replace_all else 1, "bytes": len(updated)}
 
+    def edit_batch(self, edits):
+        """Preflight every exact edit; then perform individually atomic replacements.
+
+        Caller holds the workspace edit fence and board guard for the full
+        batch. No automatic rollback that could overwrite a newer owner edit.
+        On a write failure report confirmed changes and the remaining paths.
+        """
+        if type(edits) is not list or not 1 <= len(edits) <= 32:
+            raise WorkspaceError("batch_edit_count_invalid")
+        from contextlib import ExitStack
+        seen, prepared, budget = set(), [], 0
+        with ExitStack() as stack:
+            for item in edits:
+                if (type(item) is not dict
+                        or set(item) - {"path", "sha256", "old", "new", "replace_all"}
+                        or not {"path", "sha256", "old", "new"} <= set(item)
+                        or type(item["sha256"]) is not str
+                        or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
+                        or type(item["old"]) is not str or not item["old"]
+                        or type(item["new"]) is not str
+                        or type(item.get("replace_all", False)) is not bool):
+                    raise WorkspaceError("batch_edit_invalid")
+                parts = parts_of(item["path"])
+                if (not parts or item["path"] != "/".join(parts)
+                        or "review_inputs" in parts or item["path"] in seen):
+                    raise WorkspaceError("batch_edit_path_invalid")
+                seen.add(item["path"])
+                # No directory creation or file changes in preflight.
+                parent = self._dir(parts[:-1])
+                stack.callback(os.close, parent)
+                data, info = self._file_bytes(parent, parts[-1])
+                if hashlib.sha256(data).hexdigest() != item["sha256"]:
+                    raise WorkspaceError("batch_edit_stale_file")
+                text = self._text(data)
+                count = text.count(item["old"])
+                all_matches = item.get("replace_all", False)
+                if not count:
+                    raise WorkspaceError("old_text_not_found")
+                if count > 1 and not all_matches:
+                    raise WorkspaceError("old_text_not_unique")
+                replacements = count if all_matches else 1
+                # Bound the result before allocating a potentially huge
+                # replacement string, including multibyte UTF-8 input.
+                old_bytes = len(item["old"].encode("utf-8"))
+                new_bytes = len(item["new"].encode("utf-8"))
+                size = len(data) + replacements * (new_bytes - old_bytes)
+                budget += len(data) + size + old_bytes + new_bytes
+                if size > MAX_FILE or budget > 8 * MAX_FILE:
+                    raise WorkspaceError("batch_edit_byte_limit")
+                updated = self._content(text.replace(item["old"], item["new"], replacements))
+                prepared.append((item["path"], parent, parts[-1], item["sha256"],
+                                 info, updated, replacements))
+            completed = []
+            for index, (path, parent, name, digest, info, updated, count) in enumerate(prepared):
+                try:
+                    current, now = self._file_bytes(parent, name)
+                    if ((now.st_dev, now.st_ino, now.st_mode) != (info.st_dev, info.st_ino, info.st_mode)
+                            or hashlib.sha256(current).hexdigest() != digest):
+                        raise WorkspaceError("batch_edit_stale_file")
+                    self._put(parent, name, updated, executable=bool(info.st_mode & 0o111))
+                except (WorkspaceError, OSError) as error:
+                    return {"state": "partial" if completed else "refused",
+                            "completed": completed, "stopped_path": path,
+                            "error": getattr(error, "code", "could_not_write"),
+                            "remaining": [row[0] for row in prepared[index:]]}
+                completed.append({"path": path, "sha256": hashlib.sha256(updated).hexdigest(),
+                                  "replacements": count, "bytes": len(updated)})
+            return {"state": "done", "completed": completed, "remaining": []}
+
     def move(self, src, dst, *, overwrite=False):
         a, b = parts_of(src), parts_of(dst)
         if not a or not b or a == b or b[:len(a)] == a:

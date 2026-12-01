@@ -1,0 +1,90 @@
+"""Bounded runner capacity policy; no host changes, no authority expansion.
+
+Capacity is distinct from admission. A pool is an upper bound of unique UIDs,
+not a promise that all slots may be active. Reservations are deliberately
+conservative: current MemAvailable minus all live job limits avoids admitting
+a burst just because those jobs have not allocated their full budgets yet.
+"""
+from __future__ import annotations
+
+import math
+
+MIB = 1 << 20
+GIB = 1 << 30
+MAX_POOL = 6
+DESKTOP_RESERVE = 3 * GIB
+CPU_RESERVE = 2
+CPU_PER_JOB = 2
+
+
+def pool_names(base, slots):
+    if type(slots) is not int or not 2 <= slots <= MAX_POOL:
+        raise ValueError("runner_pool_size_invalid")
+    return [base] + [f"{base}-{i}" for i in range(2, slots + 1)]
+
+
+def verified_pool(state, names, identities):
+    checks = state.get("slot_checks")
+    return (state.get("pool_accounts") == names and state.get("pool_ids") == identities
+            and len(identities) == len(names)
+            and len({item[0] for item in identities}) == len(names)
+            and len({item[1] for item in identities}) == len(names)
+            and type(checks) is list and len(checks) == len(names)
+            and all(type(check) is dict and check.get("ok") is True
+                    and check.get("probe") == name
+                    and check.get("decoy") == names[(i + 1) % len(names)]
+                    for i, (name, check) in enumerate(zip(names, checks))))
+
+
+def disk_floors(overshoot, start_floor=6 * GIB, kill_floor=4 * GIB):
+    """Recalculate the safety margin for the *entire* configured pool."""
+    if type(overshoot) is not int or overshoot < 0:
+        raise ValueError("runner_disk_bound_invalid")
+    kill = max(kill_floor, math.ceil(overshoot / GIB) * GIB)
+    return max(start_floor, kill + 2 * GIB), kill
+
+
+def cpu_quota(facts, active_quotas, recipe):
+    """Bound new jobs to spare logical CPU capacity. Existing quotas remain fixed."""
+    cpus, load = facts.get("cpus"), facts.get("load1")
+    if (type(cpus) is not int or cpus < 1 or type(load) not in (int, float)
+            or not math.isfinite(load) or load < 0
+            or any(type(q) is not int or not 100 <= q <= 400 for q in active_quotas)):
+        return None
+    budget = max(100, (cpus - CPU_RESERVE) * 100)
+    spare = budget - sum(active_quotas)
+    # Do not promise more CPU than current load or committed quotas permit.
+    spare = min(spare, max(0, int((cpus - CPU_RESERVE - load) * 100)))
+    if spare < 100:
+        return None
+    heavy = recipe in ("pytest", "make", "cargo-test", "npm-test", "postgres-pytest",
+                       "postgres-npm-test", "browser-test")
+    preferred = 400 if heavy else 200
+    return min(preferred, (spare // 100) * 100)
+
+
+def admission(facts, live_memory_mb, new_memory_mb, *, slots):
+    """Return a stable reason, or None; fail closed on missing resource data.
+
+    CPU capacity is logical scheduling units, not physical core count.
+    Disk and individual job limits are enforced independently by the broker.
+    """
+    available, cpus, load = (facts.get(k) for k in ("available_bytes", "cpus", "load1"))
+    pressure = facts.get("memory_pressure_avg10", 0)
+    if (type(available) is not int or available < 0 or type(cpus) is not int or cpus < 1
+            or type(load) not in (float, int) or not math.isfinite(load) or load < 0
+            or type(pressure) not in (float, int) or not math.isfinite(pressure) or pressure < 0):
+        return "host_resources_unreadable"
+    if (type(new_memory_mb) is not int or new_memory_mb <= 0
+            or any(type(m) is not int or m <= 0 for m in live_memory_mb)):
+        return "runner_memory_budget_invalid"
+    if len(live_memory_mb) >= slots:
+        return "too_many_jobs_running"
+    cpu_slots = max(1, (cpus - CPU_RESERVE) // CPU_PER_JOB)
+    if len(live_memory_mb) >= cpu_slots or load > max(1, cpus - CPU_RESERVE):
+        return "host_cpu_busy"
+    if pressure > 20:
+        return "host_memory_pressure"
+    if available - (sum(live_memory_mb) + new_memory_mb) * MIB < DESKTOP_RESERVE:
+        return "host_memory_budget_low"
+    return None

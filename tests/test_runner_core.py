@@ -81,7 +81,7 @@ class Recipes(unittest.TestCase):
 
     def test_default_recipes_build_with_no_arguments_and_use_an_absolute_binary(self):
         for rid, recipe in runner.RECIPES.items():
-            if rid in runner.repo_git.RECIPES:
+            if rid in runner.repo_git.RECIPES or rid == runner.archive_extract.RECIPE:
                 refused(self, build_argv, rid, [], self.ws)
                 continue
             argv = build_argv(rid, [], self.ws)

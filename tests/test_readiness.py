@@ -42,11 +42,11 @@ class ReadinessTests(unittest.TestCase):
             self.assertTrue(got[name]["ready"], name)
             self.assertIsNone(got[name]["blocked"], name)
             self.assertIsNone(got[name]["next"], name)
-        for name in ("system_service_changes", "desktop_applications", "gui_interaction", "containers", "power_changes"):
+        for name in [entry[0] for entry in readiness.NOT_IN_BUILD]:
             self.assertFalse(got[name]["supported"])
             self.assertFalse(got[name]["ready"])
             self.assertEqual(got[name]["blocked"], "not_delegated_in_this_build")
-        self.assertIn("containers", result["summary"]["unsupported"])
+        self.assertEqual(sorted(result["summary"]["unsupported"]), sorted(e[0] for e in readiness.NOT_IN_BUILD))
         self.assertEqual(got["user_services"]["units"], 1)
 
     def test_retained_reservation_blocks_inference_and_lab_with_the_green_next_step(self):

@@ -209,6 +209,20 @@ class ApprovalFlow:
             required = "software_profile_requires_passkey"
         if payload.get("action") == "service_profile":
             required = "service_profile_requires_passkey"
+        if payload.get("action") == "system_service_profile":
+            required = "system_service_profile_requires_passkey"
+        if payload.get("action") == "desktop_app_profile":
+            required = "desktop_app_profile_requires_passkey"
+        if payload.get("action") == "hardware_profile":
+            required = "hardware_profile_requires_passkey"
+        if payload.get("action") == "flatpak_profile":
+            required = "flatpak_profile_requires_passkey"
+        if payload.get("action") == "adapter_profile":
+            required = "adapter_profile_requires_passkey"
+        if payload.get("action") == "container_profile":
+            required = "container_profile_requires_passkey"
+        if payload.get("action") in ("vm_profile", "wol_profile", "toolchain_profile", "fan_profile", "screen_profile"):
+            required = payload["action"] + "_requires_passkey"
         if payload.get("action") == "apt_recovery":
             required = "apt_recovery_requires_passkey"
         if payload.get("action") == "automation_pause":
@@ -223,6 +237,10 @@ class ApprovalFlow:
             required = "local_ai_containment_requires_passkey"
         if payload.get("action") == "local_ai_runtime":
             required = "local_ai_runtime_requires_passkey"
+        if payload.get("action") == "power_change":
+            required = "power_change_requires_passkey"
+        if payload.get("action") in ("foreign_install", "foreign_recovery"):
+            required = payload["action"] + "_requires_passkey"
         with self._lock:
             self._sweep()
             if len(self._views) >= MAX_VIEWS:

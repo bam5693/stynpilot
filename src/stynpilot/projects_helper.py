@@ -756,6 +756,19 @@ def _snapshot(dirfd, dev, name, limit):
     return b"".join(chunks)
 
 
+def op_python_lock(request):
+    """Owner-side bounded fixed requirements snapshot; root does not open home paths."""
+    import base64
+    import hashlib
+    path = _workspace(request)
+    dirfd, info = _open_root(path)
+    try:
+        raw = _snapshot(dirfd, info.st_dev, "requirements.txt", 1 << 20)
+    finally:
+        os.close(dirfd)
+    return {"data": base64.b64encode(raw).decode("ascii"), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def op_dependency_files(request):
     """Dev43 (review Dev42 B1): the owner-uid, fd-relative read of a workspace's npm manifest and lock, plus whether
     any ``.npmrc`` entry exists. Root never opens workspace paths; it gets these byte snapshots and their digests."""
@@ -827,7 +840,7 @@ def op_claimed_paths(request):
     return {"kinds": kinds}
 
 
-OPS = {"dependency_files": op_dependency_files, "claimed_paths": op_claimed_paths, "prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
+OPS = {"python_lock": op_python_lock, "dependency_files": op_dependency_files, "claimed_paths": op_claimed_paths, "prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
        "grant": op_grant, "unenroll": op_unenroll, "protected": op_protected, "import_checkout": op_import_checkout,
        "deckplay_snapshot_preview": op_deckplay_snapshot_preview, "deckplay_snapshot_checkout": op_deckplay_snapshot_checkout,
        "deckplay_checkout_cleanup": op_deckplay_checkout_cleanup, "archive_receive": op_archive_receive,

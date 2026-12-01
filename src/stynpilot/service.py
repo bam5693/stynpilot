@@ -152,6 +152,8 @@ class OwnerService:
     unreachable_since: dict = None
     vault: object = None
     _vault_stop: object = None
+    _job_queue: object = None
+    _queue_dispatcher: object = None
 
     def __post_init__(self):
         self.unreachable_since = {}
@@ -166,6 +168,10 @@ class OwnerService:
         for part in (self.mcp, self.approval):
             if part is not None:
                 part.stop()
+        queue_stopped = self._queue_dispatcher is None or self._queue_dispatcher.stop()
+        if self._job_queue is not None and queue_stopped:
+            self._job_queue.close()
+            self._job_queue = None
         if self.flow._pool is not None:
             self.flow._pool.shutdown(wait=True)
 
@@ -523,8 +529,18 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
             archives.reconcile()
         except (OSError, repo_archive.ArchiveError) as error:
             logging.getLogger("stynpilot.archive").warning("archive recovery held: %s", getattr(error, "code", type(error).__name__))
+        from . import workspace_fence
         runner_tools = dict(broker=broker, projects_dir=os.path.join(home, "StyNpilot-Projects"), vault=service.vault,
-                            archive_store=archives, inference_reconcile=30)
+                            archive_store=archives, inference_reconcile=30,
+                            workspace_edit_lease=workspace_fence.owner if isinstance(broker, BrokerClient) else None)
+        from .job_queue import Queue, Dispatcher
+        try:
+            service._job_queue = Queue(state / "job-queue.sqlite3")
+            service._queue_dispatcher = Dispatcher(service._job_queue)
+            runner_tools["job_queue"] = service._job_queue
+            runner_tools["queue_dispatcher"] = service._queue_dispatcher
+        except (OSError, sqlite3.Error):
+            logging.getLogger("stynpilot.queue").warning("private job queue unavailable")
         # An existing private board is provisioned by the owner. The service
         # never derives board grants from the general workspace or token grants.
         # Dev40: the board always exists (an empty board admits nobody). Identities come ONLY from completed,
@@ -541,6 +557,8 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
             logging.getLogger("stynpilot.board").warning("private task board unavailable")
         service.mcp = (start_mcp or run.start)(router=router, public_host=config.mcp_public_host,
                                                port=config.mcp_port, propose=propose, diag=diag, runner=runner_tools)
+        if service._queue_dispatcher is not None:
+            service._queue_dispatcher.start()
     except Exception:
         service.stop()
         raise
@@ -708,7 +726,8 @@ def build_installer(config, *, jwks, jwks_loader=None, run_command=apt.real_run,
         from .broker.jobs import JobRunner
         home = pwd.getpwuid(config.owner_uid).pw_dir
         executor_options["jobs"] = JobRunner(config.state_dir, owner_uid=config.owner_uid, home=home, run=run_command,
-                                             projects_dir=os.path.join(home, "StyNpilot-Projects"), version=__version__)
+                                             projects_dir=os.path.join(home, "StyNpilot-Projects"), version=__version__,
+                                             max_running=6, disk_start_free=None, disk_kill_free=None)
     if config.passkey_rp_id is not None and "passkeys" not in executor_options:
         from .broker.passkeys import PasskeyStore
         config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -750,6 +769,15 @@ def build_installer(config, *, jwks, jwks_loader=None, run_command=apt.real_run,
             pass
         else:
             executor.inference_settlement_fence = lambda: inference_fence.settlement(config.owner_uid)
+        from . import workspace_fence
+        if executor.jobs is not None:
+            # Even provisioning failure leaves the fixed fence installed as the
+            # required admission check. Never fall back to an unfenced edit.
+            executor.jobs.edit_fence = lambda: workspace_fence.installer(config.owner_uid)
+            try:
+                workspace_fence.provision(config.owner_uid)
+            except (OSError, KeyError, managed_activity.ActivityError):
+                logging.getLogger("stynpilot.workspace").warning("workspace edit fence unavailable")
     return BrokerService(socket_path=config.socket_path, executor=executor, allowed_uid=config.owner_uid)
 
 

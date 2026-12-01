@@ -2,8 +2,8 @@
 
 Sources are the fixed XDG application directories used by Ubuntu packages, Flatpak (system and user), Snap and
 per-user installs. Each entry reports its id, display name, source, the program's basename (never arguments or
-paths, which can carry tokens), whether it is hidden, and its categories. Launching is a separate, not yet
-delegated capability (owner-session consent and lock-state checks first).
+paths, which can carry tokens), whether it is hidden, and its categories. Launching is separate (Dev46
+``desktop_session``: owner passkey grant, unlocked active session).
 """
 from __future__ import annotations
 
@@ -153,4 +153,4 @@ def discover(home, *, sources=None, include_hidden=False, limit=MAX_APPS, links=
                 continue
             apps.append({"id": name[:-len(".desktop")], "source": source, **entry})
     return {"applications": apps, "sources": counts, "truncated": truncated, "omitted": omitted,
-            "note": "Read-only. Launching applications is not delegated in this build."}
+            "note": "Read-only. Launch/close needs a desktop.request-profile grant (owner passkey)."}

@@ -52,8 +52,8 @@ _REQUEST_ID = re.compile(r"[a-f0-9]{64}\Z")
 _CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "gitlab_service_credential", "gitlab_service_revoke",
                             "repository_archive_share", "batch", "repo_push", "lab_enroll", "repository_authorize",
                             "repository_revoke", "repository_suspend", "repository_resume", "deckplay_publish",
-                            "local_ai_contain", "local_ai_contain_rollback", "local_ai_runtime", "repository_mirror_sync",
-                            "mirror_destination", "board_enroll", "tool_install"})
+                            "local_ai_contain", "local_ai_contain_rollback", "local_ai_runtime", "power_change", "repository_mirror_sync",
+                            "mirror_destination", "board_enroll", "tool_install", "foreign_install", "foreign_recovery"})
 
 
 class RequestError(Exception):

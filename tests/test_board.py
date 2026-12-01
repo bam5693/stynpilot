@@ -481,6 +481,77 @@ class ReviewTests(BoardCase):
                     parent_task_id=grandchild["task_id"])
 
 
+class ScheduleAndPrerequisiteTests(BoardCase):
+    """Dev46: start times and prerequisites turn the board into a multistep pipeline across assistants."""
+
+    def test_not_before_holds_the_task_until_its_time(self):
+        t = self.board.create("chatgpt-client", "stynpilot", "Nightly docs pass", assignee="claude-client",
+                              not_before=self.clock.now + 3600)
+        self.assertEqual(t["not_before"], self.clock.now + 3600)
+        self.assertIsNone(self.board.claim("claude-client"))
+        self.clock.now += 3600
+        self.assertEqual(self.board.claim("claude-client")["task_id"], t["task_id"])
+        self.denied("start_time_too_far_ahead", self.board.create, "chatgpt-client", "stynpilot", "Far",
+                    not_before=self.clock.now + cc.MAX_SCHEDULE_AHEAD + 10)
+        self.denied("bad_start_time", self.board.create, "chatgpt-client", "stynpilot", "Bad", not_before="soon")
+
+    def test_prerequisite_chain_runs_in_order_and_cancels_on_failure(self):
+        build = self.board.create("chatgpt-client", "stynpilot", "Implement feature", assignee="claude-client")
+        test = self.board.create("chatgpt-client", "stynpilot", "Test feature", assignee="claude-client",
+                                 after_task_id=build["task_id"])
+        docs = self.board.create("chatgpt-client", "stynpilot", "Document feature", assignee="claude-client",
+                                 after_task_id=test["task_id"])
+        self.assertEqual(test["after_task_id"], build["task_id"])
+        first = self.board.claim("claude-client")
+        self.assertEqual(first["task_id"], build["task_id"])
+        self.board.finish("claude-client", first["task_id"], first["lease_id"], "done", "ok")
+        second = self.board.claim("claude-client")
+        self.assertEqual(second["task_id"], test["task_id"])
+        self.board.finish("claude-client", second["task_id"], second["lease_id"], "failed", "tests red")
+        self.assertIsNone(self.board.claim("claude-client"))
+        states = {t["task_id"]: t["state"] for t in self.board.list_tasks("chatgpt-client", "stynpilot",
+                                                                          include_finished=True)}
+        self.assertEqual(states[docs["task_id"]], "cancelled")
+        self.denied("prerequisite_not_done", self.board.create, "chatgpt-client", "stynpilot", "Late",
+                    after_task_id=test["task_id"])
+        self.denied("prerequisite_not_found", self.board.create, "chatgpt-client", "deckplay", "Other project",
+                    after_task_id=build["task_id"])
+        self.denied("bad_prerequisite", self.board.create, "chatgpt-client", "stynpilot", "Bad id",
+                    after_task_id="nope")
+
+    def test_recurring_task_queues_its_next_run(self):
+        t = self.board.create("chatgpt-client", "stynpilot", "Nightly dependency audit", assignee="claude-client",
+                              repeat_every=86400)
+        self.assertEqual(t["repeat_every"], 86400)
+        self.denied("bad_repeat", self.board.create, "chatgpt-client", "stynpilot", "Too often", repeat_every=60)
+        first = self.board.claim("claude-client")
+        self.board.finish("claude-client", first["task_id"], first["lease_id"], "done", "clean")
+        self.assertIsNone(self.board.claim("claude-client"))            # next run waits a day
+        self.clock.now += 86400
+        second = self.board.claim("claude-client")
+        self.assertEqual((second["title"], second["repeat_every"]), ("Nightly dependency audit", 86400))
+        self.assertNotEqual(second["task_id"], first["task_id"])
+        self.board.withdraw("chatgpt-client", second["task_id"])          # withdrawing ends the series
+        self.clock.now += 2 * 86400
+        self.assertIsNone(self.board.claim("claude-client"))
+
+    def test_existing_board_is_migrated_in_place(self):
+        import os
+        import sqlite3
+        legacy = Path(self.tmp.name) / "legacy.sqlite"
+        db = sqlite3.connect(legacy)
+        try:
+            db.executescript(cc.SCHEMA)                  # a Dev45 board: no scheduling columns
+            self.assertNotIn("not_before", {r[1] for r in db.execute("PRAGMA table_info(tasks)")})
+        finally:
+            db.close()
+        os.chmod(legacy, 0o600)
+        again = Board(legacy, clock=self.clock)
+        again.enroll_assistant("chatgpt-client", "chatgpt", "chatgpt", ["stynpilot"], can_assign=True)
+        t = again.create("chatgpt-client", "stynpilot", "After migration", not_before=self.clock.now + 5)
+        self.assertEqual(t["not_before"], self.clock.now + 5)
+
+
 class FakeServer:
     def __init__(self):
         self.tools, self.annotations = {}, {}
@@ -643,9 +714,9 @@ class Dev48RoleTests(unittest.TestCase):
         ddl = cc.SCHEMA[cc.SCHEMA.index("CREATE TABLE IF NOT EXISTS tasks("):].split(";")[0]
         ddl = ddl.replace(", role TEXT NOT NULL DEFAULT 'code')", ")").replace("IF NOT EXISTS tasks(", "tasks(")
         self.assertNotIn("role", ddl)
-        cols = ",".join(c for c in [r[1] for r in db.execute("PRAGMA table_info(tasks)")] if c != "role")
-        db.executescript("ALTER TABLE tasks RENAME TO t_old; %s; INSERT INTO tasks SELECT %s FROM t_old; DROP TABLE t_old;"
-                         % (ddl, cols))
+        db.executescript("ALTER TABLE tasks RENAME TO t_old; %s;" % ddl)
+        cols = ",".join(r[1] for r in db.execute("PRAGMA table_info(tasks)"))   # the pre-Dev48 columns only
+        db.executescript("INSERT INTO tasks(%s) SELECT %s FROM t_old; DROP TABLE t_old;" % (cols, cols))
         db.close()
         again = Board(path)
         tasks = again.list_tasks("chatgpt-client", "app", include_finished=True)

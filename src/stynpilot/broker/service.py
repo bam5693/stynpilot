@@ -160,18 +160,21 @@ class BrokerService:
             (msg.get("op") == "backup_admin" and payload.get("action") == "restore_root")
             or (msg.get("op") == "runner_admin" and payload.get("action") in
                 ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access", "apt_recovery",
-                 *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS, REPOSITORY_SHARE, "batch", "deckplay_publish", "local_ai_contain", "local_ai_contain_rollback", "local_ai_runtime", "repository_mirror_sync", "board_enroll", "tool_install"))
+                 *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS, REPOSITORY_SHARE, "batch", "deckplay_publish", "local_ai_contain", "local_ai_contain_rollback", "local_ai_runtime", "power_change", "repository_mirror_sync", "board_enroll", "tool_install", "foreign_install", "foreign_recovery"))
             or (msg.get("op") == "repository_credential_install" and payload.get("action") in SECRET_ACTIONS))
         exclusive = approving or (msg.get("op") == "runner" and msg.get("call") in
                                   ("inference_claim", "inference_finish", "local_ai_runtime_start",
                                    "lab_start", "lab_cancel", "lab_checkout", "lab_fetch",
-                                   "user_service_change",
+                                   "user_service_change", "system_service_change",
                                    "archive_capture_start", "archive_capture_cancel"))
         try:
             with _admitted(state, exclusive, ADMISSION_WAIT.get(msg.get("call") if msg.get("op") == "runner" else None,
                                                                  0 if exclusive else SHARED_WAIT)):
                 if (root_restore.control(state) / "safe.json").exists():
                     return root_restore.safe_reply(state, msg)
+                from . import power
+                if not power.admits(state, msg):
+                    return {"ok": False, "error": "power_change_pending"}
                 if root_restore.held(state):
                     read = msg.get("op") in ("status", "vault_status")
                     if msg.get("op") == "restore_check":
@@ -225,7 +228,9 @@ class BrokerService:
             if op == "challenge":
                 payload = message.get("payload")
                 if isinstance(payload, dict) and payload.get("kind") == "runner" and (
-                        payload.get("action") in ("software_profile", "service_profile", "automation_pause")
+                        payload.get("action") in ("software_profile", "service_profile", "system_service_profile", "desktop_app_profile", "hardware_profile", "flatpak_profile", "adapter_profile", "container_profile", "vm_profile", "wol_profile",
+                                                  "toolchain_profile", "fan_profile", "screen_profile",
+                                                  "automation_pause")
                         or payload.get("action") == "software_publisher" and payload.get("mode") == "revoke"):
                     return {"ok": True, "challenge": self.executor.challenge(payload, message.get("decision"))}
                 if not self._busy.acquire(blocking=False):
@@ -278,7 +283,12 @@ class BrokerService:
                         "vault_drill": lambda: vault.drill(manual=True)}[op]
                 return {"ok": True, "result": call()}
             if op == "runner":
-                if message.get("call") in ("software_install_routine", "software_artifact_change", "user_service_change"):
+                if message.get("call") in ("software_install_routine", "software_artifact_change", "user_service_change",
+                                           "system_service_change", "desktop_app_admit", "hardware_admit",
+                                           "hardware_root_set", "flatpak_admit", "adapter_admit",
+                                           "adapter_root_run", "container_admit", "vm_admit", "wol_admit",
+                                           "toolchain_admit", "wol_root", "fan_set", "screen_admit",
+                                           "screen_input", "foreign_uninstall", "safe_install_root"):
                     if confirm is None:
                         return {"ok": False, "error": "software_dispatch_confirmation_required"}
                     if not self._busy.acquire(blocking=False):
@@ -313,7 +323,9 @@ class BrokerService:
             if op in ("install", "rollback", "upgrade", "release", "deny", "runner_admin", "passkey_admin", "backup_admin"):
                 payload = message.get("payload")
                 if (op in ("runner_admin", "deny") and isinstance(payload, dict) and payload.get("kind") == "runner"
-                        and (payload.get("action") in ("software_profile", "service_profile", "automation_pause")
+                        and (payload.get("action") in ("software_profile", "service_profile", "system_service_profile", "desktop_app_profile", "hardware_profile", "flatpak_profile", "adapter_profile", "container_profile", "vm_profile", "wol_profile",
+                                                  "toolchain_profile", "fan_profile", "screen_profile",
+                                                  "automation_pause")
                              or payload.get("action") == "software_publisher" and payload.get("mode") == "revoke")):
                     method = self.executor.runner_admin if op == "runner_admin" else self.executor.deny
                     return {"ok": True, "result": method(payload, message.get("proof"), message.get("challenge"))}
@@ -429,6 +441,9 @@ class BrokerService:
         if lab is not None or getattr(self.executor, "jobs", None) is not None or getattr(self.executor, "services", None) is not None:
             self._lab_boot_pending = True
             threading.Thread(target=self._watch_lab, args=(sock, lab), name="stynpilot-lab-reconcile", daemon=True).start()
+        if getattr(self.executor, "dir", None) is not None and getattr(self.executor, "runs", None) is not None:
+            threading.Thread(target=self._watch_power, args=(sock,), name="stynpilot-power", daemon=True).start()
+            threading.Thread(target=self._watch_fans, args=(sock,), name="stynpilot-fans", daemon=True).start()
         last_repository_cleanup = 0
         slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         with selectors.DefaultSelector() as listeners:
@@ -477,6 +492,59 @@ class BrokerService:
         except (AuthorizationError, statelock.Busy, OSError, ValueError) as error:
             if getattr(error, "code", "") != "repository_authorization_busy":
                 logging.getLogger("stynpilot.repository").warning("repository maintenance deferred")
+
+    def power_tick(self, *, run=None, clock=time.time):
+        """Dev46: one step of the planned restart/shutdown reconciler, under exclusive admission."""
+        from .. import inference_settlement, root_restore
+        from . import power
+        state = self.executor.dir
+        if not power.fenced(state):
+            return None
+        with root_restore.admission(state, exclusive=True):
+            outcome = power.tick(state, boot=inference_settlement.boot_id(),
+                                 quiet=lambda: self.executor._power_quiet(None), run=run, clock=clock)
+        if outcome:
+            logging.getLogger("stynpilot.power").warning("planned power change: %s", outcome)
+        return outcome
+
+    def _watch_fans(self, sock, *, interval=2.0):
+        """Dev46: restore anything left from before a restart, then supervise every temporary fan change."""
+        from . import fan_control
+        log = logging.getLogger("stynpilot.fans")
+        try:
+            restored = fan_control.restore_all(self.executor.dir)
+            if restored:
+                log.warning("fan control restored at start: %s", ",".join(restored))
+        except Exception as error:                      # noqa: BLE001
+            log.warning("fan restore at start failed: %s", type(error).__name__)
+        while sock.fileno() >= 0:
+            try:
+                reason = fan_control.supervise(self.executor.dir)
+                if reason:
+                    log.warning("fan control returned to firmware: %s", reason)
+            except Exception as error:                  # noqa: BLE001 - keep supervising
+                log.warning("fan supervision error: %s", type(error).__name__)
+                try:
+                    fan_control.restore_all(self.executor.dir)
+                except Exception:                       # noqa: BLE001
+                    pass
+            time.sleep(interval)
+
+    def _watch_power(self, sock):
+        from .. import statelock
+        previous = None
+        while sock.fileno() >= 0:
+            try:
+                self.power_tick()
+                previous = None
+            except statelock.Busy:
+                pass
+            except Exception as error:
+                code = getattr(error, "code", type(error).__name__)
+                if code != previous:
+                    logging.getLogger("stynpilot.power").warning("power reconciliation held: %s", code)
+                    previous = code
+            time.sleep(1)
 
     def _watch_lab(self, sock, lab):
         from .. import managed_activity, root_restore, statelock
@@ -651,6 +719,15 @@ class BrokerClient:
 
     def change_user_service(self, client, arguments, *, confirm):
         return self._delegated("user_service_change", {**arguments, "client": client}, confirm)
+
+    def hardware_call(self, operation, client, arguments, *, confirm):
+        return self._delegated(operation, {**arguments, "client": client}, confirm)
+
+    def desktop_admit(self, client, arguments, *, confirm):
+        return self._delegated("desktop_app_admit", {**arguments, "client": client}, confirm)
+
+    def change_system_service(self, client, arguments, *, confirm):
+        return self._delegated("system_service_change", {**arguments, "client": client}, confirm)
 
     def _delegated(self, operation, arguments, confirm):
         try:

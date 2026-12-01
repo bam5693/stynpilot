@@ -60,7 +60,28 @@ def _random_looking(value):
     return classes >= 2 and _entropy(value) > 4.1
 
 
-def redact(text):
+# Narrow diagnostic-path exception, only enabled for sandbox job output.
+# Do not exempt arbitrary slash-containing strings (base64 can contain slashes).
+_JOB_PATH_ROOTS = ("docs/", "src/", "tests/", "scripts/", "tools/", "deploy/", "packaging/",
+                   "/usr/lib/stynpilot/vendor/", "/usr/lib/python3/dist-packages/")
+_JOB_PATH_PART = re.compile(r"(?:[a-z_][a-z_-]{0,63}(?:[0-9]{1,3}[a-z_-]{0,63}){0,4}|"
+                            r"(?:DEV[0-9]{1,3}_)?[A-Z][A-Z_-]{0,63})\Z")
+_JOB_PATH_EXT = re.compile(r"\.(?:py|md|json|txt|sh|service|toml)(?=$|[\s:'\",)\]])")
+
+
+def _ordinary_job_path(match):
+    value = match.group(0)
+    root = next((p for p in _JOB_PATH_ROOTS if value.startswith(p)), None)
+    if root is None or len(value) > 240 or not _JOB_PATH_EXT.match(match.string, match.end()):
+        return False
+    # No partial URL, assignment, or concatenated opaque string.
+    if match.start() and match.string[match.start() - 1] not in " \t\n'\"(":
+        return False
+    parts = value[len(root):].split("/")
+    return bool(parts) and all(_JOB_PATH_PART.fullmatch(part) and not _random_looking(part) for part in parts)
+
+
+def redact(text, *, job_paths=False):
     """(clean_text, {kind: count}). Never raises on odd input; very large input is cut at MAX_SCAN."""
     if len(text) > MAX_SCAN:
         text = text[:MAX_SCAN]
@@ -105,7 +126,7 @@ def redact(text):
 
     def candidate(match):
         value = match.group(0)
-        if _random_looking(value):
+        if _random_looking(value) and not (job_paths and _ordinary_job_path(match)):
             found["random-string"] += 1
             return MARK % "random-string"
         return value

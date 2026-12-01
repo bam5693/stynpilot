@@ -21,6 +21,8 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from .request_diagnostics import RequestDiagnostics, configure_journal_logging, record_auth
+
 READ_SCOPES = frozenset({"health.read"})
 LISTEN_ADDRESS = "127.0.0.1"   # IPv4 loopback only for now (PR #9 review); ::1 needs bracketed URLs
 # A strict DNS host name: labels of letters, digits and inner hyphens, dot-separated, no
@@ -156,6 +158,7 @@ class ScopeChallenge:
             finally:
                 self._slots.release()
             if body is not None and not more and self._calls_guarded_tool(body):
+                record_auth("accepted", ("health.read",))
                 reply = json.dumps({"error": "insufficient_scope",
                                     "error_description": "Required scope: workspace.propose"}).encode()
                 await send({"type": "http.response.start", "status": 403, "headers": [
@@ -198,8 +201,9 @@ def build_app(*, router, public_host, port, scopes=None, propose=None, diag=None
     if guarded and runner is not None and runner.get("task_board") is not None:
         from ..board import TOOLS as BOARD_TOOLS
         guarded |= frozenset(BOARD_TOOLS)
-    return ScopeChallenge(app, scopes=scopes, resource=resource, hosts=allowed, tokens=router.tokens,
-                          guarded_tools=guarded)
+    scoped = ScopeChallenge(app, scopes=scopes, resource=resource, hosts=allowed, tokens=router.tokens,
+                            guarded_tools=guarded)
+    return RequestDiagnostics(scoped, metadata_path=urlsplit(metadata_url(resource)).path)
 
 
 @dataclass
@@ -224,8 +228,9 @@ def start(*, router, public_host, port, address=LISTEN_ADDRESS, startup_timeout=
     check_public_host(public_host)
     import uvicorn
     app = build_app(router=router, public_host=public_host, port=port, propose=propose, diag=diag, runner=runner)
+    configure_journal_logging()
     web = uvicorn.Server(uvicorn.Config(app, host=address, port=port, log_level="warning",
-                                        proxy_headers=False, server_header=False))
+                                        access_log=False, proxy_headers=False, server_header=False))
     thread = threading.Thread(target=web.run, name="stynpilot-mcp", daemon=True)
     thread.start()
     deadline = time.monotonic() + startup_timeout

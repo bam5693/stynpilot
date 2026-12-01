@@ -22,6 +22,7 @@ from pydantic import AnyHttpUrl, TypeAdapter, UrlConstraints
 
 from ..identity import TokenDenied
 from .router import READ_SCOPE, AccessDenied, ReadRouter
+from .request_diagnostics import record_auth
 
 _LOG = logging.getLogger("stynpilot.auth")
 NOT_AUTHORIZED = {"ok": False, "error": "device_unavailable_or_not_authorized"}
@@ -39,7 +40,12 @@ class _SDKTokenVerifier:
         try:
             who = self.router.tokens.authorize("Bearer " + token, required_scope=READ_SCOPE)
         except (TokenDenied, ValueError):
+            record_auth("rejected")
             return None
+        except Exception:
+            record_auth("error")
+            raise
+        record_auth("accepted", who.scopes)
         # Keep the AI client and the owner apart: client_id is the OAuth client (ChatGPT, Claude...),
         # subject is the owner account. Never collapse them into one caller identity.
         return AccessToken(token=token, client_id=getattr(who, "client", None) or UNIDENTIFIED_CLIENT,

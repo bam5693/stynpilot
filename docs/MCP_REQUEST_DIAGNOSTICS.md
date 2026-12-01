@@ -1,0 +1,11 @@
+# MCP request diagnostics
+
+This is a diagnostic-only change. It does not alter Auth0, Tailscale, the OAuth audience, token validation, tool permissions, host checks or session behavior.
+
+The MCP listener emits bounded `mcp_diag start`, `response` and `finish` messages with a server-generated request ID. These show only categorical route and HTTP method, Authorization/Accept/protocol header presence hints, existing verifier outcome, coarse grant class, response status, elapsed milliseconds, final outcome and a fixed JSON-RPC method category. An unread, oversized, fragmented-without-completion or malformed body is not interpreted as a particular MCP method. The observer reads no additional request messages; it only sees bytes the existing app reads. It never records raw paths, query strings, client addresses, identities, headers, tokens, JSON-RPC IDs, parameters, tool names, bodies or exception text. Approval endpoints are not instrumented.
+
+Logging is capped by a 60-request burst and two new traced requests per second. Body observation is capped at 8 KiB and 16 simultaneous captures. Suppression does not throttle or reject requests. Correlation IDs are local diagnostic identifiers, not credentials or client identifiers.
+
+For a failed connector attempt, compare UTC or offset-aware timestamps in the owner journal with the identity provider and external HTTPS/ingress measurements. A start without response can identify an in-process stall; 401 and 403 distinguish an HTTP rejection; a successful HTTP response does not prove an MCP JSON-RPC result succeeded or the client consumed it. No matching trace may mean no request reached the ASGI app or that logging was rate-limited. Do not loosen authorization, restart networking blindly or infer that a peerapi log entry is a firewall denial.
+
+Use `journalctl --user -u stynpilot-owner.service --since "10 minutes ago" --no-pager -g '^mcp_diag '` to select the diagnostic records. The MCP listener sends them to stderr for journal collection and disables its generic Uvicorn access log. Other service messages are outside this diagnostic format. Retention follows the existing system journal. Keep private operational evidence in the private knowledge repository.

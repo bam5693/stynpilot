@@ -252,7 +252,11 @@ def main(src):
     from stynpilot import runner_capacity
     six = jobs.JobRunner(state, owner_uid=owner.pw_uid, home=str(home),
                          backend=jobs.SystemdBackend(), gate=True, max_running=6,
+                         disk_start_free=None, disk_kill_free=None,
                          projects_dir=str(projects), version="check")
+    evidence["six_runner_disk"] = {"start": six.disk_start_free, "kill": six.disk_kill_free,
+                                   "available": shutil.disk_usage(six.selftest_root if Path(six.selftest_root).exists() else "/var/lib").free}
+    print("SIX_RUNNER_DISK " + json.dumps(evidence["six_runner_disk"]), flush=True)
     report = six.selftest()
     names = runner_capacity.pool_names(runner.RUN_USER, 6)
     ids = [[pwd.getpwnam(name).pw_uid, pwd.getpwnam(name).pw_gid] for name in names]

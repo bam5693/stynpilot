@@ -54,12 +54,35 @@ and passkey-authorized release activation. No paid CI.
   and disk headroom available, launch_ready=true for guest_claimed_paths.
   This does not prove any Dev49 guest scenario has run.
 - Live Dev48 gate open, 22 reported confinement checks passed; Dev49 is not installed.
-- Source remains an uncommitted, private working tree on work/dev49-claude-desktop-hw,
-  based on b96729a0732fb99e2bb1bddaec14985a807ae81b. Preserve review_inputs separately.
-- Dev48 release authority fetches an exact commit from its configured GitHub origin.
-  No permission to publish the private reconstructed source there. A private
-  source qualification/installation route or separately authorized sanitized public
-  candidate is necessary. Never circumvent that boundary with a broad token.
+- Owner-approved public review branch now exists; 1,808 reachable named blobs
+  scanned for common credential patterns before publication. The three matched
+  fixture blobs exactly matched earlier public releases. Heuristic scan only.
+  The private checkpoint and untracked review inputs remain preserved.
+- Verified candidate 0dd76bce78e6ede9b4db177f05d9b48ef61fe023:
+  1,615 passed, 132 skipped, 0 failed; reproducible package SHA-256
+  e94d25e85e0452f8a119e33aeb26a790112e4717f6c9f931ac6cea80fe581049.
+- Earlier installed guest self-test failed because the public MCP report
+  intentionally omits native pool identities. Corrected fixture verifies the
+  root-held report and actual guest OS accounts without widening MCP exposure.
+- Earlier claimed-paths guest passed 14/15 checks; the newer restart exclusion
+  code was not recognized by the fixture. Updated assertion requires a safe
+  refusal, no new job row and an unquiesced previous job. The expanded six-slot
+  test then failed on old two-slot disk defaults; now uses production floors.
+- Dec 1: live Dev48 responds after a reboot, but repeated lab starts terminate
+  at approximately 45 seconds with an empty guest log and a start_failed row.
+  Owner journal confirms broker TimeoutError. The 45-second caller budget
+  overlaps a 45-second ACL archive download and two 60-second ISO builds.
+  The precise failing preparation stage in Dev48 remains unconfirmed.
+- Candidate recovery correction: bounded 300-second lab-start reply budget,
+  other lab read budgets unchanged; signed-index-verified private ACL archive
+  reuse; typed preparation/launch errors, durable failure reason, and removal
+  of media staging only after native quiescence. Focused run:
+  51 passed, 3 subtests, exit 0. This is source-only, not live repair.
+- Dev48 still owns the root lab launcher. The candidate fix cannot replace it
+  merely by uploading source. Retain the signed/owner-approved activation
+  boundary; qualify the package in a disposable guest or separately qualify a
+  minimal installer maintenance release. Do not treat a source test as
+  installed-service qualification.
 - Feature freeze: complete only remaining checkout isolation, verified runner
   lifecycle, release qualification and necessary defect corrections.
 

@@ -527,7 +527,7 @@ def reviewed_install_hooks(archive, paths):
     return configs if set(configs) == wanted and {value[0] for value in configs.values()} <= programs else None
 
 
-def fetch_verified_archive(name, folder, *, max_bytes, run=real_run, fetch=subprocess.run):
+def fetch_verified_archive(name, folder, *, max_bytes, run=real_run, fetch=subprocess.run, cache_dir=None):
     """Fetch one signed Ubuntu archive without invoking dpkg or using the installed package state."""
     meta = package_info([name], run).get(name, {})
     version = meta.get("version", "")
@@ -537,6 +537,17 @@ def fetch_verified_archive(name, folder, *, max_bytes, run=real_run, fetch=subpr
     hashes = sha256_of_version(name, version, run)
     if len(hashes) != 1:
         raise RuntimeError("package_source_ambiguous")
+    # The signed Ubuntu index is authoritative even for cached bytes.
+    # Cache at most one bounded archive per fixed package name, privately.
+    if cache_dir is not None:
+        from .. import vault
+        cache_dir = vault._private_folder(cache_dir)
+        try:
+            cached = vault._read_private(cache_dir / (name + ".deb"), max_bytes)
+        except FileNotFoundError:
+            cached = b""
+        if cached and {hashlib.sha256(cached).hexdigest()} == hashes:
+            return cached
     fetch(["/usr/bin/apt-get", "-q", *SAFE_OPTS, "download", "--", pin], cwd=folder, env=ENV, check=True,
           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
     files = list(Path(folder).glob(name + "_*.deb"))
@@ -545,6 +556,8 @@ def fetch_verified_archive(name, folder, *, max_bytes, run=real_run, fetch=subpr
     contents = files[0].read_bytes()
     if {hashlib.sha256(contents).hexdigest()} != hashes:
         raise RuntimeError("downloaded_file_does_not_match_the_signed_index")
+    if cache_dir is not None:
+        vault._write_atomic(cache_dir, name + ".deb", contents)
     return contents
 
 

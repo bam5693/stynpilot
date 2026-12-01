@@ -272,6 +272,51 @@ class GuestCacheTests(unittest.TestCase):
 
 
 class MediaAndUnitTests(unittest.TestCase):
+    def test_lab_start_timeout_covers_preparation_without_expanding_read_timeouts(self):
+        from stynpilot.broker.service import BrokerClient
+        client = BrokerClient("/unused")
+        with patch.object(client, "_ask", return_value={"result": {}}) as ask:
+            client.runner("lab_start", {})
+            self.assertEqual(ask.call_args.args[1], 300)
+            client.runner("lab_jobs", {})
+            self.assertEqual(ask.call_args.args[1], 45)
+
+    def test_signed_archive_cache_revalidated_before_reuse(self):
+        from stynpilot.broker import apt
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cache = folder / "cache"
+            work = folder / "downloads"
+            work.mkdir()
+            archive = b"synthetic verified acl"
+            digest = hashlib.sha256(archive).hexdigest()
+            def download(*args, **kwargs):
+                (work / "acl_test_amd64.deb").write_bytes(archive)
+            fetch = Mock(side_effect=download)
+            with patch.object(apt, "package_info", return_value={"acl": {"version": "1.0"}}), \
+                    patch.object(apt, "untrusted_sources", return_value=False), \
+                    patch.object(apt, "insecure_config", return_value=False), \
+                    patch.object(apt, "origin_is_ubuntu", return_value=True), \
+                    patch.object(apt, "sha256_of_version", return_value={digest}) as index:
+                self.assertEqual(apt.fetch_verified_archive("acl", work, max_bytes=1024,
+                                 cache_dir=cache, fetch=fetch), archive)
+                self.assertEqual(apt.fetch_verified_archive("acl", work, max_bytes=1024,
+                                 cache_dir=cache, fetch=fetch), archive)
+                fetch.assert_called_once()
+                self.assertEqual(index.call_count, 2)
+                # A changed archive/index cannot be accepted from either source.
+                index.return_value = {hashlib.sha256(b"updated archive").hexdigest()}
+                with self.assertRaisesRegex(RuntimeError, "signed_index"):
+                    apt.fetch_verified_archive("acl", work, max_bytes=1024,
+                                               cache_dir=cache, fetch=fetch)
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_media_reports_dependency_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fetch = Mock(side_effect=subprocess.TimeoutExpired("apt", 45))
+            with self.assertRaisesRegex(lab_guest.GuestError, "lab_guest_acl_download_timeout"):
+                lab_guest.media(SOURCE, COMMIT, DIGEST, Path(tmp), fetch_archive=fetch)
+
     def test_media_from_the_verified_archive_and_fixed_text(self):
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(folder, True))
@@ -411,6 +456,23 @@ class LabStartGuestTests(unittest.TestCase):
         self.assertEqual(self.call("lab_job_status", job=row["id"])["result"]["state"], "passed")
         self.assertIn("STYNPILOT_CLAIMED_PATHS_OK", self.call("lab_job_output", job=row["id"], offset=0,
                                                               limit=512)["result"]["text"])
+
+    def test_failed_media_records_typed_reason_and_releases_only_after_quiescence(self):
+        self.jobs.enroll("assistant")
+        self.backend.idle.return_value = True
+        def fail(source, commit, digest, folder, **kwargs):
+            self.assertEqual(kwargs["cache_dir"], self.root / "dev-lab" / "verified-prereqs")
+            (folder / "media").mkdir()
+            raise lab_guest.GuestError("lab_guest_acl_download_timeout")
+        with patch.object(lab_guest, "media", side_effect=fail):
+            result = self.start()
+        self.assertEqual(result["error"], "lab_guest_acl_download_timeout")
+        row, = self.jobs.jobs("assistant")["jobs"]
+        self.assertEqual(row["state"], "start_failed")
+        self.assertEqual(row["start_error"], "lab_guest_acl_download_timeout")
+        self.assertFalse(managed_activity.held(self.root))
+        self.assertFalse((self.jobs._folder(row["id"]) / "media").exists())
+        self.backend.start_guest.assert_not_called()
 
     def test_refused_without_tools_verified_image_or_headroom(self):
         self.jobs.enroll("assistant")

@@ -288,7 +288,7 @@ runcmd:
 
 
 def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=subprocess.run,
-          fetch_archive=apt.fetch_verified_archive):
+          fetch_archive=apt.fetch_verified_archive, cache_dir=None):
     """Root builds the two read-only ISOs from fixed text and the already digest-verified source archive."""
     dev_lab_policy.scenario_request(commit, SCENARIO)
     if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -302,7 +302,10 @@ def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=sub
     try:
         prereq = work / "downloads"
         prereq.mkdir(mode=0o700)
-        acl = fetch_archive("acl", prereq, max_bytes=1 << 20)
+        options = {} if cache_dir is None else {"cache_dir": cache_dir}
+        acl = fetch_archive("acl", prereq, max_bytes=1 << 20, **options)
+    except subprocess.TimeoutExpired:
+        raise GuestError("lab_guest_acl_download_timeout") from None
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         raise GuestError("lab_guest_acl_archive_unverified") from None
     (work / "payload" / "source.tar").write_bytes(source)

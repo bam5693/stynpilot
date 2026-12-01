@@ -219,11 +219,19 @@ def main(src):
     checks["caller_chosen_id_used"] = orphan["job_id"] == chosen
     fresh = jobs.JobRunner(state, owner_uid=owner.pw_uid, home=str(home), backend=jobs.SystemdBackend(), gate=False,
                            projects_dir=str(projects), version="check")
+    # The new durable slot-reuse guard may refuse before the workspace
+    # exclusion check. Require a specific safe refusal, the orphan still
+    # unquiesced, and no new job row or unit admitted.
+    before = {row["id"] for row in fresh._db.execute("select id from jobs")}
     try:
         fresh._start(str(ws), "npm-test", ("/bin/true",), {"seconds": 60, "memory_mb": 256, "tasks": 32, "writes": True}, 60)
         checks["restart_still_excludes"] = False
     except jobs.JobError as error:
-        checks["restart_still_excludes"] = error.code == "workspace_busy_with_delegated_coding"
+        evidence["restart_admission_refusal"] = error.code
+        after = {row["id"] for row in fresh._db.execute("select id from jobs")}
+        checks["restart_still_excludes"] = (error.code in (
+            "workspace_busy_with_delegated_coding", "runner_previous_job_stop_unverified")
+            and before == after and not fresh.stopped(chosen))
     settled = fresh.settle(chosen)
     for _ in range(50):
         if settled["stopped"]:
@@ -239,6 +247,20 @@ def main(src):
         checks["settled_id_can_never_start"] = ghost["stopped"] is True and error.code == "job_id_in_use"
     jr.wait(chosen, 30)
 
+    # Qualify all six identities using the exact candidate's production
+    # systemd backend. The installed-service fixture remains separate.
+    from stynpilot import runner_capacity
+    six = jobs.JobRunner(state, owner_uid=owner.pw_uid, home=str(home),
+                         backend=jobs.SystemdBackend(), gate=True, max_running=6,
+                         projects_dir=str(projects), version="check")
+    report = six.selftest()
+    names = runner_capacity.pool_names(runner.RUN_USER, 6)
+    ids = [[pwd.getpwnam(name).pw_uid, pwd.getpwnam(name).pw_gid] for name in names]
+    checks["six_runner_confinement"] = (report["ok"] and not report["failed"]
+        and not report.get("unverified") and len(report["passed"]) >= 22
+        and runner_capacity.verified_pool(report, names, ids) and six.gate_open())
+    evidence["six_runner_checks"] = {"checks": report["passed"], "failed": report["failed"],
+                                    "slots": report["slot_checks"]}
     evidence["checks"] = checks
     print(json.dumps(evidence, sort_keys=True, default=str))
     listener.close()

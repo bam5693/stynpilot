@@ -2011,6 +2011,15 @@ class Executor:
                 return inference_fence.attest(self.owner_uid)
             except (OSError, KeyError, managed_activity.ActivityError) as error:
                 raise ExecutionDenied(getattr(error, "code", "inference_fence_unavailable")) from None
+        if call == "workspace_fence_identity":
+            # Dev51: the owner service cannot see root ownership through its user namespace (workspace_fence.owner).
+            if args or self.jobs is None:
+                raise ExecutionDenied("workspace_edit_fence_unavailable")
+            from .. import workspace_fence
+            try:
+                return workspace_fence.attest(self.owner_uid)
+            except (OSError, KeyError, managed_activity.ActivityError) as error:
+                raise ExecutionDenied(getattr(error, "code", "workspace_edit_fence_unavailable")) from None
         if call in {"user_service_change", "software_install_routine", "software_artifact_change",
                     "deps_fetch_npm", "lab_fetch", "lab_start", "run", "coding_run", "inference_claim",
                     "local_ai_runtime_start"}:

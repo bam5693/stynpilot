@@ -25,20 +25,38 @@ def provision(uid):
 
 
 @contextmanager
-def _hold(folder, gid, authority):
+def _hold(folder, gid, authority, attestation=None):
     try:
-        with inference_fence._lease(folder, gid, authority, exclusive=True):
+        with inference_fence._lease(folder, gid, authority, exclusive=True, attestation=attestation):
             yield
     except ActivityError as error:
         code = ("workspace_edit_or_admission_busy" if error.code == "inference_worker_busy"
+                else "workspace_edit_fence_untrusted" if error.code == "inference_fence_untrusted"
                 else "workspace_edit_fence_unavailable")
         raise ActivityError(code) from None
 
 
-def owner():
+def attest(uid):
+    """Root: the exact directory and lock inodes, as seen outside the owner service's namespaces (see owner())."""
+    if os.geteuid() != 0 or type(uid) is not int or uid <= 0:
+        raise ActivityError("workspace_fence_untrusted")
+    return inference_fence._attest(FOLDER, pwd.getpwuid(uid).pw_gid, 0)
+
+
+def owner(attestation):
+    """Dev51 fix: the owner service is a sandboxed systemd USER service (ProtectSystem/PrivateTmp), which runs it in its
+    own user namespace where root-owned files appear owned by the overflow uid (nobody). Checking ``st_uid == 0`` there
+    always failed, so every workspace edit was refused with workspace_edit_fence_unavailable while root-side job
+    admission worked. Like the inference worker lease, the owner now checks the exact directory and lock inodes that the
+    root installer reports (``workspace_fence_identity``) instead of the uid. Group, mode, link count, size and the
+    held-inode-equals-name checks are unchanged; there is no fallback without an attestation."""
     if os.geteuid() == 0:
         raise ActivityError("workspace_fence_untrusted")
-    return _hold(FOLDER, os.getegid(), 0)
+    if (type(attestation) is not dict or attestation.keys() != {"directory", "worker_lock"}
+            or any(type(pair) is not list or len(pair) != 2 or any(type(n) is not int or n <= 0 for n in pair)
+                   for pair in attestation.values())):
+        raise ActivityError("workspace_edit_fence_untrusted")
+    return _hold(FOLDER, os.getegid(), 0, attestation)
 
 
 def installer(uid):

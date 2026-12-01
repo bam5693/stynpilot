@@ -532,7 +532,8 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
         from . import workspace_fence
         runner_tools = dict(broker=broker, projects_dir=os.path.join(home, "StyNpilot-Projects"), vault=service.vault,
                             archive_store=archives, inference_reconcile=30,
-                            workspace_edit_lease=workspace_fence.owner if isinstance(broker, BrokerClient) else None)
+                            workspace_edit_lease=((lambda: workspace_fence.owner(broker.runner("workspace_fence_identity", {})))
+                                                  if isinstance(broker, BrokerClient) else None))
         from .job_queue import Queue, Dispatcher
         try:
             service._job_queue = Queue(state / "job-queue.sqlite3")

@@ -297,6 +297,7 @@ class LabJobs:
             row["source_fingerprint"] = source_fingerprint
         _write(folder / "job.json", row)
         managed_activity.claim(self.state, "dev_lab", job)
+        stage = "staging"
         try:
             # The private ancestor protects this inode on the host. The worker can
             # read it solely through the exact read-only service bind mount.
@@ -305,14 +306,28 @@ class LabJobs:
             vault._write_atomic(folder, "dispatch", b"")
             if guest:
                 from . import lab_guest
-                lab_guest.media(source, commit, artifact_sha256, folder)
+                stage = "media"
+                lab_guest.media(source, commit, artifact_sha256, folder,
+                                cache_dir=self.root / "verified-prereqs")
+                stage = "launch"
                 self.backend.start_guest(row, folder, image)
             else:
+                stage = "launch"
                 self.backend.start(row, folder)
-        except (OSError, LabError, subprocess.SubprocessError, vault.VaultError) + _guest_errors():
+        except (OSError, LabError, subprocess.SubprocessError, vault.VaultError) + _guest_errors() as error:
+            # Keep a bounded, typed diagnostic in the caller's durable job
+            # record; never copy command output, paths or exception text.
+            code = "lab_start_" + stage + "_failed"
+            if stage == "media" and isinstance(error, _guest_errors()) and error.code in (
+                    "lab_guest_acl_download_timeout", "lab_guest_acl_archive_unverified",
+                    "lab_source_digest_required", "lab_source_digest_mismatch"):
+                code = error.code
+            elif isinstance(error, subprocess.TimeoutExpired):
+                code = "lab_start_" + stage + "_timeout"
+            row["start_error"] = code
             self._request_stop(row, "start_failed")
             self.reconcile()
-            raise LabError("lab_start_failed") from None
+            raise LabError(code) from None
         row["state"] = "running"
         _write(folder / "job.json", row)
         return self._public(row)
@@ -367,6 +382,13 @@ class LabJobs:
             _write(folder / "job.json", row)
         for name in ("source.tar", "result", "seed.iso", "payload.iso"):
             (folder / name).unlink(missing_ok=True)
+        # Media preparation can fail before its own cleanup. Only remove
+        # the fixed staging directory after native quiescence is proven.
+        media = folder / "media"
+        if media.is_symlink():
+            media.unlink()
+        elif media.exists():
+            shutil.rmtree(media)
         cleanup = getattr(self.backend, "cleanup", None)
         if cleanup is not None and row.get("scenario", PROFILE) != PROFILE:
             cleanup(current)                         # the guest's disk overlay, only after proven quiescence

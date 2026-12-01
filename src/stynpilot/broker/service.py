@@ -707,8 +707,13 @@ class BrokerClient:
 
     def runner(self, call, args=None):
         """GREEN runner operations on the owner-only socket (no approval): status, self-test, run, jobs, output, cancel."""
+        # Guest preparation includes a verified archive download (45 s),
+        # two ISO builds (60 s each), and a bounded systemd launch. A
+        # 45-second client deadline can expire before preparation reports
+        # its result, mislabeling a healthy installer as unavailable.
         timeout = {"inference_validate": 5, "software_install_routine": 300,
-                   "local_ai_runtime_capture": 660}.get(call, 45 if call in LAB_CALLS else 120)
+                   "local_ai_runtime_capture": 660, "lab_start": 300}.get(
+                       call, 45 if call in LAB_CALLS else 120)
         return self._ask({"op": "runner", "call": call, "args": args or {}}, timeout)["result"]
 
     def install_routine(self, client, packages, *, confirm):

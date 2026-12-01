@@ -1,5 +1,20 @@
 # StyNpilot development handoff
 
+## Dev53 front door (Claude branch `claude/dev53`, base Dev52 `176ceab`, package `0.1.0~dev53`)
+
+Design and evidence: [DEV53_FRONT_DOOR.md](DEV53_FRONT_DOOR.md). In this candidate:
+- Every registered MCP tool is also an operation with the tool's exact name (89 bridged), via the tool's own function and
+  SDK argument validation; new `stynpilot_read` (read-only operations only, images shown as images); capabilities
+  `prefix` / `names_only`; step-up challenge also through `stynpilot_invoke` / `stynpilot_read`. Nothing hidden or removed.
+- Installer: `lab_checkout_self` added to `lab.CALLS`. It was mapped but never routed (`runner_call_unknown`), so private
+  per-assistant checkouts (`commander_request_workspace_authorization name=stynpilot-dev-self` +
+  `workspace_checkout_stynpilot independent=true`) could not work on any installed version.
+
+Evidence (Claude cloud workspace, root, Python 3.13, MCP 1.30.0): full `tests/` 1644 passed, 48 failed, 93 skipped;
+Dev52 `176ceab` in the same environment 1631 passed, 48 failed; identical failing sets (root/loopback/lab fixtures).
+Next: independent review, publication of the exact commit, authority build + suite, owner activation. Then live front-door
+checks by ChatGPT, Claude and Codex, then Dev54 lists only the five tools.
+
 ## Dev48 workforce candidate (Claude branch `claude/dev48`, base Dev47 `31610b8`, package `0.1.0~dev48`)
 
 Running handoff and full plan: [DEV48_HANDOFF.md](DEV48_HANDOFF.md). In this candidate:

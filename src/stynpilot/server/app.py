@@ -167,5 +167,10 @@ def create_server(*, router, resource_url, allowed_hosts=None, propose=None, dia
         from .runner_tools import register as register_runner
         register_runner(server, router=router, bearer=_bearer, clients=propose["clients"], store=propose["store"],
                         approval_url=propose.get("approval_url"), **runner)
+        # Dev53: every registered tool is also reachable through stynpilot_invoke / stynpilot_read (same checks).
+        from ..board import TOOLS as BOARD_TOOLS
+        from .capabilities import bridge_registered_tools
+        from .propose_tools import PROPOSE_ONLY_TOOLS
+        bridge_registered_tools(server, guarded=PROPOSE_ONLY_TOOLS | frozenset(BOARD_TOOLS))
 
     return server

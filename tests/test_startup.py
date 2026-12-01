@@ -238,6 +238,14 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(denied.status_code, 403)
         self.assertIn('error="insufficient_scope"', denied.headers["www-authenticate"])
         self.assertIn('scope="health.read workspace.propose"', denied.headers["www-authenticate"])
+        # Dev53: the same guarded tool through the front door gets the same challenge, a read does not
+        for door in ("stynpilot_invoke", "stynpilot_read"):
+            denied = client.post("/mcp", headers={**MCP_HEADERS, "Authorization": self.token(scope="health.read")}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": door, "arguments": {
+                    "device_id": DEVICE, "operation": "commander_request_software_install", "version": 1,
+                    "arguments": {"software": "htop"}}}})
+            self.assertEqual(denied.status_code, 403, door)
+            self.assertIn('error="insufficient_scope"', denied.headers["www-authenticate"])
         # ...and it still reads (health) and searches (GREEN) with that token
         self.assertEqual(client.post("/mcp", headers={**MCP_HEADERS, "Authorization": self.token(scope="health.read")}, json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",

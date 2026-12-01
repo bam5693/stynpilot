@@ -1,9 +1,18 @@
-"""Fixed, versioned operation contracts for MCP clients that cache tool lists."""
+"""Fixed, versioned operation contracts for MCP clients that cache tool lists.
 
+Dev53: the stable front door is ``stynpilot_capabilities`` (discover), ``stynpilot_read`` (read-only operations) and
+``stynpilot_invoke`` (any operation). Every other registered MCP tool is also published as an operation with exactly
+the tool's name, so any legacy tool ``x`` can be called as ``stynpilot_invoke(operation="x", version=1, arguments=...)``
+with the same arguments minus ``device_id``. The bridge runs the tool's own registered function after the SDK's own
+argument validation, so its authorization, rate limits, audit lines and phone approvals are the same code path.
+"""
+
+import base64
+import json
 from dataclasses import dataclass
 from typing import Annotated, Callable, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, create_model
 
 from .diag_tools import NOT_AUTHORIZED, READ_ONLY
 from .router import AccessDenied
@@ -570,14 +579,112 @@ class Operation:
     scope: str
     model: type[EmptyInput]
     handler: Callable[..., dict]
+    read_only: bool = False
 
 
-def manifest(operations):
+# The tools that make up the stable front door; they are never bridged to themselves.
+FRONT_DOOR = frozenset({"stynpilot_capabilities", "stynpilot_invoke", "stynpilot_read"})
+
+# Dev53: dotted operations that only read. ``stynpilot_read`` refuses everything else. Bridged legacy tools are
+# read-only exactly when their MCP tool is annotated readOnlyHint=True.
+READ_OPERATIONS = frozenset({
+    "runner.status", "capabilities.readiness", "workspace.list", "workspace.deckplay-checkout-preview",
+    "dev-lab.evidence", "dev-lab.status", "dev-lab.jobs", "dev-lab.job-status", "local-ai.readiness",
+    "local-ai.status", "local-ai.settlement-status", "deps.fetch-status", "job.list", "job.status", "job.output",
+    "browser.screenshot", "local-ai.runtime-status", "power.status", "repository.archive-status",
+    "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
+    "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",
+    "hardware.inventory", "services.discover-system", "services.system-status", "services.discover",
+    "services.status", "services.profile-status", "software.safe-installs", "software.installed-any",
+    "software.foreign-recovery-status", "toolchain.detect", "toolchain.profile", "screen.profile", "wol.profile",
+    "fan.profile", "fan.status", "vm.profile", "vm.list", "containers.profile", "containers.engine-status",
+    "adapter.list", "flatpak.profile", "flatpak.list", "hardware.profile", "desktop.profile",
+    "desktop.session-status", "services.system-profile", "software.artifact-status",
+    "repository.archive-shares", "board.list", "board.summary",
+})
+
+
+def manifest(operations, prefix="", names_only=False):
+    if names_only:          # Dev53: a short index; ask again with prefix=<name> for one operation's full schema
+        return {"api_version": API_VERSION, "operations": [
+            {"name": op.name, "permission": op.permission, "read_only": op.read_only,
+             "required": sorted(op.model.model_json_schema().get("required", ()))}
+            for op in operations if op.name.startswith(prefix)]}
     return {"api_version": API_VERSION, "operations": [
         {"name": op.name, "version": op.version, "permission": op.permission,
-         "required_scope": op.scope, "input_schema": op.model.model_json_schema()}
-        for op in operations
+         "required_scope": op.scope, "read_only": op.read_only, "input_schema": op.model.model_json_schema()}
+        for op in operations if op.name.startswith(prefix)
     ]}
+
+
+class BridgedInput(BaseModel):
+    """A legacy tool's own arguments minus ``device_id``; unknown keys are refused (the tool ignored them)."""
+    model_config = ConfigDict(extra="forbid")
+
+
+def _plain_result(result):
+    """Image-returning legacy tools (``[Image, json]``) become one JSON object with base64 images."""
+    if isinstance(result, dict):
+        return result
+    if not isinstance(result, (list, tuple)):
+        return {"ok": False, "error": "capability_result_unsupported"}
+    reply, images = {}, []
+    for part in result:
+        data, fmt = getattr(part, "data", None), getattr(part, "_format", None) or getattr(part, "format", None)
+        if isinstance(data, (bytes, bytearray)):
+            images.append({"format": fmt or "png", "data_base64": base64.b64encode(bytes(data)).decode()})
+        elif isinstance(part, str):
+            try:
+                value = json.loads(part)
+            except ValueError:
+                value = None
+            if isinstance(value, dict):
+                reply.update(value)
+        elif isinstance(part, dict):
+            reply.update(part)
+    reply.setdefault("ok", True)
+    if images:
+        reply["images"] = images
+    return reply
+
+
+def bridge_tool(tool, *, guarded):
+    """One registered MCP tool as an operation with the same name, arguments (minus device_id) and checks."""
+    meta = tool.fn_metadata
+    fields = meta.arg_model.model_fields
+    if any(field.alias not in (None, name) for name, field in fields.items()):
+        raise ValueError("Aliased tool arguments cannot be bridged: %s" % tool.name)
+    takes_device = "device_id" in fields
+    model = create_model("Bridged_" + tool.name, __base__=BridgedInput,
+                         **{name: (field.annotation, field) for name, field in fields.items() if name != "device_id"})
+
+    def handler(device_id, **arguments):
+        if takes_device:
+            arguments["device_id"] = device_id
+        try:
+            parsed = meta.arg_model.model_validate(meta.pre_parse_json(arguments))  # the SDK's own validation
+        except ValidationError:
+            return {"ok": False, "error": "capability_arguments_invalid"}
+        return _plain_result(tool.fn(**parsed.model_dump_one_level()))
+
+    read_only = bool(tool.annotations is not None and tool.annotations.readOnlyHint is True)
+    return Operation(tool.name, 1, "YELLOW" if tool.name.startswith("commander_request_") else "GREEN",
+                     "workspace.propose" if tool.name in guarded else "health.read", model, handler, read_only)
+
+
+def bridge_registered_tools(server, *, guarded):
+    """Publish every registered tool (except the front door) as an operation; returns the added names."""
+    operations = getattr(server, "stynpilot_operations", None)
+    if operations is None:
+        return ()
+    known = {op.name for op in operations}
+    added = []
+    for tool in server._tool_manager.list_tools():
+        if tool.name in FRONT_DOOR or tool.name in known:
+            continue
+        operations.append(bridge_tool(tool, guarded=guarded))
+        added.append(tool.name)
+    return tuple(added)
 
 
 def invoke(operations, device_id, name, version, arguments):
@@ -592,10 +699,20 @@ def invoke(operations, device_id, name, version, arguments):
 
 
 def register(server, *, operations, run, bearer, router):
+    # Dev53: a list, so every tool registered afterwards can be published too (bridge_registered_tools).
+    operations = server.stynpilot_operations = [*operations]
+    for index, op in enumerate(operations):
+        if op.name in READ_OPERATIONS and not op.read_only:
+            operations[index] = Operation(op.name, op.version, op.permission, op.scope, op.model, op.handler, True)
+
     @server.tool(name="stynpilot_capabilities", title="Discover versioned StyNpilot operations", annotations=READ_ONLY,
-                 description="List operation versions, input schemas and permissions for the stable StyNpilot interface.")
-    def discover(device_id: str) -> dict:
-        return run("stynpilot_capabilities", device_id, lambda owner: manifest(operations), write=False)
+                 description=("List operation versions, input schemas and permissions for the stable StyNpilot interface. "
+                              "Every other StyNpilot tool is also an operation with the same name and arguments "
+                              "(minus device_id). Optional prefix filters by operation name, e.g. 'workspace'; "
+                              "names_only=true gives a short index without schemas."))
+    def discover(device_id: str, prefix: Annotated[str, Field(max_length=64)] = "", names_only: bool = False) -> dict:
+        return run("stynpilot_capabilities", device_id, lambda owner: manifest(operations, prefix, names_only),
+                   write=False)
 
     @server.tool(name="stynpilot_invoke", title="Call a versioned StyNpilot operation",
                  description="Call one operation from stynpilot_capabilities using its exact input schema. Each operation keeps its own authorization and phone-approval requirements.")
@@ -609,3 +726,45 @@ def register(server, *, operations, run, bearer, router):
         except AccessDenied:
             return NOT_AUTHORIZED
         return invoke(operations, device_id, operation, version, arguments)
+
+    @server.tool(name="stynpilot_read", title="Read through a versioned StyNpilot operation", annotations=READ_ONLY,
+                 description=("Call one read-only operation from stynpilot_capabilities (read_only: true), such as "
+                              "workspace_read, job_output, computer_logs or approvals.pending. Changes nothing; "
+                              "anything else is refused, use stynpilot_invoke for it."))
+    def read(device_id: str, operation: Annotated[str, Field(max_length=64)], version: StrictInt = 1,
+             arguments: Optional[dict] = None):
+        header = bearer()
+        if header is None:
+            return NOT_AUTHORIZED
+        try:
+            router.authorize_read(header, device_id)
+        except AccessDenied:
+            return NOT_AUTHORIZED
+        op = next((item for item in operations if item.name == operation and item.version == version), None)
+        if op is None:
+            return {"ok": False, "error": "capability_unknown_or_version_unsupported"}
+        if not op.read_only:
+            return {"ok": False, "error": "capability_not_read_only_use_stynpilot_invoke"}
+        result = invoke(operations, device_id, operation, version, arguments or {})
+        return _with_images(result)
+
+
+def _with_images(result):
+    """Show base64 PNGs (legacy images, browser.screenshot) to the assistant as images, the rest as JSON."""
+    from mcp.server.fastmcp.utilities.types import Image
+    if not isinstance(result, dict):
+        return result
+    pngs = [item.get("data_base64") for item in result.get("images") or () if isinstance(item, dict)]
+    if not pngs and isinstance(result.get("result"), dict) and isinstance(result["result"].get("png_base64"), str):
+        pngs = [result["result"]["png_base64"]]
+    if not pngs:
+        return result
+    try:
+        images = [Image(data=base64.b64decode(data, validate=True), format="png") for data in pngs if isinstance(data, str)]
+    except ValueError:
+        return result
+    text = dict(result)
+    text.pop("images", None)
+    if isinstance(text.get("result"), dict):
+        text["result"] = {k: v for k, v in text["result"].items() if k != "png_base64"}
+    return [*images, json.dumps(text)]

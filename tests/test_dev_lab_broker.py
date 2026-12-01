@@ -93,6 +93,12 @@ class LabBrokerTests(unittest.TestCase):
         jobs.workspace_allowed.return_value = False
         with self.assertRaisesRegex(ExecutionDenied, "workspace_not_authorized"):
             self.executor._lab_checkout_self("assistant", "bam5693/stynpilot", COMMIT, DIGEST)
+        # Dev53: the runner call the owner tool sends must reach it (it used to stop at runner_call_unknown)
+        jobs.workspace_allowed.return_value = True
+        with patch.object(self.executor, "_workspace_git_bundle", return_value=b"verified"):
+            routed = self.call("lab_checkout_self", repository="bam5693/stynpilot", commit=COMMIT, bundle_sha256=DIGEST)
+        self.assertNotEqual(routed.get("error"), "runner_call_unknown", routed)
+        self.assertEqual(routed["result"]["workspace"], repo_git.checkout_name("assistant"), routed)
 
     def test_deckplay_checkout_requires_passkey_and_exact_plan_once(self):
         from stynpilot import deckplay_snapshot, repo_git

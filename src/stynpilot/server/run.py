@@ -67,6 +67,9 @@ MAX_STEP_UP_BODY = 65536
 MAX_STEP_UP_BUFFERS = 8                # at most this many bodies are held in memory at once
 
 
+FRONT_DOOR_TOOLS = frozenset({"stynpilot_invoke", "stynpilot_read"})
+
+
 class ScopeChallenge:
     """ASGI wrapper that makes the OAuth challenge say which scopes the endpoint needs (RFC 6750 ``scope``).
 
@@ -125,6 +128,11 @@ class ScopeChallenge:
                 name = params.get("name") if isinstance(params, dict) else None
                 if isinstance(name, str):
                     called.add(name)
+                # Dev53: a guarded legacy tool called through the front door gets the same step-up challenge.
+                arguments = params.get("arguments") if isinstance(params, dict) else None
+                operation = arguments.get("operation") if isinstance(arguments, dict) else None
+                if name in FRONT_DOOR_TOOLS and isinstance(operation, str):
+                    called.add(operation)
         return bool(called & self.guarded)
 
     async def __call__(self, scope, receive, send):

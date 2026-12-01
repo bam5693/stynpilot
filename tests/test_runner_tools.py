@@ -217,7 +217,8 @@ class RunnerToolTests(unittest.TestCase):
                 ("dev-lab.evidence", {"job_id": "a" * 32, "limit": "10"}, "capability_arguments_invalid"),
                 ("dev-lab.evidence", {"job_id": "a" * 32, "client": "claude-connector"}, "capability_arguments_invalid"),
                 ("dev-lab.evidence", {"job_id": "a" * 32, "offset": False}, "capability_arguments_invalid"),
-                ("job_run", {}, "capability_unknown_or_version_unsupported")):
+                ("job_run", {}, "capability_arguments_invalid"),          # Dev53: legacy tools are operations too
+                ("no_such_tool", {}, "capability_unknown_or_version_unsupported")):
             self.assertEqual(invoke(operation, arguments)["error"], code)
         self.assertFalse(invoke("workspace.list", {}, version=2)["ok"])
         self.assertFalse(invoke("dev-lab.evidence", {"job_id": "a" * 32}, "readonly")["ok"])

@@ -4,7 +4,7 @@ set -eu
 umask 077
 test "$#" -ge 1 && test "$#" -le 2
 if [ "$#" -eq 2 ]; then
-    case "$2" in --fault-cases|--power-case|--limits-case|--oom-case|--upgrade-case|--lab-mcp-case|--archive-mcp-case|--repository-auth-case|--deckplay-checkout-case) ;; *) exit 2;; esac
+    case "$2" in --fault-cases|--power-case|--limits-case|--oom-case|--upgrade-case|--lab-mcp-case|--six-runner-case|--archive-mcp-case|--repository-auth-case|--deckplay-checkout-case) ;; *) exit 2;; esac
 fi
 package=$(realpath "$1")
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -32,7 +32,7 @@ if [ "${2-}" = --deckplay-checkout-case ]; then
         cp "$STYNPILOT_DEV30_BASELINE" "$run/payload/dev30.deb"
     fi
 fi
-if [ "${2-}" = --lab-mcp-case ] || [ "${2-}" = --deckplay-checkout-case ]; then
+if [ "${2-}" = --lab-mcp-case ] || [ "${2-}" = --six-runner-case ] || [ "${2-}" = --deckplay-checkout-case ]; then
     cp "$repo/tools/dev/guest-lab-mcp.py" "$run/payload/"
     (
         cd "$dev_dir/cache/lab-guest-debs"
@@ -81,7 +81,7 @@ if [[ -e /mnt/stynpilot-fixture/power-case ]]; then fixture+=(--power-case); fi
 if [[ -e /mnt/stynpilot-fixture/limits-case || -e /mnt/stynpilot-fixture/oom-case || -e /mnt/stynpilot-fixture/upgrade-case ]]; then
     fixture=(/usr/bin/python3 -IB /mnt/stynpilot-fixture/guest-limits.py)
 fi
-if [[ -e /mnt/stynpilot-fixture/lab-mcp-case ]]; then
+if [[ -e /mnt/stynpilot-fixture/lab-mcp-case || -e /mnt/stynpilot-fixture/six-runner-case ]]; then
     "${apt_local[@]}" -y --no-install-recommends install bubblewrap python3-pytest
     fixture=(/usr/bin/python3 -IB /mnt/stynpilot-fixture/guest-lab-mcp.py)
 fi

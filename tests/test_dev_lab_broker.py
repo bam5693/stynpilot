@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from stynpilot import backup, managed_activity, root_restore, vault
 from stynpilot.broker import lab
-from stynpilot.broker.executor import Executor, Runs
+from stynpilot.broker.executor import ExecutionDenied, Executor, Runs
 from stynpilot.broker.jobs import JobError, JobRunner, LocalBackend
 from stynpilot.broker.private_floor import FloorError
 from stynpilot.broker.release_authority import Authority, AuthorityError
@@ -74,6 +74,25 @@ class LabBrokerTests(unittest.TestCase):
         self.assertTrue(self.call("lab_enrollment", repository=lab.REPOSITORY)["result"]["enrolled"])
         self.assertFalse(self.call("lab_enrollment", "other", repository=lab.REPOSITORY)["result"]["enrolled"])
         self.assertEqual(self.service.handle(request)["error"], "lab_already_enrolled")
+
+    def test_dedicated_checkout_is_derived_from_authenticated_client(self):
+        from stynpilot import repo_git
+        from unittest.mock import Mock, patch
+        projects = str(self.root / "projects")
+        jobs = Mock(projects_dir=projects)
+        jobs.workspace_allowed.return_value = True
+        jobs.import_checkout.return_value = {"workspace": repo_git.checkout_name("assistant")}
+        self.executor.jobs = jobs
+        with patch.object(self.executor, "_workspace_git_bundle", return_value=b"verified") as source:
+            result = self.executor._lab_checkout_self("assistant", "bam5693/stynpilot", COMMIT, DIGEST)
+            source.assert_called_once_with("assistant", "bam5693/stynpilot", COMMIT, DIGEST)
+            jobs.import_checkout.assert_called_once_with(
+                projects + "/" + repo_git.checkout_name("assistant"), COMMIT, DIGEST,
+                b"verified", client="assistant")
+            self.assertEqual(result["workspace"], repo_git.checkout_name("assistant"))
+        jobs.workspace_allowed.return_value = False
+        with self.assertRaisesRegex(ExecutionDenied, "workspace_not_authorized"):
+            self.executor._lab_checkout_self("assistant", "bam5693/stynpilot", COMMIT, DIGEST)
 
     def test_deckplay_checkout_requires_passkey_and_exact_plan_once(self):
         from stynpilot import deckplay_snapshot, repo_git

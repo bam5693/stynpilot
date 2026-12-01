@@ -141,6 +141,37 @@ class QueueTests(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual(self.q.status("client-a", "device-a", ident)["reason"], "fresh_authorization_required")
 
+    def test_queue_storage_private_and_single_owner(self):
+        import os
+        import stat
+        path = self.root / "queue.sqlite"
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        ident = self.submit()
+        with self.assertRaises(OSError):
+            Queue(path)
+        self.assertEqual(self.q.status("client-a", "device-a", ident)["state"], "queued")
+        alias = self.root / "alias.sqlite"
+        alias.symlink_to(path)
+        with self.assertRaises(OSError):
+            Queue(alias)
+        exposed = self.root / "exposed"
+        exposed.mkdir(mode=0o755)
+        exposed.chmod(0o755)
+        with self.assertRaises(OSError):
+            Queue(exposed / "queue.sqlite")
+
+    def test_expired_uncertainty_is_never_replayed(self):
+        start = Mock(side_effect=TimeoutError())
+        ident = self.submit()
+        self.attempt(ident, dispatch=start)
+        self.now += TTL
+        self.assertEqual(self.attempt(ident, dispatch=start)["state"], "uncertain")
+        self.assertEqual(self.q.cancel("client-a", "device-a", ident)["reason"], "dispatch_outcome_unknown")
+        start.assert_called_once()
+        self.assertEqual(self.q.db.execute("select args from queued_jobs where id=?", (ident,)).fetchone()[0], "[]")
+        for _ in range(MAX_PER_CLIENT):
+            self.submit()
+
     def test_bounds_and_recipe_policy(self):
         for recipe, args in (("opencode-run", ["task.txt"]), ("git-work-commit", []),
                              ("archive-extract", ["a.tar", "out"]), ("pytest", ["-c", "/etc/passwd"])):

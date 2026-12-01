@@ -29,6 +29,7 @@ from ..broker.proof import render_summary
 from ..broker import gitlab_service
 from ..requests import RequestError
 from ..workspace import Workspace, WorkspaceError
+from .. import repo_git
 from . import capabilities
 from .clients import ClientDenied
 from .diag_tools import NOT_AUTHORIZED, RateLimit
@@ -63,7 +64,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         if header is None:
             return NOT_AUTHORIZED
         try:
-            ctx.private_workspace = False
+            ctx.bound_workspaces = set()
             if write:
                 proposer, owner = gate.check(header, device_id)
                 who, ctx.proposer = proposer.client, proposer
@@ -83,8 +84,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 router.authorize_read(header, device_id)
                 if ctx.client is not None and not clients.active(ctx.client):
                     raise ClientDenied("client_not_enrolled_or_revoked")
-            if ctx.private_workspace:
-                workspace("deckplay-hq")  # recheck after file I/O, including a possible intervening scope change
+            for name in tuple(ctx.bound_workspaces):
+                workspace(name)  # recheck every client-bound workspace after I/O
         except AccessDenied:
             return NOT_AUTHORIZED
         except ClientDenied as denied:
@@ -156,8 +157,15 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return lab_call("dev_lab_prepare", device_id, "lab_prepare", repository=repository, commit=commit, version=version)
 
     @server.tool(name="workspace_checkout_stynpilot", title="Check out the verified StyNpilot revision", annotations=WORKS,
-                 description="Populate the empty enrolled StyNpilot workspace from an exact successful lab build and its checkout_bundle_sha256. Uses the existing lab grant and never replaces files in an occupied workspace.")
-    def workspace_checkout_stynpilot(device_id: str, repository: str, commit: str, bundle_sha256: str) -> dict:
+                 description="Populate the empty enrolled StyNpilot workspace from a verified lab build. Set independent=true for your own separately authorized development checkout. Never overwrites existing files.")
+    def workspace_checkout_stynpilot(device_id: str, repository: str, commit: str, bundle_sha256: str,
+                                    independent: bool = False) -> dict:
+        if independent:
+            def work(owner):
+                workspace(repo_git.checkout_name(ctx.client))
+                return broker.runner("lab_checkout_self", {"client": ctx.client, "repository": repository,
+                                                           "commit": commit, "bundle_sha256": bundle_sha256})
+            return run("workspace_checkout_stynpilot", device_id, work, write=True)
         return lab_call("workspace_checkout_stynpilot", device_id, "lab_checkout", repository=repository,
                         commit=commit, bundle_sha256=bundle_sha256)
 
@@ -752,7 +760,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             raise WorkspaceError("workspace_name_invalid")
         if name not in [w["name"] for w in broker.runner("workspaces", {"client": ctx.client})["workspaces"]]:
             raise WorkspaceError("workspace_not_authorized")          # the installer's list is the only authority
-        ctx.private_workspace |= name == "deckplay-hq"
+        if name == "deckplay-hq" or repo_git.reserved_checkout(name):
+            ctx.bound_workspaces.add(name)
         return Workspace(os.path.join(projects, name))
 
     def mutate(name, paths, change):
@@ -817,6 +826,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             if action != "setup":
                 if type(name) is not str or not _NAME.fullmatch(name):
                     raise WorkspaceError("workspace_name_invalid")
+                if repo_git.reserved_checkout(name) and not repo_git.checkout_allowed(name, ctx.client):
+                    raise WorkspaceError("checkout_client_mismatch")
                 if not state["enabled"]:
                     raise WorkspaceError("runner_not_set_up_request_setup_first")
                 if (action == "enroll") == (name in state["workspaces"]):
@@ -855,6 +866,18 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                       summary=render_summary(payload), expires=expires.timestamp())
                 return receipt(row)
             return run("commander_request_workspace_authorization", device_id, work, write=True)
+        if name == "stynpilot-dev-self":
+            def own_checkout(owner):
+                target = repo_git.checkout_name(ctx.client)
+                state = broker.runner("status", {"client": ctx.client})
+                if not state["enabled"]:
+                    raise WorkspaceError("runner_not_set_up_request_setup_first")
+                if target in state["workspaces"]:
+                    return {"already_authorized": True, "workspace": target}
+                result = file_request(owner, device_id, action="enroll", name=target,
+                                      software="stynpilot-workspace-" + target)
+                return dict(result, workspace=target)
+            return run("commander_request_workspace_authorization", device_id, own_checkout, write=True)
         return request("commander_request_workspace_authorization", device_id, "enroll", name)
 
     @server.tool(name="commander_request_workspace_removal", title="Ask the owner to remove a project authorization", annotations=FILES_A_REQUEST,

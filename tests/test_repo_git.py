@@ -35,6 +35,24 @@ class WorkspaceGitTests(unittest.TestCase):
         self.assertEqual(tuple(args), argv[-len(args):])
         return repo_git.run(recipe, args, self.folder)
 
+    def test_client_bound_checkout_has_local_git_but_no_push_export(self):
+        from stynpilot.broker.jobs import JobRunner
+        name = repo_git.checkout_name("chatgpt-connector")
+        target = self.folder.parent / name
+        self.folder.rename(target)
+        self.folder = target
+        jr = JobRunner.__new__(JobRunner)
+        self.assertTrue(jr.workspace_allowed(str(target), "chatgpt-connector"))
+        for client in ("claude-connector", None, ""):
+            self.assertFalse(jr.workspace_allowed(str(target), client))
+        self.assertFalse(jr.workspace_allowed(str(target.parent / "stynpilot-dev-self"), "chatgpt-connector"))
+        self.assertEqual(self.run_recipe(repo_git.BRANCH, "work/independent", self.base), self.base)
+        (target / "first.txt").write_text("independent\n")
+        head = self.run_recipe(repo_git.COMMIT, "work/independent", self.base, "local change", "first.txt")
+        self.assertNotEqual(head, self.base)
+        with self.assertRaisesRegex(WorkspaceError, "git_workspace_not_bound"):
+            repo_git.run(repo_git.EXPORT, ["work/independent", head], target)
+
     def test_new_work_branch_and_exact_tracked_commit(self):
         self.assertEqual(self.run_recipe(repo_git.BRANCH, "work/one", self.base), self.base)
         (self.folder / "first.txt").write_text("tested change\n")

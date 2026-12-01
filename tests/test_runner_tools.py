@@ -852,6 +852,23 @@ class RunnerToolTests(unittest.TestCase):
         self.assertEqual(self.call("commander_request_workspace_authorization", self.d(name="app"))["error"], "already_authorized")
         self.assertEqual(self.call("commander_request_workspace_removal", self.d(name="nope"))["error"], "workspace_not_authorized")
 
+    def test_dedicated_checkout_requests_are_client_bound(self):
+        from stynpilot import repo_git
+        self.authorize("app")
+        request = self.call("commander_request_workspace_authorization", self.d(name="stynpilot-dev-self"))
+        self.assertTrue(request["ok"], request)
+        result = request["result"]
+        name = repo_git.checkout_name("chatgpt-connector")
+        self.assertEqual(result["workspace"], name)
+        self.assertEqual(self.store.payload(result["request_id"])["name"], name)
+        self.assertIn("Only the enrolled assistant", " ".join(result["summary"]))
+        denied = self.call("commander_request_workspace_authorization", self.d(name=name), "claude")
+        self.assertEqual(denied["error"], "checkout_client_mismatch")
+        other = self.call("commander_request_workspace_authorization", self.d(name="stynpilot-dev-self"), "claude")
+        self.assertTrue(other["ok"], other)
+        self.assertEqual(other["result"]["workspace"], repo_git.checkout_name("claude-connector"))
+        self.assertNotEqual(other["result"]["request_id"], result["request_id"])
+
     def test_authorization_needs_setup_first_and_a_plain_name(self):
         self.assertEqual(self.call("commander_request_workspace_authorization", self.d(name="app"))["error"],
                          "runner_not_set_up_request_setup_first")

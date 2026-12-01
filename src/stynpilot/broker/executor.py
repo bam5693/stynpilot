@@ -2328,6 +2328,7 @@ class Executor:
             "lab_enrollment": (self.lab.enrollment, ("client", "repository")),
             "lab_prepare": (self._lab_prepare, ("client", "repository", "commit", "version")),
             "lab_checkout": (self._lab_checkout, ("client", "repository", "commit", "bundle_sha256")),
+            "lab_checkout_self": (self._lab_checkout_self, ("client", "repository", "commit", "bundle_sha256")),
             "lab_fetch": (self._lab_fetch, ("client", "repository", "commit", "bundle_sha256")),
             "lab_push_ready": (self._git_push_ready, ("client", "repository", "branch", "commit", "expected")),
             "lab_credential_ready": (self._git_credential_ready, ("client", "repository")),
@@ -2363,6 +2364,14 @@ class Executor:
         bundle = self._workspace_git_bundle(client, repository, commit, bundle_sha256)
         return self.jobs.import_checkout(self._workspace_path("stynpilot"), commit, bundle_sha256, bundle)
 
+    def _lab_checkout_self(self, client, repository, commit, bundle_sha256):
+        from .. import repo_git
+        target = self._workspace_path(repo_git.checkout_name(client))
+        if not self.jobs.workspace_allowed(target, client):
+            raise ExecutionDenied("workspace_not_authorized")
+        bundle = self._workspace_git_bundle(client, repository, commit, bundle_sha256)
+        return self.jobs.import_checkout(target, commit, bundle_sha256, bundle, client=client)
+
     def _lab_fetch(self, client, repository, commit, bundle_sha256):
         bundle = self._workspace_git_bundle(client, repository, commit, bundle_sha256)
         return self.jobs.fetch_checkout(self._workspace_path("stynpilot"), commit, bundle_sha256, bundle)
@@ -2377,7 +2386,11 @@ class Executor:
         name_of = lambda path: os.path.basename(path)
         client = args.get("client")
         def visible(path):
-            return (name_of(path) != "deckplay-hq"
+            from .. import repo_git
+            name = name_of(path)
+            if repo_git.reserved_checkout(name):
+                return jobs.workspace_allowed(path, client)
+            return (name != "deckplay-hq"
                     or (jobs.workspace_allowed(path, client) and self._private_floor_ready()))
         if call in ("deps_fetch_npm", "deps_fetch_status", "deps_fetch_cancel"):
             from . import npm_plans

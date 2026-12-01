@@ -478,6 +478,12 @@ def render_summary(payload):
                     "StyNpilot then runs a built-in self-test that tries to break out of the sandbox. Assistants cannot run any "
                     "command until that test passes.", expires]
         if payload.get("action") == "enroll":
+            from .. import repo_git
+            if repo_git.reserved_checkout(name):
+                return ["Authorize the dedicated StyNpilot development folder StyNpilot-Projects/%s." % name,
+                        "Only the enrolled assistant whose client identity matches this folder's binding may access it.",
+                        "The folder is created if missing. No source is copied, no remote access or publishing is granted.",
+                        "You can remove this authorization at any time.", expires]
             return ["Authorize the project folder StyNpilot-Projects/%s for assistant work." % name,
                     "Assistants may read and edit files in that folder, and run a short fixed list of approved commands there "
                     "(tests, builds, git status/diff/log) inside the sandbox as the locked-down account: no network, no view of "

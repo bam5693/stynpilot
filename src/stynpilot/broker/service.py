@@ -164,7 +164,7 @@ class BrokerService:
             or (msg.get("op") == "repository_credential_install" and payload.get("action") in SECRET_ACTIONS))
         exclusive = approving or (msg.get("op") == "runner" and msg.get("call") in
                                   ("inference_claim", "inference_finish", "local_ai_runtime_start",
-                                   "lab_start", "lab_cancel", "lab_checkout", "lab_fetch",
+                                   "lab_start", "lab_cancel", "lab_checkout", "lab_checkout_self", "lab_fetch",
                                    "user_service_change", "system_service_change",
                                    "archive_capture_start", "archive_capture_cancel"))
         try:

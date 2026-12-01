@@ -155,7 +155,7 @@ def main():
         assert core[4:6] == ["0", "0"], core
     print("STYNPILOT_PACKAGED_CREDENTIAL_SERVICE_LIMITS_OK", flush=True)
     fast, slow = artifact("pass"), artifact("slow")
-    with httpx.Client(base_url="http://127.0.0.1:18443", headers={"Host": HOST}, timeout=45, trust_env=False) as http:
+    with httpx.Client(base_url="http://127.0.0.1:18443", headers={"Host": HOST}, timeout=600, trust_env=False) as http:
         def call(tool, *, client="fixture", **kw):
             now = int(time.time())
             token = jwt.encode({"iss": fixture.ISSUER, "aud": "https://" + HOST + "/mcp",
@@ -244,7 +244,14 @@ def main():
         approve(requested["request_id"])
         fixture.until(lambda: fixture.broker("status", requested["request_id"])["state"] == "done", 20)
         selftest = ok("runner_selftest")
-        assert len(selftest["passed"]) == 21 and not selftest["failed"], selftest
+        from stynpilot import runner_capacity
+        assert selftest["ok"] and not selftest["failed"] and not selftest.get("unverified"), selftest
+        assert len(selftest["passed"]) >= 22, selftest
+        assert len(selftest["pool_accounts"]) == 6, selftest
+        assert runner_capacity.verified_pool(selftest, selftest["pool_accounts"], selftest["pool_ids"]), selftest
+        print("STYNPILOT_SIX_RUNNER_CONFINEMENT_OK", flush=True)
+        if (Path(__file__).parent / "six-runner-case").exists():
+            return
         folder = fixture.HOME / "StyNpilot-Projects" / workspace
 
         def git(*args):

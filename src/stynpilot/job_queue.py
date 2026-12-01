@@ -9,8 +9,11 @@ approval/binding rules.
 """
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
+import stat
 import secrets
 import sqlite3
 import threading
@@ -31,6 +34,7 @@ CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}\Z")
 MAX_PENDING = 32
 MAX_PER_CLIENT = 8
+MAX_HISTORY = 512
 TTL = 600
 
 
@@ -43,8 +47,34 @@ class QueueError(Exception):
 class Queue:
     def __init__(self, path, *, clock=time.time):
         self.clock, self._lock = clock, threading.RLock()
-        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
+        path = Path(path)
+        parent = path.parent.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                or parent.st_mode & 0o077):
+            raise OSError("queue_parent_not_private")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self._fd, self.db = fd, None
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise OSError("queue_file_not_private")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+            actual = path.lstat()
+            if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+                raise OSError("queue_file_replaced")
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("pragma secure_delete=on")
+            self._initialize()
+        except BaseException:
+            if self.db is not None:
+                self.db.close()
+            os.close(fd)
+            self._fd = None
+            raise
+
+    def _initialize(self):
         self.db.execute("""create table if not exists queued_jobs(
           id text primary key, client text not null, device text not null,
           workspace text not null, recipe text not null, args text not null,
@@ -56,7 +86,10 @@ class Queue:
 
     def close(self):
         with self._lock:
-            self.db.close()
+            if self._fd is not None:
+                self.db.close()
+                os.close(self._fd)
+                self._fd = None
 
     def pending(self, client, device, ident):
         """Used only by the in-process retry coordinator."""
@@ -73,14 +106,21 @@ class Queue:
         now = self.clock()
         self.db.execute("update queued_jobs set state='expired', reason='queue_expired' "
                         "where state in ('queued','held') and reason is not 'dispatch_outcome_unknown' and expires<=?", (now,))
-        self.db.execute("delete from queued_jobs where state in ('cancelled','expired','submitted','refused') and created<?",
-                        (now - 86400,))
+        # Expiry releases queue capacity but never permits uncertain replay.
+        self.db.execute("update queued_jobs set state='uncertain',args='[]' "
+                        "where state='held' and reason='dispatch_outcome_unknown' and expires<=?", (now,))
+        terminal = "state in ('cancelled','expired','submitted','refused','uncertain')"
+        self.db.execute("update queued_jobs set args='[]' where " + terminal + " and args!='[]'")
+        self.db.execute("delete from queued_jobs where " + terminal + " and created<?", (now - 86400,))
+        self.db.execute("delete from queued_jobs where id in (select id from queued_jobs where " + terminal +
+                        " order by created desc,id desc limit -1 offset ?)", (MAX_HISTORY,))
 
     def submit(self, client, device, workspace, recipe, args, *, projects):
         self._identity(client, device)
-        if type(workspace) is not str or not NAME.fullmatch(workspace) or recipe not in ALLOWED:
+        if (type(workspace) is not str or not NAME.fullmatch(workspace)
+                or type(recipe) is not str or recipe not in ALLOWED):
             raise QueueError("queue_recipe_or_workspace_refused")
-        if type(args) is not list:
+        if type(args) is not list or any(type(arg) is not str for arg in args):
             raise QueueError("queue_arguments_invalid")
         try:
             runner.build_argv(recipe, args, str(Path(projects) / workspace))
@@ -123,6 +163,7 @@ class Queue:
 
     def cancel(self, client, device, ident):
         with self._lock:
+            self._expire()
             row = self._row(client, device, ident)
             if row["state"] == "queued" or (row["state"] == "held" and row["reason"] == "fresh_authorization_required"):
                 self.db.execute("update queued_jobs set state='cancelled',reason=null where id=?", (ident,))

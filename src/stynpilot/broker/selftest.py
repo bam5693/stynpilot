@@ -379,6 +379,9 @@ def run_selftest(jr, *, timeout=60):
             if jr._live:
                 raise JobError("sandbox_selftest_requires_idle_runner")
         _write_json(jr._selftest_file, {"ok": False, "ran": False, "version": jr.version})
+        from .jobs import SystemdBackend
+        if isinstance(jr.backend, SystemdBackend):
+            jr._reap_finished_slots()
         jr.ensure_user()
         identities = [list(jr.ids(name)) for name in jr.pool]
         # Keep the legacy two-slot probe; every added slot must itself act as
@@ -428,7 +431,7 @@ def _run_selftest_pair(jr, probe_user, decoy_user, *, timeout=60):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(4)
-    decoy_job = None
+    decoy_job = job = None
     try:
         try:
             home_names = jr._ask("home_names")["names"]            # listed by the owner-side helper: root cannot see the home folder
@@ -486,12 +489,14 @@ def _run_selftest_pair(jr, probe_user, decoy_user, *, timeout=60):
         verdict.update({"version": jr.version, "at": int(time.time()), "ran": True, "seconds": round(time.time() - started, 1)})
         return verdict
     finally:
-        if decoy_job is not None:
-            try:
-                jr.cancel(decoy_job["job_id"])
-                jr.wait(decoy_job["job_id"], 15)
-            except JobError:
-                pass
+        for started_job in (job, decoy_job):
+            if started_job is not None:
+                try:
+                    if not jr.stopped(started_job["job_id"]):
+                        jr.cancel(started_job["job_id"])
+                    jr.wait(started_job["job_id"], 15)
+                except JobError:
+                    pass
         listener.close()
         from .jobs import SystemdBackend
         if isinstance(jr.backend, SystemdBackend):

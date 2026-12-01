@@ -418,12 +418,18 @@ class JobRunner:
                 self._save_workspace_authority(clients)
 
     def workspace_allowed(self, path, client):
-        return os.path.basename(path) != repo_git.DECKPLAY_WORKSPACE or client in (self.workspace_authority()["clients"] or [])
+        name = os.path.basename(path)
+        if repo_git.reserved_checkout(name):
+            return repo_git.checkout_allowed(name, client)
+        return name != repo_git.DECKPLAY_WORKSPACE or client in (self.workspace_authority()["clients"] or [])
 
     @_fenced
-    def import_checkout(self, workspace, commit, digest, bundle):
+    def import_checkout(self, workspace, commit, digest, bundle, *, client=None):
         self.require_ready()
         real = self._workspace_ok(workspace)
+        name = os.path.basename(real)
+        if name != repo_git.WORKSPACE and not repo_git.checkout_allowed(name, client):
+            raise JobError("git_workspace_not_bound")
         with self._ws_lock:
             self._exclusion(real, "checkout-operation", {})
             with self._lock:
@@ -436,6 +442,8 @@ class JobRunner:
                 raise JobError("not_enough_free_disk_space_to_start_a_job")
             request = {"op": "import_checkout", "home": self.home, "projects": self.projects_dir,
                        "name": os.path.basename(real), "commit": commit, "digest": digest}
+            if repo_git.reserved_checkout(name):
+                request["client"] = client
             try:
                 return self.helper.call(request, timeout=90, data=bundle)
             except HelperError as error:
@@ -1123,14 +1131,23 @@ class JobRunner:
         return {"job_id": job_id, "state": state, "stopped": self.stopped(job_id)}
 
     def reconcile(self):
-        """After an installer restart: a 'running' job with no live worker is lost (its unit is stopped for safety)."""
+        """After restart, stop both the original and any recorded repair unit."""
         lost = 0
-        for row in self._db.execute("select id from jobs where state='running'").fetchall():
-            if row["id"] not in self._live:
-                subprocess.run(["systemctl", "stop", "stynpilot-job-" + row["id"]], capture_output=True, check=False, env=_ENV) \
-                    if isinstance(self.backend, SystemdBackend) else None
-                self._db.execute("update jobs set state='lost', ended=? where id=?", (int(self.clock()), row["id"]))
-                lost += 1
+        with self._ws_lock:
+            rows = self._db.execute("select id,state,repair_id from jobs where quiesced is not 1").fetchall()
+            for row in rows:
+                ident = row["id"]
+                with self._lock:
+                    if ident in self._live:
+                        continue
+                if isinstance(self.backend, SystemdBackend) and not self.stopped(ident):
+                    self.backend.stop_unit(ident)
+                    if row["repair_id"] is not None:
+                        self.backend.stop_unit(row["repair_id"])
+                if row["state"] == "running":
+                    self._db.execute("update jobs set state='lost', ended=? where id=?", (int(self.clock()), ident))
+                    lost += 1
+                self.stopped(ident)  # uncertainty retains the durable reservation
         return lost
 
     def _prune(self):

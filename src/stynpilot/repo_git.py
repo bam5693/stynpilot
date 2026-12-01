@@ -19,6 +19,32 @@ ORIGIN = "https://github.com/bam5693/stynpilot.git"
 DECKPLAY_WORKSPACE = "deckplay-hq"
 DECKPLAY_ORIGIN = "https://github.com/bam5693/Deckplay-hq.git"
 LOCAL_ORIGINS = {WORKSPACE: ORIGIN, DECKPLAY_WORKSPACE: DECKPLAY_ORIGIN}
+CHECKOUT_PREFIX = "stynpilot-dev-"
+_CHECKOUT = re.compile(r"stynpilot-dev-[0-9a-f]{32}\Z")
+_CHECKOUT_CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+
+
+def checkout_name(client):
+    """A private StyNpilot development folder for one exact enrolled client."""
+    if type(client) is not str or not _CHECKOUT_CLIENT.fullmatch(client):
+        raise WorkspaceError("checkout_client_invalid")
+    return CHECKOUT_PREFIX + hashlib.sha256(client.encode("ascii")).hexdigest()[:32]
+
+
+def reserved_checkout(name):
+    return type(name) is str and name.startswith(CHECKOUT_PREFIX)
+
+
+def checkout_allowed(name, client):
+    return (type(name) is str and bool(_CHECKOUT.fullmatch(name))
+            and type(client) is str and bool(_CHECKOUT_CLIENT.fullmatch(client))
+            and name == checkout_name(client))
+
+
+def local_origin(name):
+    if type(name) is str and _CHECKOUT.fullmatch(name):
+        return ORIGIN
+    return LOCAL_ORIGINS.get(name)
 BRANCH, COMMIT = "git-work-branch", "git-work-commit"
 SWITCH, FAST_FORWARD = "git-work-switch", "git-work-fast-forward"
 SHOW, MERGE_PREVIEW = "git-show-base", "git-merge-preview"
@@ -62,7 +88,7 @@ def read_bundle(commit, digest, stream):
 
 def validate(recipe, args, workspace):
     if recipe in READ_RECIPES:
-        if Path(workspace).name not in LOCAL_ORIGINS:
+        if local_origin(Path(workspace).name) is None:
             raise WorkspaceError("git_workspace_not_bound")
         count = 2 if recipe == SHOW else 4
         if len(args) != count or any(not _SHA.fullmatch(sha) for sha in args[:-1]):
@@ -74,7 +100,7 @@ def validate(recipe, args, workspace):
         return
     fixed_count = {BRANCH: 2, SWITCH: 3, FAST_FORWARD: 3}
     valid_count = len(args) == fixed_count[recipe] if recipe in fixed_count else recipe == COMMIT and 4 <= len(args) <= MAX_COMMIT_FILES + 3
-    if Path(workspace).name not in LOCAL_ORIGINS:
+    if local_origin(Path(workspace).name) is None:
         raise WorkspaceError("git_workspace_not_bound")
     if not valid_count or not _REF.fullmatch(args[0]) or not _SHA.fullmatch(args[1]):
         raise WorkspaceError("git_request_invalid")
@@ -159,7 +185,7 @@ def run(recipe, args, folder):
             raise WorkspaceError("git_checkout_config_not_supported")
         if key == "remote.origin.url":
             origins.append(value)
-    if origins != [LOCAL_ORIGINS[folder.name]]:
+    if origins != [local_origin(folder.name)]:
         raise WorkspaceError("git_workspace_origin_mismatch")
     if recipe in READ_RECIPES:
         path = args[-1]

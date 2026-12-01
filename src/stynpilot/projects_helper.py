@@ -410,7 +410,8 @@ def op_protected(request):
 
 def op_import_checkout(request):
     """Import the broker's exact bundle as the owner, without network or existing Git config."""
-    if request.get("name") != repo_git.WORKSPACE:
+    name = request.get("name")
+    if name != repo_git.WORKSPACE and not repo_git.checkout_allowed(name, request.get("client")):
         raise Refuse("git_workspace_not_bound")
     commit, digest = request.get("commit"), request.get("digest")
     if (type(commit) is not str or not re.fullmatch(r"[a-f0-9]{40}", commit)
@@ -426,7 +427,7 @@ def op_import_checkout(request):
     except repo_git.WorkspaceError as error:
         raise Refuse(error.code) from None
     _materialize_checkout(request, path, commit, data, repo_git.ORIGIN)
-    return {"workspace": repo_git.WORKSPACE, "repository": "bam5693/stynpilot", "commit": commit}
+    return {"workspace": name, "repository": "bam5693/stynpilot", "commit": commit}
 
 
 def _materialize_checkout(request, path, commit, data, origin, expected_tree=None, target_identity=None, provenance=None):

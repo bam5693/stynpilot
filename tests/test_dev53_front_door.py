@@ -287,6 +287,9 @@ class Dev53StepUpTests(unittest.TestCase):
             self.assertFalse(challenge._calls_guarded_tool(body(door, {"operation": "workspace_read"})))
             self.assertFalse(challenge._calls_guarded_tool(body(door, {"operation": ["workspace_write"]})))
         self.assertFalse(challenge._calls_guarded_tool(body("computer_health", {"operation": "workspace_write"})))
+        for malformed in (None, [], {}, ["stynpilot_invoke"], {"name": "stynpilot_invoke"}):
+            with self.subTest(malformed=malformed):
+                self.assertFalse(challenge._calls_guarded_tool(body(malformed, {"operation": "workspace_write"})))
 
 
 if __name__ == "__main__":

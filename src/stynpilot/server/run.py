@@ -131,7 +131,7 @@ class ScopeChallenge:
                 # Dev53: a guarded legacy tool called through the front door gets the same step-up challenge.
                 arguments = params.get("arguments") if isinstance(params, dict) else None
                 operation = arguments.get("operation") if isinstance(arguments, dict) else None
-                if name in FRONT_DOOR_TOOLS and isinstance(operation, str):
+                if isinstance(name, str) and name in FRONT_DOOR_TOOLS and isinstance(operation, str):
                     called.add(operation)
         return bool(called & self.guarded)
 

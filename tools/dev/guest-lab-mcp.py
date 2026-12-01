@@ -244,11 +244,24 @@ def main():
         approve(requested["request_id"])
         fixture.until(lambda: fixture.broker("status", requested["request_id"])["state"] == "done", 20)
         selftest = ok("runner_selftest")
-        from stynpilot import runner_capacity
+        from stynpilot import runner, runner_capacity, __version__
+        import pwd
         assert selftest["ok"] and not selftest["failed"] and not selftest.get("unverified"), selftest
         assert len(selftest["passed"]) >= 22, selftest
-        assert len(selftest["pool_accounts"]) == 6, selftest
-        assert runner_capacity.verified_pool(selftest, selftest["pool_accounts"], selftest["pool_ids"]), selftest
+        # The MCP boundary intentionally omits native account identities.
+        # Only this root fixture, inside the isolated guest, reads the
+        # installer's report and independently checks the OS identities.
+        report = json.loads((fixture.STATE / "runner-selftest.json").read_text())
+        names = runner_capacity.pool_names(runner.RUN_USER, 6)
+        ids = [[pwd.getpwnam(name).pw_uid, pwd.getpwnam(name).pw_gid] for name in names]
+        assert report["ok"] and report["ran"] and not report["failed"] and not report.get("unverified"), report
+        assert report["version"] == selftest["version"] == __version__, report
+        assert report["at"] == selftest["at"] and report["passed"] == selftest["passed"], report
+        assert runner_capacity.verified_pool(report, names, ids), report
+        status = ok("runner_status")
+        assert status["gate_open"] and status["capacity"]["max_slots"] == 6, status
+        print("SIX_RUNNER_EVIDENCE " + json.dumps({"version": report["version"], "checks": len(report["passed"]),
+              "identities": len(ids), "slot_checks": report["slot_checks"]}, sort_keys=True), flush=True)
         print("STYNPILOT_SIX_RUNNER_CONFINEMENT_OK", flush=True)
         if (Path(__file__).parent / "six-runner-case").exists():
             return

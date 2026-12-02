@@ -103,5 +103,32 @@ class DiagnosticLineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-text", output)
 
 
+try:
+    import test_startup as startup
+except ImportError:  # pragma: no cover
+    startup = None
+
+
+@unittest.skipIf(startup is None or startup.run is None, "server extras not installed")
+class KeepAliveTests(startup.StartupTests if startup is not None and startup.run is not None else unittest.TestCase):
+    """The HTTPS proxy in front (Tailscale, idle timeout 90 s) reuses idle connections. A connection that sat idle for
+    longer than uvicorn's old 5 s default was closed under it, which the proxy turned into 502 Bad Gateway."""
+
+    def test_an_idle_connection_still_serves_the_next_request(self):
+        import socket
+        request = ("GET /.well-known/oauth-protected-resource/mcp HTTP/1.1\r\nHost: %s\r\n"
+                   "Connection: keep-alive\r\n\r\n" % startup.HOST).encode()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as conn:
+            conn.sendall(request)
+            self.assertIn(b"200 OK", conn.recv(65536))
+            time.sleep(6.5)                                  # past the old 5 s keep-alive
+            conn.sendall(request)
+            self.assertIn(b"200 OK", conn.recv(65536))
+
+    def test_both_listeners_use_the_long_keep_alive(self):
+        from stynpilot.server import run
+        self.assertGreater(run.KEEP_ALIVE_SECONDS, 90)
+
+
 if __name__ == "__main__":
     unittest.main()

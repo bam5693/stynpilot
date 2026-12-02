@@ -63,6 +63,13 @@ def www_authenticate(resource):
 PROPOSE_SCOPES = frozenset({"health.read", "workspace.propose"})
 
 
+# Dev62: keep idle HTTP connections open longer than the HTTPS proxy in front (Tailscale serve/Funnel, Go's reverse
+# proxy, idle timeout 90 s). With uvicorn's 5 s default the proxy regularly reused a connection the server had just
+# closed, answered "502 Bad Gateway" and the request never reached StyNpilot (seen 2 Dec: 5 of ~30 calls, a plain
+# retry always worked, worse with several calls at once).
+KEEP_ALIVE_SECONDS = 120
+
+
 MAX_STEP_UP_BODY = 65536
 MAX_STEP_UP_BUFFERS = 8                # at most this many bodies are held in memory at once
 
@@ -238,7 +245,8 @@ def start(*, router, public_host, port, address=LISTEN_ADDRESS, startup_timeout=
     app = build_app(router=router, public_host=public_host, port=port, propose=propose, diag=diag, runner=runner)
     configure_journal_logging()
     web = uvicorn.Server(uvicorn.Config(app, host=address, port=port, log_level="warning",
-                                        access_log=False, proxy_headers=False, server_header=False))
+                                        access_log=False, proxy_headers=False, server_header=False,
+                                        timeout_keep_alive=KEEP_ALIVE_SECONDS))
     thread = threading.Thread(target=web.run, name="stynpilot-mcp", daemon=True)
     thread.start()
     deadline = time.monotonic() + startup_timeout
@@ -278,7 +286,8 @@ def start_approval(*, flow, public_host, port, address=LISTEN_ADDRESS, startup_t
     import uvicorn
     app = build_approval_app(flow=flow, public_host=host, secure_cookie=True)
     web = uvicorn.Server(uvicorn.Config(app, host=address, port=port, log_level="warning",
-                                        proxy_headers=False, server_header=False))
+                                        proxy_headers=False, server_header=False,
+                                        timeout_keep_alive=KEEP_ALIVE_SECONDS))
     thread = threading.Thread(target=web.run, name="stynpilot-approval", daemon=True)
     thread.start()
     deadline = time.monotonic() + startup_timeout

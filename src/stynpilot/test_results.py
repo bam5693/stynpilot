@@ -20,6 +20,7 @@ _PYTEST_NONE = re.compile(r"^=*\s*no tests ran in ([0-9.]+)s", re.M)
 # unittest: "Ran 12 tests in 0.004s" then "OK (skipped=2)" or "FAILED (failures=1, errors=2, skipped=1)"
 _UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ([0-9.]+)s$", re.M)
 _UNITTEST_END = re.compile(r"^(OK|FAILED)(?: \(([^)]*)\))?\s*$", re.M)
+_UNITTEST_KEYS = frozenset(("failures", "errors", "skipped", "expected failures"))
 _UNITTEST_FAILED = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([^)]+)\)", re.M)
 # node --test / TAP: "# pass 10" "# fail 1" "# skipped 2"
 _TAP = re.compile(r"^# (tests|pass|fail|skipped|todo|cancelled) (\d+)$", re.M)
@@ -59,7 +60,12 @@ def _unittest(text):
     if len(ran) > 1 or len(end) > 1:
         raise Ambiguous("mixed")
     total, duration = int(ran[-1][0]), float(ran[-1][1])
-    details = dict(part.strip().split("=", 1) for part in end[-1][1].split(",") if "=" in part)
+    pairs = [part.strip().split("=", 1) for part in end[-1][1].split(",") if part.strip()]
+    if any(len(pair) != 2 or pair[0] not in _UNITTEST_KEYS for pair in pairs):
+        raise ValueError("unknown unittest count")
+    details = dict(pairs)
+    if len(details) != len(pairs):
+        raise ValueError("duplicate unittest count")
     failures, errors = int(details.get("failures", 0)), int(details.get("errors", 0))
     skipped = int(details.get("skipped", 0)) + int(details.get("expected failures", 0))
     if (end[-1][0] == "OK") != (failures == 0 and errors == 0) or failures + errors + skipped > total:
@@ -77,6 +83,9 @@ def _tap(text):
         raise Ambiguous("mixed")
     if "pass" not in values and "fail" not in values:
         return None
+    if "tests" in values and values["tests"] != sum(values.get(k, 0) for k in ("pass", "fail", "skipped", "todo",
+                                                                                 "cancelled")):
+        raise ValueError("TAP total disagrees with its parts")
     return {"tool": "node-test", "passed": values.get("pass", 0), "failed": values.get("fail", 0),
             "skipped": values.get("skipped", 0) + values.get("todo", 0), "errors": values.get("cancelled", 0)}
 

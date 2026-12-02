@@ -51,7 +51,13 @@ SHOW, MERGE_PREVIEW = "git-show-base", "git-merge-preview"
 READ_RECIPES = frozenset((SHOW, MERGE_PREVIEW))
 RECIPES = frozenset((BRANCH, COMMIT, SWITCH, FAST_FORWARD)) | READ_RECIPES
 FETCH, EXPORT = "git-verified-fetch", "git-approved-export"
-MUTATIONS = (RECIPES - READ_RECIPES) | {FETCH}
+# Dev55: promote one reviewed commit from an assistant's private checkout into the shared checkout. The export bundles
+# only basis..commit (the basis must already exist in the shared repository); the import adds the objects and creates
+# or fast-forwards ONE work/ or test/ branch ref. Neither touches HEAD, the index or the working tree.
+PROMOTE_EXPORT, PROMOTE_IMPORT = "git-promote-export", "git-promote-import"
+MUTATIONS = (RECIPES - READ_RECIPES) | {FETCH, PROMOTE_IMPORT}
+# Dev55 read-all: the only recipes another developer may run in someone else's private checkout (read-only Git views).
+PEER_RECIPES = frozenset(("git-status", "git-diff", "git-log", SHOW, MERGE_PREVIEW))
 MAX_HISTORY_TEXT = 128 * 1024
 MAX_COMMIT_FILES = 128
 BUNDLE_LIMIT = 32 << 20
@@ -147,6 +153,16 @@ def run(recipe, args, folder):
         allowed = (WORKSPACE, DECKPLAY_WORKSPACE) if recipe == EXPORT else (WORKSPACE,)
         if Path(folder).name not in allowed or len(args) != 2:
             raise WorkspaceError("git_workspace_not_bound")
+    elif recipe == PROMOTE_EXPORT:
+        if not _CHECKOUT.fullmatch(Path(folder).name) or len(args) != 3:
+            raise WorkspaceError("git_workspace_not_bound")
+        validate_push(args[0], args[1], args[2])
+        if args[2] == "0" * 40:
+            raise WorkspaceError("git_promote_basis_required")
+    elif recipe == PROMOTE_IMPORT:
+        if Path(folder).name != WORKSPACE or len(args) != 4:
+            raise WorkspaceError("git_workspace_not_bound")
+        validate_push(args[0], args[2], args[1])
     else:
         validate(recipe, args, folder)
     branch, expected = args[:2]
@@ -263,6 +279,56 @@ def run(recipe, args, folder):
             git("update-ref", "--no-deref", ref, commit, "0" * 40)
         return commit
 
+    if recipe == PROMOTE_EXPORT:
+        commit, basis = args[1], args[2]
+        ref = "refs/heads/" + branch
+        if git("show-ref", "--verify", "--hash", ref).strip().decode("ascii") != commit:
+            raise WorkspaceError("git_promote_commit_mismatch")
+        try:
+            git("merge-base", "--is-ancestor", basis, commit)
+        except WorkspaceError:
+            raise WorkspaceError("git_promote_basis_not_ancestor") from None
+        with tempfile.TemporaryDirectory(prefix="stynpilot-git-promote-") as scratch:
+            archive = Path(scratch) / "promote.bundle"
+            git("bundle", "create", str(archive), ref, "^" + basis)
+            if git("bundle", "list-heads", str(archive)).splitlines() != [f"{commit} {ref}".encode("ascii")]:
+                raise WorkspaceError("git_promote_commit_mismatch")
+            if not 0 < archive.stat().st_size <= BUNDLE_LIMIT:
+                raise WorkspaceError("git_promote_bundle_invalid")
+            return archive.read_bytes()
+
+    if recipe == PROMOTE_IMPORT:
+        expected_old, commit, digest = args[1], args[2], args[3]
+        data = read_bundle(commit, digest, sys.stdin.buffer)
+        ref = "refs/heads/" + branch
+        with tempfile.TemporaryDirectory(prefix="stynpilot-git-promote-") as scratch:
+            bundle = Path(scratch) / "promote.bundle"
+            bundle.write_bytes(data)
+            heads = git("bundle", "list-heads", str(bundle)).splitlines()
+            if len(heads) != 1 or not heads[0].startswith(commit.encode("ascii") + b" refs/heads/"):
+                raise WorkspaceError("git_promote_commit_mismatch")
+            try:
+                git("bundle", "verify", "--quiet", str(bundle))
+            except WorkspaceError:
+                raise WorkspaceError("git_promote_basis_missing") from None
+            git("bundle", "unbundle", str(bundle))
+        if git("rev-parse", "--verify", commit + "^{commit}").strip() != commit.encode("ascii"):
+            raise WorkspaceError("git_promote_commit_mismatch")
+        if git("rev-parse", "--symbolic-full-name", "HEAD").strip() == ref.encode("ascii"):
+            raise WorkspaceError("git_promote_target_checked_out")
+        found = git("for-each-ref", "--format=%(objectname)", ref).strip().decode("ascii") or "0" * 40
+        if found != expected_old:
+            raise WorkspaceError("git_promote_target_changed")
+        if found == commit:
+            return commit                                       # an exact retry: nothing to change
+        if expected_old != "0" * 40:
+            try:
+                git("merge-base", "--is-ancestor", expected_old, commit)
+            except WorkspaceError:
+                raise WorkspaceError("git_promote_not_fast_forward") from None
+        git("update-ref", "--no-deref", ref, commit, expected_old)
+        return commit
+
     if recipe == EXPORT:
         validate_push(branch, expected, "0" * 40)
         ref = "refs/heads/" + branch
@@ -346,7 +412,7 @@ def run(recipe, args, folder):
 def main():
     try:
         result = run(sys.argv[1], sys.argv[2:], Path.cwd())
-        if sys.argv[1] == EXPORT:
+        if sys.argv[1] in (EXPORT, PROMOTE_EXPORT):
             sys.stdout.buffer.write(result)
         elif sys.argv[1] in READ_RECIPES:
             sys.stdout.write(result)

@@ -690,6 +690,34 @@ class Board:
                      "projects": json.loads(r["projects"]), "enabled": bool(r["enabled"])}
                     for r in db.execute("SELECT * FROM assistants ORDER BY name")]
 
+    def review_receipt(self, task_id, project, commit, author):
+        """Dev55: proof that a DIFFERENT, still-active identity independently approved one exact commit of the
+        author's work: a finished review task in this project whose exact commit ref is that commit, verdict
+        ``approve``, reviewing a work task assigned to the author. Returns the receipt, or raises Denied with the
+        reason. ``approve-with-changes`` and ``object`` never count."""
+        if type(task_id) is not str or not TASK_ID.fullmatch(task_id):
+            raise Denied("review_receipt_invalid")
+        if type(commit) is not str or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise Denied("review_receipt_invalid")
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None or row["project"] != project or row["task_kind"] != "review":
+                raise Denied("review_receipt_not_found")
+            if row["state"] != "done" or row["verdict"] != "approve":
+                raise Denied("review_not_approved")
+            if row["assignee"] == author:
+                raise Denied("review_not_independent")
+            reviewer = db.execute("SELECT name, enabled FROM assistants WHERE client_id=?", (row["assignee"],)).fetchone()
+            if reviewer is None or not reviewer["enabled"]:
+                raise Denied("reviewer_not_active")
+            if row["ref"] != "commit:" + commit:
+                raise Denied("review_is_for_another_commit")
+            parent = db.execute("SELECT assignee FROM tasks WHERE task_id=?", (row["parent_task_id"],)).fetchone()
+            if parent is None or parent["assignee"] != author:
+                raise Denied("review_is_not_of_your_work")
+            return {"task_id": task_id, "project": project, "commit": commit, "reviewer": reviewer["name"],
+                    "verdict": row["verdict"], "reviewed_at": row["updated"]}
+
     def active(self, client_id):
         """Whether an identity is enrolled and enabled (owner-side check)."""
         with self._tx() as db:

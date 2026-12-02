@@ -1,5 +1,15 @@
 # StyNpilot development handoff
 
+## Dev55 shared work (Claude branch `claude/dev55`, base Dev54 r2, package `0.1.0~dev55`)
+
+Details: [DEV55_SHARED_WORK.md](DEV55_SHARED_WORK.md). In this candidate:
+- `workspace_promote_stynpilot`: an independently reviewed commit (board review receipt with the exact commit ref)
+  goes from the author's private checkout to a shared `work/` branch, create or fast-forward only, without switching
+  the shared checkout or touching its files.
+- Read-all, write-own: enrolled StyNpilot developers read each other's private checkouts (files, read-only Git views,
+  job status/output/results); all writes stay with the owner.
+- Stricter unittest/TAP counts; `runner.slots` re-checks authorization when answering.
+
 ## Dev54 development environment (Claude branch `claude/dev54`, base Dev53 release `a28a988`, package `0.1.0~dev54`)
 
 Details: [DEV54_DEVELOPMENT_ENVIRONMENT.md](DEV54_DEVELOPMENT_ENVIRONMENT.md). In this candidate:

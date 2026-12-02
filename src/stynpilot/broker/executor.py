@@ -68,6 +68,7 @@ from .release_authority import AuthorityError, _write_private
 from .. import webauthn
 from .proof import ProofDenied, decision_nonce, render_summary, repository_credential_nonce, summary_hash
 from .upgrade import UpgradeRefused, Upgrader
+from ..repo_git import PEER_RECIPES
 
 PUBLISH = "deckplay_publish"
 CONTAIN, UNCONTAIN = "local_ai_contain", "local_ai_contain_rollback"
@@ -2339,6 +2340,8 @@ class Executor:
             "lab_checkout": (self._lab_checkout, ("client", "repository", "commit", "bundle_sha256")),
             "lab_checkout_self": (self._lab_checkout_self, ("client", "repository", "commit", "bundle_sha256")),
             "lab_fetch": (self._lab_fetch, ("client", "repository", "commit", "bundle_sha256")),
+            "lab_promote": (self._lab_promote, ("client", "repository", "source_branch", "commit", "basis", "branch",
+                                                "expected")),
             "lab_push_ready": (self._git_push_ready, ("client", "repository", "branch", "commit", "expected")),
             "lab_credential_ready": (self._git_credential_ready, ("client", "repository")),
             "lab_start": (self.lab.start, ("client", "repository", "commit", "artifact_sha256", "scenario")),
@@ -2381,6 +2384,24 @@ class Executor:
         bundle = self._workspace_git_bundle(client, repository, commit, bundle_sha256)
         return self.jobs.import_checkout(target, commit, bundle_sha256, bundle, client=client)
 
+    def _lab_promote(self, client, repository, source_branch, commit, basis, branch, expected):
+        """Dev55: the enrolled assistant copies one exact commit from ITS OWN private checkout into the shared
+        checkout's branch (create or fast-forward only; HEAD and files untouched). The owner service checks the
+        independent review receipt before asking; this call re-checks enrollment and ownership."""
+        from .. import repo_git
+        if not self.lab.enrollment(client, repository)["enrolled"]:
+            raise ExecutionDenied("lab_enrollment_required")
+        if self.jobs is None:
+            raise ExecutionDenied("runner_not_available")
+        source = self._workspace_path(repo_git.checkout_name(client))
+        target = self._workspace_path(repo_git.WORKSPACE)
+        if not self.jobs.workspace_allowed(source, client):
+            raise ExecutionDenied("workspace_not_authorized")
+        self._no_other_change()
+        if managed_activity.held(self.dir):
+            raise ExecutionDenied("managed_activity_busy")
+        return self.jobs.promote(source, target, source_branch, commit, basis, branch, expected)
+
     def _lab_fetch(self, client, repository, commit, bundle_sha256):
         bundle = self._workspace_git_bundle(client, repository, commit, bundle_sha256)
         return self.jobs.fetch_checkout(self._workspace_path("stynpilot"), commit, bundle_sha256, bundle)
@@ -2401,6 +2422,18 @@ class Executor:
                 return jobs.workspace_allowed(path, client)
             return (name != "deckplay-hq"
                     or (jobs.workspace_allowed(path, client) and self._private_floor_ready()))
+        def peer_visible(path):
+            """Dev55 read-all: another enrolled StyNpilot developer may READ a private checkout (files through the
+            owner service, read-only Git recipes, job status and output). Writes stay with the owning client."""
+            from .. import repo_git
+            if not repo_git.reserved_checkout(name_of(path)) or jobs.workspace_allowed(path, client):
+                return False
+            if self.lab is None or type(client) is not str or not lab.CLIENT.fullmatch(client):
+                return False
+            try:
+                return self.lab.enrollment(client, lab.REPOSITORY)["enrolled"] is True
+            except Exception:                                   # noqa: BLE001 - unknown enrollment never grants reads
+                return False
         if call in ("deps_fetch_npm", "deps_fetch_status", "deps_fetch_cancel"):
             from . import npm_plans
             if self.npm_plans is None:
@@ -2554,12 +2587,16 @@ class Executor:
         if call == "workspaces":
             return {"workspaces": [{"name": name_of(w["path"]), "enrolled_at": w["enrolled_at"]}
                                    for w in jobs.workspaces() if visible(w["path"])]}
+        if call == "peer_workspaces":
+            if set(args) != {"client"}:
+                raise ExecutionDenied("runner_call_invalid")
+            return {"workspaces": [name_of(w["path"]) for w in jobs.workspaces() if peer_visible(w["path"])]}
         if call in ("run", "coding_run"):
             recipe, extra = args.get("recipe"), args.get("args", [])
             if type(recipe) is not str or type(extra) is not list or not all(type(a) is str for a in extra):
                 raise ExecutionDenied("runner_call_invalid")
             path = self._workspace_path(args.get("workspace"))
-            if not visible(path):
+            if not visible(path) and not (call == "run" and recipe in PEER_RECIPES and peer_visible(path)):
                 raise ExecutionDenied("workspace_not_authorized")
             if call == "coding_run":
                 # Owner-side coordinator only: the job id of the inference claim it holds IS the relay id.
@@ -2594,11 +2631,12 @@ class Executor:
         if call == "jobs":
             ws = args.get("workspace")
             rows = jobs.recent(args.get("limit", 20), None if ws is None else self._workspace_path(ws))
-            return {"jobs": [dict(r, workspace=name_of(r["workspace"])) for r in rows if visible(r["workspace"])]}
+            return {"jobs": [dict(r, workspace=name_of(r["workspace"])) for r in rows
+                             if visible(r["workspace"]) or peer_visible(r["workspace"])]}
         if call in ("job_status", "job_output", "job_cancel"):
             job_id = args.get("job_id")
             st = jobs.status(job_id)
-            if not visible(st["workspace"]):
+            if not visible(st["workspace"]) and not (call != "job_cancel" and peer_visible(st["workspace"])):
                 raise ExecutionDenied("job_not_found")
             if call == "job_cancel":
                 return jobs.cancel(job_id)

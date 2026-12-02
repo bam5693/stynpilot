@@ -125,6 +125,17 @@ class TestResults(unittest.TestCase):
                 result = summarize(status(recipe="python-unittest"), text)
                 self.assertEqual((result["ok"], result["result"]), (False, "malformed_output"))
 
+    def test_dev55_duplicate_or_unknown_unittest_counts_and_tap_totals(self):
+        for text in ("Ran 3 tests in 0.1s\n\nFAILED (failures=1, failures=0)\n",
+                     "Ran 3 tests in 0.1s\n\nOK (successes=3)\n", "Ran 3 tests in 0.1s\n\nOK (skipped)\n"):
+            with self.subTest(text=text):
+                self.assertEqual(summarize(status(recipe="python-unittest"), text)["result"], "malformed_output")
+        self.assertEqual(summarize(status(recipe="npm-test"), "# tests 5\n# pass 3\n# fail 0\n")["result"],
+                         "malformed_output")
+        self.assertTrue(summarize(status(recipe="npm-test"), "# tests 4\n# pass 3\n# fail 0\n# skipped 1\n")["ok"])
+        self.assertTrue(summarize(status(recipe="python-unittest"),
+                                  "Ran 3 tests in 0.1s\n\nOK (skipped=1, expected failures=1)\n")["ok"])
+
     def test_only_a_complete_consistent_run_is_ok(self):
         result = summarize(status(), PYTEST_OK)
         self.assertEqual((result["ok"], result["result"], result["evidence"]), (True, "passed", "log_summary"))

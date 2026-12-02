@@ -39,7 +39,7 @@ _ID = re.compile(r"[a-f0-9]{64}\Z")
 # Broker operations still admitted while a planned change is pending: reads, cancels and finishes only.
 FENCED_OPS = frozenset({"status", "vault_status", "passkey_list", "release_status", "rollbackable"})
 FENCED_CALLS = frozenset({
-    "status", "selftest", "workspaces", "jobs", "runner_slots", "job_status", "job_output", "job_cancel",
+    "status", "selftest", "workspaces", "peer_workspaces", "jobs", "runner_slots", "job_status", "job_output", "job_cancel",
     "automation_status", "apt_recovery_status", "software_artifact_status", "software_profile_status",
     "software_profile_history", "user_service_list", "user_service_status", "user_service_profile",
     "user_service_targets", "worker_tools_status", "local_ai_runtime_status", "inference_claim_status",

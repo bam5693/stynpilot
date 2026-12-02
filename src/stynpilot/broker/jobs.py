@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from functools import wraps
+import hashlib
 import json
 import os
 import pwd
@@ -571,6 +572,27 @@ class JobRunner:
 
     @_fenced
     def export_push(self, workspace, branch, commit):
+        argv = [self.python, "-IB", "-c", runner._GIT_WORKER[-1], repo_git.EXPORT, branch, commit]
+        return self._export_bundle(workspace, argv)
+
+    @_fenced
+    def promote(self, source, target, source_branch, commit, basis, branch, expected):
+        """Dev55: copy one exact reviewed commit from an assistant's private checkout into the shared checkout as a
+        work/ or test/ branch (create, or fast-forward only). Only basis..commit travels; HEAD, the index and the
+        working tree of the shared checkout are never touched. Returns the import job."""
+        if os.path.basename(target) != repo_git.WORKSPACE or not repo_git.reserved_checkout(os.path.basename(source)):
+            raise JobError("git_promote_workspace_invalid")
+        argv = [self.python, "-IB", "-c", runner._GIT_WORKER[-1], repo_git.PROMOTE_EXPORT, source_branch, commit, basis]
+        bundle = self._export_bundle(source, argv, label="git_promote")
+        real = self._workspace_ok(target)
+        digest = hashlib.sha256(bundle).hexdigest()
+        limits = {"seconds": 60, "memory_mb": 768, "tasks": 32, "writes": True}
+        argv = [self.python, "-IB", "-c", runner._GIT_WORKER[-1], repo_git.PROMOTE_IMPORT, branch, expected, commit,
+                digest]
+        job = self._start(real, repo_git.PROMOTE_IMPORT, argv, limits, 60, input_data=bundle)
+        return {"job_id": job["job_id"], "branch": branch, "commit": commit, "bundle_sha256": digest}
+
+    def _export_bundle(self, workspace, argv, label="git_push"):
         self.require_ready()
         real = self._workspace_ok(workspace)
         with self._ws_lock:
@@ -586,23 +608,22 @@ class JobRunner:
                     raise JobError("workspace_git_busy")
             done = self._ask("grant", name=os.path.basename(real))
             masked = self._safe_masked(real, [real + "/" + p for p in done["protected"]])
-            argv = [self.python, "-IB", "-c", runner._GIT_WORKER[-1], repo_git.EXPORT, branch, commit]
             limits = {"seconds": 55, "memory_mb": 768, "tasks": 32, "writes": False}
             job = secrets.token_hex(16)
             with tempfile.TemporaryFile() as stream:
                 proc = self.backend.start(job, argv, real, limits, user, masked=masked, stdout=stream)
                 try:
                     if proc.wait(timeout=65) != 0:
-                        raise JobError("git_push_export_refused")
+                        raise JobError(label + "_export_refused")
                 except subprocess.TimeoutExpired:
                     self.backend.cancel(job, proc)
-                    raise JobError("git_push_export_timed_out") from None
+                    raise JobError(label + "_export_timed_out") from None
                 stream.seek(0)
                 bundle = stream.read(repo_git.BUNDLE_LIMIT + 1)
             if not bundle.startswith(b"# v2 git bundle\n") and not bundle.startswith(b"# v3 git bundle\n"):
-                raise JobError("git_push_bundle_invalid")
+                raise JobError(label + "_bundle_invalid")
             if len(bundle) > repo_git.BUNDLE_LIMIT:
-                raise JobError("git_push_bundle_invalid")
+                raise JobError(label + "_bundle_invalid")
             return bundle
 
     def workspaces(self):

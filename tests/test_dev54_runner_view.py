@@ -255,6 +255,29 @@ class RunnerSlotsOperationTests(unittest.TestCase):
         self.assertEqual(self.call("stynpilot_read", self.d(operation="runner.slots"), "readonly")["result"]["detail"],
                          "counts_only")
 
+    def test_dev55_a_grant_change_while_answering_returns_counts_only(self):
+        original = self.board.running_tasks
+
+        def revoke_midway():
+            rows = original()
+            self.board.revoke_assistant("claude-connector")
+            return rows
+        self.board.running_tasks = revoke_midway
+        result = self.call("stynpilot_read", self.d(operation="runner.slots"), "readonly")["result"]
+        self.assertEqual(result["detail"], "counts_only")
+        self.assertNotIn("Runner view", repr(result))
+
+    def test_dev55_a_workspace_grant_narrowed_while_answering_returns_counts_only(self):
+        original = self.board.running_tasks
+
+        def narrow_midway():
+            rows = original()
+            self.broker.workspaces = ["app"]
+            return rows
+        self.board.running_tasks = narrow_midway
+        result = self.call("stynpilot_read", self.d(operation="runner.slots"), "readonly")["result"]
+        self.assertEqual(result["detail"], "counts_only")
+
     def test_viewing_never_changes_the_queue(self):
         before = self.queue.db.execute("select id,state,args from queued_jobs order by id").fetchall()
         self.queue_now[0] += 10 ** 7                                         # every entry is now past its expiry

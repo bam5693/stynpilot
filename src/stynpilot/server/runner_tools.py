@@ -1574,6 +1574,19 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     def job_cancel(device_id: str, job_id: str) -> dict:
         return run("job_cancel", device_id, lambda owner: broker.runner("job_cancel", {"job_id": job_id, "client": ctx.client}), write=True)
 
+    def jobs_interrupted(device_id):
+        """Dev62: your jobs that a restart interrupted (state lost) and that were not run again yet."""
+        return run("job.interrupted", device_id,
+                   lambda owner: broker.runner("jobs_interrupted", {"client": ctx.client}), write=False)
+
+    def job_rerun(device_id, job_id):
+        """Dev62 GREEN: start one of your interrupted test/read-only jobs again, exactly as it was started (once)."""
+        def work(owner):
+            if ctx.client is None:
+                raise WorkspaceError("not_authorized")
+            return broker.runner("job_rerun", {"client": ctx.client, "job_id": job_id})
+        return run("job.rerun", device_id, work, write=True)
+
     @server.tool(name="runner_selftest", title="Re-run the live sandbox confinement self-test", annotations=WORKS,
                  description=("Run the fixed self-test that tries to escape the sandbox (see its own folder, home, secrets, network, "
                               "capabilities). Needed after every StyNpilot upgrade before jobs run again. Takes a few seconds."))
@@ -3120,6 +3133,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         capabilities.Operation("job.run", 1, "GREEN", "workspace.propose", capabilities.JobRunInput,
                                lambda device_id, workspace, recipe, args: job_run(device_id, workspace, recipe, args)),
         capabilities.Operation("job.cancel", 1, "GREEN", "workspace.propose", capabilities.LabJobInput, job_cancel),
+        capabilities.Operation("job.interrupted", 1, "GREEN", "health.read", capabilities.EmptyInput, jobs_interrupted),
+        capabilities.Operation("job.rerun", 1, "GREEN", "workspace.propose", capabilities.LabJobInput, job_rerun),
         capabilities.Operation("job.queue-submit", 1, "GREEN", "workspace.propose", capabilities.QueueSubmitInput,
                                lambda device_id, workspace, recipe, args, wait_seconds:
                                job_queue_submit(device_id, workspace, recipe, args, wait_seconds)),

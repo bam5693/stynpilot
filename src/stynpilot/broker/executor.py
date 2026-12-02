@@ -3021,6 +3021,21 @@ class Executor:
                     extras["client"] = client                   # Dev54: shown in the owner's live runner view
                 started = jobs.run(path, recipe, extra, **extras)
             return {"job_id": started["job_id"], "argv": started["argv"], "limits": started["limits"]}
+        if call in ("job_rerun", "jobs_interrupted"):
+            # Dev62 GREEN: recover jobs interrupted by a restart (state 'lost'): list them, or start one again exactly.
+            from ..job_queue import ALLOWED as RERUNNABLE
+            if type(client) is not str or not lab.CLIENT.fullmatch(client) or set(args) != (
+                    {"client", "job_id"} if call == "job_rerun" else {"client"}):
+                raise ExecutionDenied("runner_call_invalid")
+            if call == "jobs_interrupted":
+                return {"jobs": [dict(r, workspace=name_of(r["workspace"])) for r in jobs.interrupted(client)
+                                 if visible(r["workspace"])]}
+            with self.runs._tx() as db:
+                if automation_policy.current(db)["paused"]:
+                    raise ExecutionDenied("delegated_automation_paused")
+                started = jobs.rerun(args["job_id"], client, RERUNNABLE, check=visible)
+            return {"job_id": started["job_id"], "rerun_of": started["rerun_of"], "argv": started["argv"],
+                    "limits": started["limits"]}
         if call == "jobs":
             ws = args.get("workspace")
             rows = jobs.recent(args.get("limit", 20), None if ws is None else self._workspace_path(ws))

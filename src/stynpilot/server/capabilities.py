@@ -668,7 +668,7 @@ FRONT_DOOR = frozenset({"stynpilot_capabilities", "stynpilot_invoke", "stynpilot
 READ_OPERATIONS = frozenset({
     "runner.status", "runner.slots", "capabilities.readiness", "workspace.list", "workspace.deckplay-checkout-preview",
     "dev-lab.evidence", "dev-lab.status", "dev-lab.jobs", "dev-lab.job-status", "local-ai.readiness",
-    "local-ai.status", "local-ai.settlement-status", "deps.fetch-status", "job.list", "job.status", "job.output", "job.results",
+    "local-ai.status", "local-ai.settlement-status", "deps.fetch-status", "job.list", "job.interrupted", "job.status", "job.output", "job.results",
     "browser.screenshot", "local-ai.runtime-status", "power.status", "repository.archive-status",
     "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
     "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",

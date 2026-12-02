@@ -254,6 +254,11 @@ class JobRunner:
             self._db.execute("alter table jobs add column run_user text")
         if "repair_id" not in columns:
             self._db.execute("alter table jobs add column repair_id text")
+        if "args" not in columns:
+            # Dev62: the recipe options a job was started with, so an interrupted job can be run again exactly.
+            self._db.execute("alter table jobs add column args text")
+        if "rerun_id" not in columns:
+            self._db.execute("alter table jobs add column rerun_id text")
         if "client" not in columns:
             # Dev54: which assistant started the job (for the owner's live runner view). Older rows stay NULL.
             self._db.execute("alter table jobs add column client text")
@@ -900,8 +905,44 @@ class JobRunner:
             raise JobError("job_id_only_for_coding")
         owner = {"client": client} if client is not None else {}
         if job_id is not None:
-            return self._start(real, recipe_id, argv, limits, recipe.seconds, job_id=job_id, **owner)
-        return self._start(real, recipe_id, argv, limits, recipe.seconds, **owner)
+            started = self._start(real, recipe_id, argv, limits, recipe.seconds, job_id=job_id, **owner)
+        else:
+            started = self._start(real, recipe_id, argv, limits, recipe.seconds, **owner)
+        if hasattr(self, "_db"):                                 # (unit tests build bare runners)
+            with self._lock:
+                self._db.execute("update jobs set args=? where id=?", (json.dumps(list(args)), started["job_id"]))
+        return started
+
+    def rerun(self, job_id, client, allowed, check=None):
+        """Dev62: start an INTERRUPTED job (state 'lost': the computer or StyNpilot restarted under it) again, with the
+        same recipe and options, in the same workspace, for the same assistant. Once per job; every admission check of
+        ``run`` applies again. ``allowed``: the re-runnable recipes. ``check(workspace)``: the caller's authorization."""
+        with self._ws_lock:
+            row = self._db.execute("select * from jobs where id=?", (job_id,)).fetchone() if _is_id(job_id) else None
+            if row is None or (check is not None and not check(row["workspace"])):
+                raise JobError("unknown_job")
+            if row["state"] != "lost":
+                raise JobError("job_not_interrupted")
+            if row["client"] is None or row["client"] != client:
+                raise JobError("job_not_yours")
+            if row["recipe"] not in allowed:
+                raise JobError("job_recipe_not_rerunnable")
+            if row["rerun_id"] is not None:
+                raise JobError("job_already_rerun")
+            if row["args"] is None:
+                raise JobError("job_options_not_recorded")
+            started = self.run(row["workspace"], row["recipe"], json.loads(row["args"]), client=client)
+            with self._lock:
+                self._db.execute("update jobs set rerun_id=? where id=? and rerun_id is null",
+                                 (started["job_id"], job_id))
+            return {**started, "rerun_of": job_id}
+
+    def interrupted(self, client, limit=20):
+        """Dev62: this assistant's interrupted jobs that have not been run again yet (newest first)."""
+        rows = self._db.execute("select id,workspace,recipe,args,created from jobs where state='lost' and client=? "
+                                "and rerun_id is null order by created desc limit ?",
+                                (client, max(1, min(int(limit), 50)))).fetchall()
+        return [{**dict(r), "args": None if r["args"] is None else json.loads(r["args"])} for r in rows]
 
     @staticmethod
     def _safe_masked(real, paths):

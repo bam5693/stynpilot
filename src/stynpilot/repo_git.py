@@ -44,9 +44,8 @@ def checkout_allowed(name, client):
 
 
 def local_origin(name):
-    if type(name) is str and _CHECKOUT.fullmatch(name):
-        return ORIGIN
-    return LOCAL_ORIGINS.get(name)
+    project = project_workspaces.project_for(name)
+    return LOCAL_ORIGINS.get(project if project is not None else name)
 BRANCH, COMMIT = "git-work-branch", "git-work-commit"
 SWITCH, FAST_FORWARD = "git-work-switch", "git-work-fast-forward"
 SHOW, MERGE_PREVIEW = "git-show-base", "git-merge-preview"

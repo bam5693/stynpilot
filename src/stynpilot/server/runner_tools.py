@@ -200,24 +200,28 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
     @server.tool(name="deckplay_checkout_preview", title="Review existing DeckPlay archive for offline checkout",
                  annotations=READ_ONLY, description="Inspect the exact archived branch tip, protected and unreviewed content counts, and review plan. Does not copy files.")
-    def deckplay_checkout_preview(device_id: str, archive_id: str, ref: str, commit: str) -> dict:
+    def deckplay_checkout_preview(device_id: str, archive_id: str, ref: str, commit: str, independent: bool = False) -> dict:
+        options = {"independent": True} if independent else {}
         return lab_call("deckplay_checkout_preview", device_id, "deckplay_snapshot_preview",
-                        archive_id=archive_id, ref=ref, commit=commit)
+                        archive_id=archive_id, ref=ref, commit=commit, **options)
 
     @server.tool(name="commander_request_deckplay_checkout", title="Request phone approval for DeckPlay offline checkout",
                  annotations=FILES_A_REQUEST, description="Request passkey approval to create a history-isolated local working snapshot from an eligible archive review. No network, push or overwrite.")
-    def request_deckplay_checkout(device_id: str, archive_id: str, ref: str, commit: str, plan_sha256: str) -> dict:
+    def request_deckplay_checkout(device_id: str, archive_id: str, ref: str, commit: str, plan_sha256: str,
+                                  independent: bool = False) -> dict:
         def work(owner):
-            from .. import deckplay_snapshot
+            from .. import deckplay_snapshot, project_workspaces as pw
             proposer = ctx.proposer
+            options = {"independent": True} if independent else {}
+            target = pw.private_name(pw.DECKPLAY, proposer.client) if independent else pw.DECKPLAY
             result = broker.runner("deckplay_snapshot_preview", {"client": proposer.client, "archive_id": archive_id,
-                                                                  "ref": ref, "commit": commit})
+                                                                  "ref": ref, "commit": commit, **options})
             plan = result["plan"]
             deckplay_snapshot.validate_plan(plan, plan_sha256)
             if result["plan_sha256"] != plan_sha256:
                 return _error("snapshot_plan_changed")
             expires = now() + timedelta(minutes=20)
-            payload = {"kind": "runner", "action": "deckplay_checkout", "name": "deckplay-hq",
+            payload = {"kind": "runner", "action": "deckplay_checkout", "name": target,
                        "owner": owner, "device": device_id, "client": proposer.client,
                        "workspace_clients": result["workspace_clients"],
                        "workspace_revision": result["workspace_revision"],
@@ -795,13 +799,14 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return workspace(name)
         except WorkspaceError as refused:
             if (refused.code != "workspace_not_authorized"
-                    or repo_git.project_workspaces.project_for(name) != repo_git.WORKSPACE):
+                    or repo_git.project_workspaces.project_for(name) is None):
                 raise
+        project = repo_git.project_workspaces.project_for(name)
         reader = ctx.client
         if task_board is None or reader is None or not task_board.active(reader):
             raise WorkspaceError("workspace_not_authorized")
         mine = {row["client_id"]: row for row in task_board.enrolled()}.get(reader)
-        if mine is None or repo_git.WORKSPACE not in mine["projects"]:
+        if mine is None or project not in mine["projects"]:
             raise WorkspaceError("workspace_not_authorized")
         if name not in broker.runner("peer_workspaces", {"client": reader}).get("workspaces", []):
             raise WorkspaceError("workspace_not_authorized")
@@ -813,15 +818,20 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         if task_board is None or ctx.client is None:
             return []
         mine = next((row for row in task_board.enrolled() if row["client_id"] == ctx.client), None)
-        if mine is None or not mine["enabled"] or repo_git.WORKSPACE not in mine["projects"]:
+        if mine is None or not mine["enabled"]:
             return []
         names = [name for name in broker.runner("peer_workspaces", {"client": ctx.client}).get("workspaces", [])
-                 if repo_git.reserved_checkout(name)]
+                 if repo_git.project_workspaces.project_for(name) in mine["projects"]]
         ctx.bound_peers.update(names)  # revalidate at response time, including revocation during job output reads
         return names
 
     def job_read_args(**args):
         args["client"] = ctx.client
+        # Bind own private DeckPlay data too; authorization can change during an output read.
+        for row in broker.runner("workspaces", {"client": ctx.client})["workspaces"]:
+            name = row["name"]
+            if repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE:
+                ctx.bound_workspaces.add(name)
         peers = peer_read_names()
         if peers:
             args["peer_reads"] = peers
@@ -2730,6 +2740,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         capabilities.Operation("workspace.list", 1, "GREEN", "health.read", capabilities.EmptyInput, workspace_list),
         capabilities.Operation("workspace.deckplay-checkout-preview", 1, "GREEN", "workspace.propose",
                                capabilities.DeckPlayPreviewInput, deckplay_checkout_preview),
+        capabilities.Operation("workspace.request-deckplay-checkout", 1, "YELLOW", "workspace.propose",
+                               capabilities.DeckPlayCheckoutRequest, request_deckplay_checkout),
         capabilities.Operation("workspace.request-deckplay-access", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayWorkspaceAccessInput, request_workspace_authorization),
         capabilities.Operation("dev-lab.evidence", 1, "GREEN", "workspace.propose",

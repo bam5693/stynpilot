@@ -488,6 +488,11 @@ class DeckPlayPreviewInput(EmptyInput):
     archive_id: str = Field(pattern=r"^[a-f0-9]{32}$", min_length=32, max_length=32)
     ref: str = Field(pattern=r"^refs/heads/", max_length=1024)
     commit: str = Field(pattern=r"^[a-f0-9]{40}$", min_length=40, max_length=40)
+    independent: bool = False
+
+
+class DeckPlayCheckoutRequest(DeckPlayPreviewInput):
+    plan_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class DeckPlayWorkspaceAccessInput(EmptyInput):

@@ -395,6 +395,10 @@ class JobRunner:
                     self._save_workspace_authority([])
                 # The row goes FIRST: from this instant no job can start here, then the access is taken away.
                 self._db.execute("delete from workspaces where path=?", (path,))
+                name = os.path.basename(path)
+                if repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE:
+                    (self.dir / ("private-" + name + ".json")).unlink(missing_ok=True)
+                    vault._fsync_dir(self.dir)
             try:
                 self._ask("unenroll", name=os.path.basename(path))
             except JobError as error:
@@ -445,11 +449,39 @@ class JobRunner:
                     raise JobError("workspace_git_busy")
                 self._save_workspace_authority(clients)
 
+    def deckplay_private_ready(self, path):
+        """Only a completed, owner-approved snapshot is visible. Derive its owner from current project grants."""
+        name = os.path.basename(path)
+        if repo_git.project_workspaces.project_for(name) != repo_git.DECKPLAY_WORKSPACE:
+            return False
+        try:
+            row = json.loads(vault._read_private(self.dir / ("private-" + name + ".json"), 4096))
+            owner = row["client"]
+            if (row != {"client": owner, "workspace": name}
+                    or not repo_git.project_workspaces.owned_by(name, owner)
+                    or owner not in (self.workspace_authority()["clients"] or [])):
+                return False
+            with self._lock:
+                return bool(self._db.execute("select 1 from workspaces where path=?", (path,)).fetchone())
+        except (OSError, ValueError, KeyError, TypeError, vault.VaultError, JobError):
+            return False
+
     def workspace_allowed(self, path, client):
         name = os.path.basename(path)
+        if repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE:
+            return repo_git.project_workspaces.owned_by(name, client) and self.deckplay_private_ready(path)
         if repo_git.reserved_checkout(name):
             return repo_git.checkout_allowed(name, client)
         return name != repo_git.DECKPLAY_WORKSPACE or client in (self.workspace_authority()["clients"] or [])
+
+    def record_deckplay_private(self, path, client):
+        name = os.path.basename(path)
+        if (repo_git.project_workspaces.project_for(name) != repo_git.DECKPLAY_WORKSPACE
+                or not repo_git.project_workspaces.owned_by(name, client)
+                or client not in (self.workspace_authority()["clients"] or [])):
+            raise JobError("workspace_not_authorized")
+        vault._write_atomic(self.dir, "private-" + name + ".json",
+                            json.dumps({"client": client, "workspace": name}).encode())
 
     @_fenced
     def import_checkout(self, workspace, commit, digest, bundle, *, client=None):

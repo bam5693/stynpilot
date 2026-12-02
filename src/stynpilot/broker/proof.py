@@ -450,6 +450,14 @@ def render_summary(payload):
                     "This approval does not push code or change the release signing credential.", expires]
         if payload.get("action") == "deckplay_checkout":
             plan = payload["plan"]
+            if payload["name"] != "deckplay-hq":
+                return ["Create one private DeckPlay HQ working copy for AI client " + payload["client"] + ".",
+                        "Destination: " + payload["name"] + ". Existing shared and peer workspaces are unchanged.",
+                        "Archive " + plan["archive_id"] + "; branch " + plan["ref"] + "; original commit " + plan["source_commit"] + ".",
+                        "Exact tree " + plan["source_tree"] + "; plan SHA-256 " + payload["plan_sha256"] + ".",
+                        "The requesting assistant may edit, build, test and commit. Other currently authorized project developers may review, not edit.",
+                        "History remains in the protected archive. Scanning is heuristic; verify suitability for AI access.",
+                        "No overwrite, publication, deployment or access-list changes. Requires Dev56 or newer after creation.", expires]
             return ["Create an offline DeckPlay HQ working checkout for AI client " + payload["client"] + ".",
                     "Workspace access will be limited to " + ", ".join(payload["workspace_clients"]) + ".",
                     "Existing archive " + plan["archive_id"] + "; branch " + plan["ref"] + ".",

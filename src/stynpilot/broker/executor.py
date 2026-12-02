@@ -1140,15 +1140,22 @@ class Executor:
                 raise ExecutionDenied("workspace_access_changed")
         if action == "deckplay_checkout":
             from .. import deckplay_snapshot, repo_archive
-            if name != "deckplay-hq" or self.passkeys is None or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"]):
+            from .. import project_workspaces as pw
+            client = payload["client"]
+            if self.passkeys is None or type(client) is not str or not lab.CLIENT.fullmatch(client):
                 raise ExecutionDenied("deckplay_checkout_not_available")
+            private = name != "deckplay-hq"
+            if private and (name != pw.private_name(pw.DECKPLAY, client)
+                            or client not in (authority["clients"] or [])):
+                raise ExecutionDenied("workspace_not_authorized")
             try:
                 deckplay_snapshot.validate_plan(payload["plan"], payload["plan_sha256"])
             except repo_archive.ArchiveError as error:
                 raise ExecutionDenied(error.code) from None
-            if not any(row["path"] == self._workspace_path(name) for row in self.jobs.workspaces()):
+            if not private and not any(row["path"] == self._workspace_path(name) for row in self.jobs.workspaces()):
                 raise ExecutionDenied("workspace_not_enrolled")
-            if payload["workspace_clients"] != self._checkout_clients(payload["client"], authority):
+            expected_clients = [client] if private else self._checkout_clients(client, authority)
+            if payload["workspace_clients"] != expected_clients:
                 raise ExecutionDenied("workspace_access_changed")
         if action == "workspace_access":
             allowed = payload["workspace_clients"]
@@ -1309,6 +1316,7 @@ class Executor:
         checkout = self.runs.status(payload["checkout_request"])
         recorded = checkout.get("result") or {}
         if (checkout["state"] != "done" or recorded.get("action") != "deckplay_checkout"
+                or recorded.get("workspace", "deckplay-hq") != "deckplay-hq"
                 or recorded.get("plan_sha256") != payload["plan_sha256"]
                 or recorded.get("source_commit") != payload["plan"]["source_commit"]
                 or recorded.get("source_tree") != payload["plan"]["source_tree"]
@@ -1862,12 +1870,25 @@ class Executor:
             if managed_activity.held(self.dir):
                 raise JobError("managed_activity_busy")
             plan = payload["plan"]
-            path = self._workspace_path("deckplay-hq")
-            result = self.jobs.deckplay_snapshot(path, payload["client"],
+            name, client = payload["name"], payload["client"]
+            path = self._workspace_path(name)
+            private = name != "deckplay-hq"
+            if private:
+                # Persist the downgrade barrier BEFORE enrolling or copying any private data.
+                try:
+                    self._install_private_floor(project=True)
+                except FloorError as error:
+                    raise JobError(error.code) from None
+                if not any(row["path"] == path for row in self.jobs.workspaces()):
+                    self.jobs.enroll(path)
+            result = self.jobs.deckplay_snapshot(path, client,
                                                  plan["archive_id"], plan["ref"], plan["source_commit"], payload["plan_sha256"])
-            self.jobs.set_workspace_clients(path, payload["workspace_clients"], payload["workspace_revision"])
+            if private:
+                self.jobs.record_deckplay_private(path, client)
+            else:
+                self.jobs.set_workspace_clients(path, payload["workspace_clients"], payload["workspace_revision"])
             receipt = result["receipt"]
-            return {"ok": True, "action": action, "workspace": "deckplay-hq",
+            return {"ok": True, "action": action, "workspace": name,
                     "source_commit": plan["source_commit"], "source_tree": plan["source_tree"],
                     "plan_sha256": payload["plan_sha256"], "snapshot_commit": receipt["snapshot_commit"]}
         if action == PUBLISH:
@@ -1943,6 +1964,9 @@ class Executor:
             return {"ok": True, "action": action, "service_stopped": True}
         path = self._workspace_path(payload["name"])
         if action == "enroll":
+            from .. import project_workspaces as pw
+            if pw.reserved(payload["name"]) and pw.project_for(payload["name"]) != pw.STYNPILOT:
+                raise JobError("private_project_checkout_approval_required")
             done = self.jobs.enroll(path)           # the owner-side helper creates the folder if needed; root never touches the home
             return {"ok": True, "action": "enroll", "workspace": payload["name"], "entries": done["entries"],
                     "skipped": done["skipped"]}
@@ -2419,6 +2443,9 @@ class Executor:
             from .. import repo_git
             name = name_of(path)
             if repo_git.reserved_checkout(name):
+                if repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE:
+                    return (self._private_floor_ready() and self._private_floor_ready(project=True)
+                            and jobs.workspace_allowed(path, client))
                 return jobs.workspace_allowed(path, client)
             return (name != "deckplay-hq"
                     or (jobs.workspace_allowed(path, client) and self._private_floor_ready()))
@@ -2426,8 +2453,14 @@ class Executor:
             """Dev55 read-all: another enrolled StyNpilot developer may READ a private checkout (files through the
             owner service, read-only Git recipes, job status and output). Writes stay with the owning client."""
             from .. import repo_git
-            if (repo_git.project_workspaces.project_for(name_of(path)) != repo_git.WORKSPACE
-                    or jobs.workspace_allowed(path, client)):
+            project = repo_git.project_workspaces.project_for(name_of(path))
+            if project is None or jobs.workspace_allowed(path, client):
+                return False
+            if project == repo_git.DECKPLAY_WORKSPACE:
+                return (client in (jobs.workspace_authority()["clients"] or [])
+                        and self._private_floor_ready() and self._private_floor_ready(project=True)
+                        and jobs.deckplay_private_ready(path))
+            if project != repo_git.WORKSPACE:
                 return False
             if self.lab is None or type(client) is not str or not lab.CLIENT.fullmatch(client):
                 return False
@@ -2469,10 +2502,17 @@ class Executor:
                 raise ExecutionDenied("workspace_not_enrolled")
             return {"workspace_revision": jobs.workspace_authority()["revision"]}
         if call == "deckplay_snapshot_preview":
-            if set(args) != {"client", "archive_id", "ref", "commit"} or self.passkeys is None:
+            required = {"client", "archive_id", "ref", "commit"}
+            if (set(args) - {"independent"} != required or self.passkeys is None
+                    or type(args.get("independent", False)) is not bool):
                 raise ExecutionDenied("deckplay_checkout_not_available")
             authority = jobs.workspace_authority()
             audience = self._checkout_clients(client, authority)
+            if args.get("independent"):
+                if client not in (authority["clients"] or []):
+                    raise ExecutionDenied("workspace_not_authorized")
+                return {**jobs.deckplay_private_preview(client, args["archive_id"], args["ref"], args["commit"]),
+                        "workspace_clients": [client], "workspace_revision": authority["revision"]}
             return {**jobs.deckplay_snapshot(self._workspace_path("deckplay-hq"), client, args["archive_id"],
                                              args["ref"], args["commit"]), "workspace_clients": audience,
                     "workspace_revision": authority["revision"]}

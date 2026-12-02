@@ -51,7 +51,7 @@ def _error(code, **extra):
 def register(server, *, router, clients, store, bearer, broker, projects_dir, approval_url=None, clock=None, limiter=None,
              vault=None, lab_probe=None, inference_readiness_probe=None, inference_worker_lease=None, archive_store=None,
              task_board=None, relay_dir=None, coding_poll=2.0, local_worker=False, inference_reconcile=None,
-             workspace_edit_lease=None, job_queue=None, queue_dispatcher=None):
+             workspace_edit_lease=None, job_queue=None, queue_dispatcher=None, monitor=None):
     gate = ProposeGate(router=router, clients=clients)
     limiter = limiter or RateLimit(per_minute=120)
     now = clock or (lambda: datetime.now(timezone.utc))
@@ -1726,6 +1726,21 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("power.request-change", device_id, work, write=True)
 
+    def request_power_button(device_id, mode):
+        """Dev61 YELLOW: protect against an accidental power-button press (or undo it)."""
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "power_button", "name": "power-button", "owner": owner,
+                       "device": device_id, "client": proposer.client, "mode": mode,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software="power-button-" + mode, device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("power.request-button", device_id, work, write=True)
+
     def start_local_ai_runtime(device_id):
         def work(owner):
             inference_caller(owner, device_id)                  # pilot workspace and open gate
@@ -2051,7 +2066,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return {"session": state, "launched_by_stynpilot": apps}
         return run("desktop.session-status", device_id, work, write=False)
 
-    def desktop_operation(device_id, app_id, operation, unit=None):
+    def desktop_operation(device_id, app_id, operation, unit=None, link=None, tool=None):
         """GREEN within the grant: admit at the installer (authority, digest, pause), act, record the outcome."""
         from .. import desktop_session
 
@@ -2076,7 +2091,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                     if admitted.get("sha256") != digest:
                         outcome = "desktop_app_definition_changed"
                         raise RequestError(outcome)
-                    started = desktop_session.launch(os.getuid(), path, app_id)
+                    started = desktop_session.launch(os.getuid(), path, app_id, link=link)
                     time.sleep(2)
                     still = desktop_session.tracked(os.getuid(), started)
                     outcome = "done"
@@ -2095,7 +2110,66 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                                          "outcome": outcome})
                 except Exception:                      # noqa: BLE001 - the admission stays recorded as 'admitted'
                     _LOG.warning("desktop outcome not recorded")
-        return run("desktop." + operation, device_id, work, write=True)
+        return run(tool or "desktop." + operation, device_id, work, write=True)
+
+    # -- Dev61: monitoring, USB, games ---------------------------------------------------------------------------
+    def monitor_alerts(device_id):
+        def work(_):
+            if monitor is None:
+                raise RequestError("monitor_unavailable")
+            return monitor.report()
+        return run("monitor.alerts", device_id, work, write=False)
+
+    def monitor_check(device_id):
+        def work(_):
+            if monitor is None:
+                raise RequestError("monitor_unavailable")
+            return {"pass": monitor.tick(), **monitor.report()}
+        return run("monitor.check", device_id, work, write=True)
+
+    def usb_list(device_id):
+        from .. import usb_devices
+        return run("usb.devices", device_id, lambda _: usb_devices.devices(), write=False)
+
+    def usb_eject(device_id, device):
+        from .. import usb_devices
+
+        def work(_):
+            try:
+                return usb_devices.eject(device)
+            except usb_devices.USBError as error:
+                if error.detail:
+                    return {"ok": False, "error": error.code, "detail": error.detail}
+                raise RequestError(error.code)
+        return run("usb.eject", device_id, work, write=True)
+
+    def games_status(device_id):
+        from .. import steam_games
+        return run("games.status", device_id,
+                   lambda _: steam_games.status(os.path.dirname(projects)), write=False)
+
+    def games_launch(device_id, appid):
+        """GREEN within the owner's desktop-application grant for Steam: the granted Steam entry opens the game."""
+        from .. import desktop_session, steam_games
+        if bearer() is None:
+            return NOT_AUTHORIZED
+        home = os.path.dirname(projects)
+        try:
+            link, name = steam_games.launch_argument(home, appid)
+        except steam_games.GameError as error:
+            return {"ok": False, "error": error.code}
+        for app_id in ("steam", "com.valvesoftware.Steam"):
+            try:
+                desktop_session.locate(home, app_id)
+            except desktop_session.DesktopError:
+                continue
+            result = desktop_operation(device_id, app_id, "launch", link=link, tool="games.launch")
+            if isinstance(result, dict) and result.get("ok"):
+                result.setdefault("result", {})
+                if isinstance(result["result"], dict):
+                    result["result"]["game"] = name
+            return result
+        return {"ok": False, "error": "steam_not_installed"}
 
     def request_hardware_profile(device_id, mode, days, client, controls):
         """Dev46 YELLOW: one passkey grant over named bounded hardware controls (see hardware_controls)."""
@@ -2448,7 +2522,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             if not os.access(vms.VIRSH, os.X_OK):
                 raise RequestError("vm_manager_not_installed")
             try:
-                return {"uri": vms.URI, "domains": vms.listing(os.getuid()), "prerequisites": vms.prerequisites()}
+                listed = {"uri": vms.URI, "domains": vms.listing(os.getuid()), "prerequisites": vms.prerequisites()}
+                if monitor is not None:
+                    monitor.expect("vm_session")          # Dev61: bring the VM service back after a restart
+                return listed
             except vms.VMError as error:
                 if error.detail:                      # libvirt's own reason (bounded, home folder hidden)
                     _LOG.warning("vm.list: %s (%s)", error.code, error.detail)
@@ -2461,9 +2538,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         from .. import vms
         if not os.access(vms.VIRSH, os.X_OK):
             return _error("vm_manager_not_installed")
-        return fixed_grant_operate("vm.operate", "vm", device_id, name, operation,
-                                   lambda: vms.operate(os.getuid(), name, operation, snapshot or None,
-                                                       home=os.path.dirname(projects)), vms.VMError)
+        def act():
+            result = vms.operate(os.getuid(), name, operation, snapshot or None, home=os.path.dirname(projects))
+            if monitor is not None:
+                monitor.expect("vm_session")              # Dev61: bring the VM service back after a restart
+            return result
+        return fixed_grant_operate("vm.operate", "vm", device_id, name, operation, act, vms.VMError)
 
     def wol_operate(device_id, target, operation="wake"):
         from .. import wake_on_lan
@@ -2591,7 +2671,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return [_McpImage(data=shots["png"], format="png"), json.dumps(reply)]
 
     def _authorized_workspace(name):
-        if name not in (broker.runner("status").get("workspaces") or []):
+        # Dev61: this caller's own workspace list (private checkouts and owner-granted project folders included). The
+        # client-less "status" list omitted them, so toolchain.detect refused every private workspace (ChatGPT, Dev60).
+        if ctx.client is None or name not in [w["name"] for w in broker.runner(
+                "workspaces", {"client": ctx.client}).get("workspaces", [])]:
             raise RequestError("workspace_not_authorized")
         return os.path.join(projects, name)
 
@@ -2972,6 +3055,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         capabilities.Operation("power.status", 1, "GREEN", "health.read", capabilities.EmptyInput,
                                lambda device_id: run("power.status", device_id,
                                                      lambda owner: broker.runner("power_status", {}), write=False)),
+        capabilities.Operation("power.request-button", 1, "YELLOW", "workspace.propose",
+                               capabilities.PowerButtonRequest, request_power_button),
         capabilities.Operation("power.cancel", 1, "GREEN", "workspace.propose", capabilities.PowerCancelInput,
                                lambda device_id, request_id=None: run(
                                    "power.cancel", device_id, lambda owner: broker.runner(
@@ -3170,6 +3255,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                lambda device_id, app_id: desktop_operation(device_id, app_id, "launch")),
         capabilities.Operation("desktop.close", 1, "GREEN", "workspace.propose", capabilities.DesktopClose,
                                lambda device_id, app_id, unit: desktop_operation(device_id, app_id, "close", unit)),
+        capabilities.Operation("monitor.alerts", 1, "GREEN", "health.read", capabilities.EmptyInput, monitor_alerts),
+        capabilities.Operation("monitor.check", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, monitor_check),
+        capabilities.Operation("usb.devices", 1, "GREEN", "health.read", capabilities.EmptyInput, usb_list),
+        capabilities.Operation("usb.eject", 1, "GREEN", "workspace.propose", capabilities.USBEject, usb_eject),
+        capabilities.Operation("games.status", 1, "GREEN", "health.read", capabilities.EmptyInput, games_status),
+        capabilities.Operation("games.launch", 1, "GREEN", "workspace.propose", capabilities.GameLaunch, games_launch),
         capabilities.Operation("services.request-system-profile", 1, "YELLOW", "workspace.propose",
                                capabilities.SystemServiceProfileRequest, request_system_service_profile),
         capabilities.Operation("services.system-profile", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,

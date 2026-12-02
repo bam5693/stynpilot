@@ -768,6 +768,8 @@ class Executor:
                 raise ExecutionDenied("local_ai_runtime_requires_passkey")
             if payload.get("action") == "power_change":
                 raise ExecutionDenied("power_change_requires_passkey")
+            if payload.get("action") == "power_button":
+                raise ExecutionDenied("power_button_requires_passkey")
             if payload.get("action") == "repository_mirror_sync":
                 raise ExecutionDenied("mirror_requires_passkey")
             if payload.get("action") == "board_enroll":
@@ -1027,6 +1029,7 @@ class Executor:
     # -- sandboxed command runner ------------------------------------------------------------------
     _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}\Z")
     _RUNNER_KEYS = {"kind", "action", "name", "owner", "device", "expires_at"}
+    power_button_folder = None           # Dev61: tests point this elsewhere; None = /etc/systemd/logind.conf.d
 
     def _git_credential_ready(self, client, repository):
         if self.jobs is None or self.lab is None or self.passkeys is None:
@@ -1080,6 +1083,8 @@ class Executor:
             return self._check_runtime_payload(payload)
         if action == "power_change":
             return self._check_power_payload(payload)
+        if action == "power_button":
+            return self._check_power_button_payload(payload)
         if action in ("repository_mirror_sync", "mirror_destination"):
             return self._check_mirror_payload(payload)
         if action == "board_enroll":
@@ -1477,6 +1482,29 @@ class Executor:
             raise ExecutionDenied("power_change_decision_unavailable")
         return payload
 
+    def _check_power_button_payload(self, payload):
+        from . import power_button
+        keys = self._RUNNER_KEYS | {"client", "mode"}
+        if (set(payload) != keys or payload["owner"] != self.owner or payload["device"] != self.device
+                or payload["name"] != "power-button" or type(payload["client"]) is not str
+                or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("power_button_invalid")
+        try:
+            power_button.check(payload)
+        except power_button.PowerButtonError as error:
+            raise ExecutionDenied(error.code) from None
+        if self.passkeys is None:
+            raise ExecutionDenied("power_button_unavailable")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("power_button_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.needs_attention() or self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("power_button_decision_unavailable")
+        return payload
+
     def _runtime_identity(self):
         from . import ollama_runtime
         from .. import local_ai_containment
@@ -1864,6 +1892,13 @@ class Executor:
                 return {"ok": False, "stopped": denied.code, "changed_anything": False, "action": action}
         if action == "software_publisher":
             return self.software_artifacts.grant(payload, payload_hash(payload)[0])
+        if action == "software_profile":
+            from .software_profiles import ProfileError
+            try:
+                return {**self.software_profiles.apply(payload, payload_hash(payload)[0]), "action": action,
+                        "client": payload["client"]}
+            except ProfileError as denied:
+                return {"ok": False, "stopped": denied.code, "changed_anything": False, "action": action}
         if action == gitlab_service.REVOKE:
             return {"ok": True, "action": action,
                     **self.repositories.change_service(payload["purpose"], payload["generation"])}
@@ -1926,6 +1961,13 @@ class Executor:
             return self._local_ai_contain(payload)
         if action == "local_ai_runtime":
             return self._local_ai_runtime(payload)
+        if action == "power_button":
+            from . import power_button
+            try:
+                return power_button.apply(payload["mode"], folder=self.power_button_folder)
+            except (power_button.PowerButtonError, OSError) as error:
+                return {"ok": False, "action": action, "stopped": getattr(error, "code", "power_button_write_failed"),
+                        "changed_anything": False}
         if action == "power_change":
             # Dev46: quiet check and fence write in the same exclusive approving admission (review R2).
             from . import power

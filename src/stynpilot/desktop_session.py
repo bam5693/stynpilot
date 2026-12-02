@@ -110,12 +110,18 @@ def _slug(app_id):
     return re.sub(r"[^a-z0-9]+", "-", app_id.lower()).strip("-")[:48] or "app"
 
 
-def launch(uid, path, app_id, *, run=None):
+STEAM_LINK = re.compile(r"steam://rungameid/[0-9]{1,10}\Z")
+
+
+def launch(uid, path, app_id, *, run=None, link=None):
+    """``link``: Dev61, only a ``steam://rungameid/<appid>`` link, handed to the granted Steam entry as its %U."""
     run = run or run_fixed
+    if link is not None and (type(link) is not str or not STEAM_LINK.fullmatch(link)):
+        raise DesktopError("desktop_link_invalid")
     unit = "stynpilot-app-%s-%s.service" % (_slug(app_id), secrets.token_hex(6))
     code, _ = run(["/usr/bin/systemd-run", "--user", "--no-block", "--collect", "--quiet", "--unit=" + unit,
                    "--property=ExitType=cgroup", "--property=Type=exec", "--description=StyNpilot: " + app_id,
-                   "--", "/usr/bin/gio", "launch", str(Path(path))], env=_user_env(uid))
+                   "--", "/usr/bin/gio", "launch", str(Path(path))] + ([link] if link else []), env=_user_env(uid))
     if code != 0:
         raise DesktopError("desktop_launch_failed")
     return unit

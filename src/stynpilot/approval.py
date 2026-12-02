@@ -240,6 +240,8 @@ class ApprovalFlow:
             required = "local_ai_runtime_requires_passkey"
         if payload.get("action") == "power_change":
             required = "power_change_requires_passkey"
+        if payload.get("action") == "power_button":
+            required = "power_button_requires_passkey"
         if payload.get("action") in ("foreign_install", "foreign_recovery"):
             required = payload["action"] + "_requires_passkey"
         with self._lock:

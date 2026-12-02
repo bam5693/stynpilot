@@ -27,6 +27,10 @@ MAX_MANIFEST = 64 << 10
 STEP_ACTIONS = frozenset({"repo_push", "repository_authorize", "repository_revoke", "repository_suspend",
                           "repository_resume", repository_auth.SHARE, "lab_enroll", "workspace_access", "enroll",
                           "unenroll", "setup", "deckplay_publish", "repository_mirror_sync", "software_publisher",
+                          # Dev61: the remaining owner grants, so a whole "turn things on" round is one fingerprint:
+                          # Ubuntu package profile and project group access. (Board enrollment stays single: the
+                          # server applies it from the request store's completed board_enroll requests.)
+                          "software_profile", "project_access", "power_button",
                           # Dev46: scoped capability grants, so one phone approval can grant several at once.
                           *(GRANT_ACTIONS := ("service_profile", "system_service_profile", "desktop_app_profile",
                                               "hardware_profile", "flatpak_profile", "container_profile",

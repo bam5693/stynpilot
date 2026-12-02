@@ -379,6 +379,9 @@ def render_summary(payload):
         if payload.get("action") == "power_change":
             from . import power
             return power.summary(payload) + [expires]
+        if payload.get("action") == "power_button":
+            from . import power_button
+            return power_button.summary(payload) + [expires]
         if payload.get("action") == "foreign_install":
             return foreign_summary(payload) + [expires]
         if payload.get("action") == "local_ai_runtime" and payload.get("mode") == "grant":

@@ -154,6 +154,7 @@ class OwnerService:
     _vault_stop: object = None
     _job_queue: object = None
     _queue_dispatcher: object = None
+    _monitor_stop: object = None
 
     def __post_init__(self):
         self.unreachable_since = {}
@@ -161,6 +162,8 @@ class OwnerService:
     def stop(self):
         if self._vault_stop is not None:
             self._vault_stop.set()
+        if self._monitor_stop is not None:
+            self._monitor_stop.set()
         if self._stop is not None:
             self._stop.set()
         if self._thread is not None:
@@ -571,6 +574,13 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
             apply_board_enrollments(board, store)
         except (OSError, ValueError, sqlite3.Error):
             logging.getLogger("stynpilot.board").warning("private task board unavailable")
+        # Dev61: proactive health/security alerts and recovery of StyNpilot's own sessions after a restart.
+        if start_mcp is None:
+            try:
+                from . import monitoring
+                runner_tools["monitor"], service._monitor_stop = monitoring.start(state / "monitor")
+            except Exception:                            # noqa: BLE001 - monitoring must never block the service
+                logging.getLogger("stynpilot.monitor").warning("monitoring unavailable")
         service.mcp = (start_mcp or run.start)(router=router, public_host=config.mcp_public_host,
                                                port=config.mcp_port, propose=propose, diag=diag, runner=runner_tools)
         if service._queue_dispatcher is not None:

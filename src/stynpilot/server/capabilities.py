@@ -121,6 +121,10 @@ class PowerChangeRequest(EmptyInput):
     delay_minutes: StrictInt = Field(default=2, ge=1, le=60)
 
 
+class PowerButtonRequest(EmptyInput):
+    mode: Literal["protect", "default"] = Field(description="protect: a short press does nothing, hold to power off")
+
+
 class PowerCancelInput(EmptyInput):
     request_id: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{64}$",
                                       description="Cancel only if the pending change has this request ID")
@@ -281,6 +285,14 @@ class DesktopProfileRequest(EmptyInput):
 
 class DesktopLaunch(EmptyInput):
     app_id: DesktopAppId
+
+
+class USBEject(EmptyInput):
+    device: str = Field(pattern=r"^sd[a-z]{1,2}$", description="The drive from usb.devices, e.g. sdb")
+
+
+class GameLaunch(EmptyInput):
+    appid: str = Field(pattern=r"^[0-9]{1,10}$", description="Steam app ID from games.status")
 
 
 class DesktopClose(EmptyInput):
@@ -623,6 +635,7 @@ READ_OPERATIONS = frozenset({
     "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
     "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",
     "hardware.inventory", "services.discover-system", "services.system-status", "services.discover",
+    "monitor.alerts", "usb.devices", "games.status",
     "services.status", "services.profile-status", "software.safe-installs", "software.installed-any",
     "software.foreign-recovery-status", "toolchain.detect", "toolchain.profile", "screen.profile", "wol.profile",
     "fan.profile", "fan.status", "vm.profile", "vm.list", "containers.profile", "containers.engine-status",

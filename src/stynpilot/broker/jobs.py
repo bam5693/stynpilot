@@ -171,13 +171,27 @@ def _kill_group(proc):
         pass
 
 
+# Dev56.1: which runners THIS thread already holds the edit fence for. The production fence is a non-blocking
+# exclusive flock on a fresh descriptor, so a fenced method calling another fenced method (promote -> _start) refused
+# itself with workspace_edit_or_admission_busy: every promotion and teammate pull failed live. A nested call on the
+# same thread now runs under the fence its caller already holds; other threads and processes are still excluded.
+_FENCE_HELD = threading.local()
+
+
 def _fenced(method):
     """Serialize short admission and checkout-changing broker operations with owner edits."""
     @wraps(method)
     def call(self, *args, **kwargs):
+        held = _FENCE_HELD.__dict__.setdefault("runners", set())
+        if id(self) in held:
+            return method(self, *args, **kwargs)
         try:
             with self.edit_fence():
-                return method(self, *args, **kwargs)
+                held.add(id(self))
+                try:
+                    return method(self, *args, **kwargs)
+                finally:
+                    held.discard(id(self))
         except managed_activity.ActivityError as error:
             raise JobError(error.code) from None
     return call

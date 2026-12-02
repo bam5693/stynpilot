@@ -42,6 +42,8 @@ def _pytest(text):
         none = _PYTEST_NONE.findall(text)
         return {"tool": "pytest", "passed": 0, "failed": 0, "skipped": 0, "errors": 0,
                 "duration_seconds": float(none[-1])} if none else None
+    if len(summaries) > 1:
+        raise Ambiguous("mixed")
     counts, duration = _counts(summaries[-1][0]), float(summaries[-1][1])
     failed = list(dict.fromkeys(_PYTEST_FAILED.findall(text)))
     return {"tool": "pytest", "passed": counts.get("passed", 0), "failed": counts.get("failed", 0),
@@ -54,10 +56,14 @@ def _unittest(text):
     ran, end = _UNITTEST_RAN.findall(text), _UNITTEST_END.findall(text)
     if not ran or not end:
         return None
+    if len(ran) > 1 or len(end) > 1:
+        raise Ambiguous("mixed")
     total, duration = int(ran[-1][0]), float(ran[-1][1])
     details = dict(part.strip().split("=", 1) for part in end[-1][1].split(",") if "=" in part)
     failures, errors = int(details.get("failures", 0)), int(details.get("errors", 0))
     skipped = int(details.get("skipped", 0)) + int(details.get("expected failures", 0))
+    if (end[-1][0] == "OK") != (failures == 0 and errors == 0) or failures + errors + skipped > total:
+        raise ValueError("unittest counts disagree")
     failed = list(dict.fromkeys(cls if cls.endswith("." + name) else "%s.%s" % (cls, name)   # 3.11+ prints the full id
                                 for name, cls in _UNITTEST_FAILED.findall(text)))
     return {"tool": "unittest", "passed": max(0, total - failures - errors - skipped), "failed": failures,
@@ -65,7 +71,10 @@ def _unittest(text):
 
 
 def _tap(text):
-    values = {key: int(value) for key, value in _TAP.findall(text)}
+    pairs = _TAP.findall(text)
+    values = {key: int(value) for key, value in pairs}
+    if len(values) != len(pairs):
+        raise Ambiguous("mixed")
     if "pass" not in values and "fail" not in values:
         return None
     return {"tool": "node-test", "passed": values.get("pass", 0), "failed": values.get("fail", 0),
@@ -86,29 +95,66 @@ PARSERS = {"pytest": (_pytest,), "postgres-pytest": (_pytest,), "python-unittest
            "cargo-test": (_cargo,)}
 
 
+class Ambiguous(ValueError):
+    """The output holds more than one competing summary: never trusted."""
+
+
+def _parse(recipe, text):
+    """The one summary the output holds for this recipe, None when there is none. Output is untrusted: two parsers
+    recognising it, or one parser seeing two final summaries, is ambiguous rather than 'the first one wins'."""
+    found = []
+    for parser in PARSERS.get(recipe, ()):
+        try:
+            parsed = parser(text)
+        except Ambiguous:
+            raise
+        except (ValueError, TypeError, IndexError):
+            raise Ambiguous("malformed") from None
+        if parsed is not None:
+            found.append(parsed)
+    if len(found) > 1:
+        raise Ambiguous("mixed")
+    return found[0] if found else None
+
+
 def summarize(status, text, *, truncated=False):
-    """One fixed record from a job's status row and its redacted output text."""
+    """One fixed record from a job's status row and its redacted output text.
+
+    ``ok`` means exactly one thing: the job finished (state ``done``, exit 0), the complete output holds one
+    consistent test summary, at least one test passed and nothing failed (no failures, errors or failed subtests).
+    Anything else is not ok: running, timed out, cancelled, lost, non-zero exit, missing or partial output, more than
+    one summary, malformed counts, or counts that disagree with the exit code. ``job_succeeded`` separately says
+    whether the job itself finished with exit 0 (useful for non-test recipes). This is a summary of untrusted log
+    text: informational evidence for an assistant, never an approval by itself.
+    """
     state, exit_code, recipe = status.get("state"), status.get("exit_code"), status.get("recipe")
+    partial = bool(truncated or status.get("truncated"))
     record = {"job_id": status.get("id"), "recipe": recipe, "state": state, "exit_code": exit_code,
-              "complete": state in ("done", "failed"), "output_truncated": bool(truncated or status.get("truncated"))}
+              "complete": state in ("done", "failed"), "job_succeeded": state == "done" and exit_code == 0,
+              "output_truncated": partial, "evidence": "log_summary"}
     if state == "running":
         return dict(record, ok=False, result="still_running")
     if state not in ("done", "failed"):
         return dict(record, ok=False, result=state or "unknown")          # timeout, cancelled, lost, abandoned
-    parsed = None
-    for parser in PARSERS.get(recipe, ()):
-        parsed = parser(text or "")
-        if parsed is not None:
-            break
+    if recipe not in PARSERS:
+        return dict(record, ok=False, result="not_a_test_recipe")
+    try:
+        parsed = _parse(recipe, text or "")
+    except Ambiguous as error:
+        return dict(record, ok=False, result="ambiguous_output" if str(error) == "mixed" else "malformed_output")
     if parsed is None:
-        return dict(record, ok=exit_code == 0 and recipe not in PARSERS, result="unrecognized" if recipe in PARSERS
-                    else "not_a_test_recipe")
+        return dict(record, ok=False, result="output_incomplete" if partial else "unrecognized")
     failed_tests = parsed.pop("failed_tests", [])
-    clean = exit_code == 0 and parsed["failed"] == 0 and parsed["errors"] == 0
-    if parsed["passed"] == 0 and parsed["failed"] == 0 and parsed["errors"] == 0:
-        result = "no_tests_ran"
-        clean = False
-    else:
-        result = "passed" if clean else "failed"
-    return dict(record, **parsed, ok=clean, result=result, failed_tests=failed_tests[:MAX_FAILED],
-                failed_tests_omitted=max(0, len(failed_tests) - MAX_FAILED))
+    bad = parsed["failed"] + parsed["errors"] + parsed.get("subtests_failed", 0)
+    record = dict(record, **parsed, failed_tests=failed_tests[:MAX_FAILED],
+                  failed_tests_omitted=max(0, len(failed_tests) - MAX_FAILED))
+    if bad == 0 and parsed["passed"] == 0:
+        return dict(record, ok=False, result="no_tests_ran")
+    clean_exit = state == "done" and exit_code == 0
+    if bad and not clean_exit:
+        return dict(record, ok=False, result="failed")
+    if bad or not clean_exit:                       # the counts and the exit code disagree: trust neither
+        return dict(record, ok=False, result="inconsistent")
+    if partial:                                     # part of the output was not read or not recorded
+        return dict(record, ok=False, result="output_incomplete")
+    return dict(record, ok=True, result="passed")

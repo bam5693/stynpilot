@@ -2443,7 +2443,15 @@ class Executor:
             if set(args) - {"client"} or not isinstance(jobs, JobRunner):
                 raise ExecutionDenied("runner_call_invalid")
             view = jobs.slots()
-            return dict(view, gate_open=view["gate_open"] and not root_restore.held(self.dir))
+            # Only jobs in workspaces this client may see are described; the rest are counted (capacity only).
+            shown, others = [], []
+            for job in view["running"]:
+                (shown if visible(job.pop("path")) else others).append(job)
+            other = {"jobs": len(others),
+                     "memory_mb_reserved": sum(job.get("memory_mb_reserved") or 0 for job in others),
+                     "cpu_quota_percent": sum(job.get("cpu_quota_percent") or 0 for job in others)}
+            return dict(view, running=shown, other_running=other,
+                        gate_open=view["gate_open"] and not root_restore.held(self.dir))
         if call == "status":
             enabled = jobs.enabled()
             test = jobs.selftest_state()

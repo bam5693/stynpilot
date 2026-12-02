@@ -1094,31 +1094,15 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return run("runner_status", device_id, work, write=False)
 
     def runner_slots(device_id):
-        """Dev54 GREEN read: the live view of every runner slot for the owner and all assistants: who owns each job,
-        its project, the board task that assistant is working on, elapsed time, reserved and used resources, plus
-        what is waiting and anything blocking new jobs. Names only: no arguments, output or file paths."""
+        """Dev54 GREEN read: the live view of the runner slots. An active, enrolled assistant sees who owns each job in
+        the workspaces it is authorized for, its project, the board tasks in its own projects, elapsed time, reserved
+        and used resources, what is waiting and anything blocking new jobs. Jobs, queue entries and tasks outside its
+        authorization are only counted. Any other caller (health-only, unenrolled or revoked) gets capacity counts and
+        blockers, no names. Never arguments, output or file paths."""
         def work(owner):
             view = broker.runner("runner_slots", {"client": ctx.client})
-            tasks = task_board.running_tasks() if task_board is not None else []
-            identities = {row["client_id"]: row["name"] for row in task_board.enrolled()} if task_board is not None else {}
-
-            def who(client):
-                if client is None:
-                    return "unknown (started before Dev54)"
-                return clients.name_of(client) or identities.get(client) or "unenrolled client"
-
-            def place(name):
-                if repo_git.reserved_checkout(name):
-                    return "private checkout"
-                return name
-            slots = []
-            for job in view.get("running", []):
-                mine = [t for t in tasks if t["assignee"] == job.get("client")]
-                slots.append({**{k: v for k, v in job.items() if k not in ("client", "run_user", "workspace")},
-                              "assistant": who(job.get("client")), "workspace": place(job.get("workspace", "")),
-                              "board_tasks": [{k: t[k] for k in ("task_id", "project", "title", "progress", "role")}
-                                              for t in mine]})
             capacity = view.get("capacity", {})
+            other = view.get("other_running") or {"jobs": 0, "memory_mb_reserved": 0, "cpu_quota_percent": 0}
             blockers = []
             if not view.get("gate_open"):
                 blockers.append("sandbox_self_test_needed_or_recovery_hold")
@@ -1135,18 +1119,51 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                     blockers.append("planned_restart_or_shutdown_pending")
             except Exception:                                      # noqa: BLE001
                 blockers.append("power_status_unavailable")
-            waiting = []
-            if job_queue is not None:
-                waiting = [{**{k: v for k, v in row.items() if k != "client"}, "assistant": who(row["client"]),
-                            "workspace": place(row["workspace"])} for row in job_queue.waiting()]
+            queued = job_queue.waiting() if job_queue is not None else []
+            summary = {"slots_total": capacity.get("max_slots"),
+                       "slots_busy": len(view.get("running", [])) + other["jobs"], "blockers": blockers,
+                       "capacity": {k: capacity.get(k) for k in ("logical_cpus", "available_memory_mb",
+                                                                  "reserved_job_memory_mb", "reserved_cpu_quota_percent",
+                                                                  "disk_start_free_bytes")}}
+            reader = ctx.client
+            if task_board is None or reader is None or not task_board.active(reader):
+                return dict(summary, detail="counts_only", waiting_count=len(queued),
+                            reason="names need an active enrolled assistant identity")
+            identities = {row["client_id"]: row for row in task_board.enrolled()}
+            projects = set(identities[reader]["projects"])
+            workspaces = {w["name"] for w in broker.runner("workspaces", {"client": reader}).get("workspaces", [])}
+            tasks = [t for t in task_board.running_tasks() if t["project"] in projects]
+
+            def who(client):
+                if client is None:
+                    return "unknown (started before Dev54)"
+                row = identities.get(client)
+                return clients.name_of(client) or (row["name"] if row else None) or "unenrolled client"
+
+            def place(name):
+                return "private checkout" if repo_git.reserved_checkout(name) else name
+            slots = []
+            for job in view.get("running", []):
+                if job.get("workspace") not in workspaces:          # defence in depth: the installer already filtered
+                    other = {"jobs": other["jobs"] + 1,
+                             "memory_mb_reserved": other["memory_mb_reserved"] + (job.get("memory_mb_reserved") or 0),
+                             "cpu_quota_percent": other["cpu_quota_percent"] + (job.get("cpu_quota_percent") or 0)}
+                    continue
+                mine = [t for t in tasks if t["assignee"] == job.get("client")]
+                slots.append({**{k: v for k, v in job.items() if k not in ("client", "run_user", "workspace")},
+                              "assistant": who(job.get("client")), "workspace": place(job.get("workspace", "")),
+                              "board_tasks": [{k: t[k] for k in ("task_id", "project", "title", "progress", "role")}
+                                              for t in mine]})
+            shown = [row for row in queued if row["workspace"] in workspaces]
+            waiting = [{**{k: v for k, v in row.items() if k != "client"}, "assistant": who(row["client"]),
+                        "workspace": place(row["workspace"])} for row in shown]
+            busy = {job.get("client") for job in view.get("running", [])}
             idle = [{"assistant": t["assignee_name"] or who(t["assignee"]), **{k: t[k] for k in
                      ("task_id", "project", "title", "progress", "role")}}
-                    for t in tasks if t["assignee"] not in {job.get("client") for job in view.get("running", [])}]
-            return {"slots_total": capacity.get("max_slots"), "slots_busy": len(slots), "running": slots,
-                    "waiting": waiting, "working_without_a_job": idle, "blockers": blockers,
-                    "capacity": {k: capacity.get(k) for k in ("logical_cpus", "available_memory_mb",
-                                                               "reserved_job_memory_mb", "reserved_cpu_quota_percent",
-                                                               "disk_start_free_bytes")}}
+                    for t in tasks if t["assignee"] not in busy]
+            return dict(summary, detail="authorized_projects", running=slots, waiting=waiting,
+                        working_without_a_job=idle, other_running=other,
+                        other_waiting=len(queued) - len(shown))
         return run("runner.slots", device_id, work, write=False)
 
     @server.tool(name="workspace_list", title="List authorized project folders", annotations=READ_ONLY,
@@ -1198,6 +1215,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return run("job_output", device_id, lambda owner: broker.runner("job_output", {"job_id": job_id, "offset": offset, "limit": limit, "client": ctx.client}),
                    write=False)
 
+    RESULTS_READ_LIMIT = 4 * 1024 * 1024
+
     def job_results(device_id, job_id):
         """Dev54 GREEN read: a finished job's structured test result (tool, counts, duration, failing tests), from its
         state, exit code and the end of its redacted output. Never 'ok' unless the job exited 0 and nothing failed."""
@@ -1205,12 +1224,23 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
         def work(owner):
             status = broker.runner("job_status", {"job_id": job_id, "client": ctx.client})
-            head = broker.runner("job_output", {"job_id": job_id, "offset": 0, "limit": 1, "client": ctx.client})
-            total = int(head.get("total", 0))
-            start = max(0, total - 65536)
-            tail = broker.runner("job_output", {"job_id": job_id, "offset": start, "limit": 65536,
-                                                "client": ctx.client}) if total else {"text": ""}
-            return test_results.summarize(status, tail.get("text", ""), truncated=False)
+            if status.get("state") not in ("done", "failed"):
+                return test_results.summarize(status, "")
+            # The whole recorded output, page by page, up to a bound; anything not read is reported as partial and
+            # can never produce a passing result.
+            parts, offset, total = [], 0, None
+            while offset < RESULTS_READ_LIMIT:
+                page = broker.runner("job_output", {"job_id": job_id, "offset": offset, "limit": 65536,
+                                                    "client": ctx.client})
+                total = int(page.get("total", 0))
+                text = page.get("text", "")
+                parts.append(text)
+                offset = int(page.get("next_offset", offset + len(text)))
+                if offset >= total or not text:
+                    break
+            partial = total is None or offset < total
+            return dict(test_results.summarize(status, "".join(parts), truncated=partial),
+                        output_chars_read=offset, output_chars_total=total)
         return run("job.results", device_id, work, write=False)
 
     # -- work inside an authorized workspace -----------------------------------------------------------------

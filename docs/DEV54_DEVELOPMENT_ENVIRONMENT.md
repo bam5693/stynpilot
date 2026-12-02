@@ -19,7 +19,17 @@ It fails on Dev53.
 
 ## 2. Live runner view: `runner.slots` (GREEN, read-only)
 
-`stynpilot_read(operation="runner.slots")` shows every running job:
+`stynpilot_read(operation="runner.slots")` shows the running jobs. **Who sees what** (changed after ChatGPT's review):
+
+- An active, enrolled board identity sees full detail only for jobs and queue entries in workspaces it is authorized
+  for (the same rule as `workspace.list`), and board tasks only in its own board projects. Everything else is counted
+  in `other_running` (jobs, reserved memory, CPU quota) and `other_waiting`, with no names.
+- Any other caller (health-only, unenrolled or revoked) gets `detail="counts_only"`: slot counts, waiting count,
+  blockers and capacity. No assistants, workspaces, recipes or task titles.
+- The installer filters too (`runner_slots` checks each job's workspace for the asking client); the server filters
+  again as a second check.
+
+For an authorized reader, each job shows:
 
 - the assistant that started it, the workspace (a private checkout is shown as `private checkout`) and the recipe;
 - the start time, elapsed seconds and time limit;
@@ -28,7 +38,7 @@ It fails on Dev53.
 
 It also shows:
 
-- queued jobs from every assistant;
+- queued jobs in its authorized workspaces (the view never runs queue expiry; expired entries are simply left out);
 - assistants with a running board task but no job;
 - current blockers: self-test gate or recovery hold, the admission blocker, paused delegated automation and a pending
   planned restart;
@@ -39,7 +49,8 @@ It never shows arguments, output or file paths. The installer now records the st
 
 ## 3. Structured test results: `job.results` (GREEN, read-only)
 
-This reads a finished job's state, exit code and the last 64 KiB of its redacted output. It returns one record: tool
+This reads a finished job's state, exit code and its whole redacted output (page by page, up to 4 MiB; anything not
+read is reported as partial). It returns one record: tool
 (pytest, unittest, node test/TAP, cargo), passed, failed, skipped, errors, subtests, duration and up to 50 failing test
 ids.
 
@@ -49,6 +60,16 @@ The record is **never** `ok` when:
 - the job timed out, was cancelled, is lost or is still running;
 - no tests ran;
 - the output is unrecognized.
+- the job state is not `done` (a `failed` state with exit 0 is `inconsistent`);
+- any failure, error or **failed subtest** is counted, or the counts disagree with the exit code (`inconsistent`);
+- the output was truncated when recorded or not fully read (`output_incomplete`);
+- there is more than one final summary, or two parsers recognize the output (`ambiguous_output`);
+- the counts are malformed or contradict the OK/FAILED line (`malformed_output`);
+- the recipe is not a test recipe (`not_a_test_recipe`; `job_succeeded` says separately whether it exited 0).
+
+`ok` therefore means: state `done`, exit 0, complete output, exactly one consistent summary, at least one test passed
+and nothing failed. Every record carries `evidence="log_summary"`: it summarizes untrusted log text and is
+information for an assistant, never an approval by itself.
 
 ## 4. Five tools for assistants that verified the front door
 

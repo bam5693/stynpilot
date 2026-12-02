@@ -981,7 +981,8 @@ class JobRunner:
             job = info.get(row["id"], {})
             began = row["started"] or row["created"]
             limits = runner.RECIPES.get(row["recipe"])
-            running.append({"job_id": row["id"], "client": row["client"], "workspace": os.path.basename(row["workspace"]),
+            running.append({"job_id": row["id"], "client": row["client"], "path": row["workspace"],
+                            "workspace": os.path.basename(row["workspace"]),
                             "recipe": row["recipe"], "started": began, "elapsed_seconds": max(0, now - began),
                             "time_limit_seconds": limits.seconds if limits is not None else None,
                             "run_user": row["run_user"], "memory_mb_reserved": job.get("memory_mb"),

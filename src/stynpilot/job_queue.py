@@ -157,11 +157,12 @@ class Queue:
         return {key: row[key] for key in ("id", "workspace", "recipe", "created", "expires", "state", "reason", "job_id")}
 
     def waiting(self):
-        """Dev54 owner view: queued or held requests of every client (no arguments)."""
+        """Dev54 view: queued, dispatching or held requests of every client (no arguments). Read-only: it never runs
+        expiry housekeeping; requests already past their expiry are left out exactly as ``_expire`` would treat them."""
         with self._lock:
-            self._expire()
             rows = self.db.execute("select client,workspace,recipe,created,state,reason from queued_jobs "
-                                   "where state in ('queued','dispatching','held') order by created").fetchall()
+                                   "where state='dispatching' or (state in ('queued','held') and expires>?) "
+                                   "order by created", (self.clock(),)).fetchall()
             return [dict(zip(("client", "workspace", "recipe", "created", "state", "reason"), tuple(r))) for r in rows]
 
     def status(self, client, device, ident):

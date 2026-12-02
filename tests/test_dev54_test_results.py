@@ -53,7 +53,7 @@ class TestResults(unittest.TestCase):
     def test_a_clean_looking_summary_with_a_bad_exit_is_never_ok(self):
         result = summarize(status(exit_code=3), PYTEST_OK)
         self.assertFalse(result["ok"])
-        self.assertEqual(result["result"], "failed")
+        self.assertEqual(result["result"], "inconsistent")
 
     def test_timeouts_cancellations_and_running_jobs_are_never_ok(self):
         for state in ("timeout", "cancelled", "lost", "running"):
@@ -67,7 +67,8 @@ class TestResults(unittest.TestCase):
         self.assertFalse(summarize(status(), "no tests ran in 0.01s\n")["ok"])
         unknown = summarize(status(), "something else entirely\n")
         self.assertEqual((unknown["ok"], unknown["result"]), (False, "unrecognized"))
-        self.assertEqual(summarize(status(recipe="git-status"), "## main\n")["result"], "not_a_test_recipe")
+        other = summarize(status(recipe="git-status"), "## main\n")
+        self.assertEqual((other["result"], other["ok"], other["job_succeeded"]), ("not_a_test_recipe", False, True))
 
     def test_unittest_cargo_and_node(self):
         result = summarize(status(recipe="python-unittest", state="failed", exit_code=1), UNITTEST_FAIL)
@@ -85,6 +86,48 @@ class TestResults(unittest.TestCase):
         lines = "".join("FAILED tests/t.py::test_%d - x\n" % i for i in range(80))
         result = summarize(status(state="failed", exit_code=1), lines + "== 80 failed in 1.00s ==\n")
         self.assertEqual((len(result["failed_tests"]), result["failed_tests_omitted"]), (50, 30))
+
+    # -- ChatGPT's Dev54 review: never a pass on incomplete or contradictory evidence ---------------------------
+    def test_failed_subtests_are_a_failure(self):
+        result = summarize(status(), "1 passed, 1 subtests failed in 1.00s\n")
+        self.assertEqual((result["ok"], result["result"], result["subtests_failed"]), (False, "inconsistent", 1))
+        failed = summarize(status(state="failed", exit_code=1), "1 passed, 1 subtests failed in 1.00s\n")
+        self.assertEqual((failed["ok"], failed["result"]), (False, "failed"))
+
+    def test_partial_output_never_passes(self):
+        for kwargs, extra in (({"truncated": True}, {}), ({}, {"truncated": 1})):
+            with self.subTest(kwargs=kwargs, extra=extra):
+                result = summarize(status(**extra), PYTEST_OK, **kwargs)
+                self.assertEqual((result["ok"], result["result"], result["output_truncated"]),
+                                 (False, "output_incomplete", True))
+        missing = summarize(status(), "......", truncated=True)
+        self.assertEqual((missing["ok"], missing["result"]), (False, "output_incomplete"))
+
+    def test_a_failed_state_with_exit_zero_is_inconsistent(self):
+        result = summarize(status(state="failed", exit_code=0), PYTEST_OK)
+        self.assertEqual((result["ok"], result["result"], result["job_succeeded"]), (False, "inconsistent", False))
+
+    def test_more_than_one_summary_is_ambiguous(self):
+        twice = PYTEST_OK + "1 passed in 0.01s\n"
+        self.assertEqual(summarize(status(), twice)["result"], "ambiguous_output")
+        mixed = UNITTEST_OK + "# pass 3\n# fail 0\n"
+        result = summarize(status(recipe="make"), mixed)
+        self.assertEqual((result["ok"], result["result"]), (False, "ambiguous_output"))
+        tap = "# pass 3\n# fail 0\n# fail 2\n"
+        self.assertFalse(summarize(status(recipe="npm-test"), tap)["ok"])
+        two_unittest = UNITTEST_OK + UNITTEST_OK
+        self.assertEqual(summarize(status(recipe="python-unittest"), two_unittest)["result"], "ambiguous_output")
+
+    def test_malformed_or_contradictory_unittest_counts(self):
+        for text in ("Ran 2 tests in 0.1s\n\nFAILED (failures=x)\n", "Ran 2 tests in 0.1s\n\nOK (failures=1)\n",
+                     "Ran 2 tests in 0.1s\n\nFAILED\n", "Ran 1 tests in 0.1s\n\nFAILED (failures=3)\n"):
+            with self.subTest(text=text):
+                result = summarize(status(recipe="python-unittest"), text)
+                self.assertEqual((result["ok"], result["result"]), (False, "malformed_output"))
+
+    def test_only_a_complete_consistent_run_is_ok(self):
+        result = summarize(status(), PYTEST_OK)
+        self.assertEqual((result["ok"], result["result"], result["evidence"]), (True, "passed", "log_summary"))
 
 
 if __name__ == "__main__":

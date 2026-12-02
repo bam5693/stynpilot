@@ -3028,7 +3028,7 @@ class Executor:
                     {"client", "job_id"} if call == "job_rerun" else {"client"}):
                 raise ExecutionDenied("runner_call_invalid")
             if call == "jobs_interrupted":
-                return {"jobs": [dict(r, workspace=name_of(r["workspace"])) for r in jobs.interrupted(client)
+                return {"jobs": [dict(r, workspace=name_of(r["workspace"])) for r in jobs.interrupted(client, RERUNNABLE)
                                  if visible(r["workspace"])]}
             with self.runs._tx() as db:
                 if automation_policy.current(db)["paused"]:

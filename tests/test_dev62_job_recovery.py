@@ -29,17 +29,71 @@ class RunnerTests(unittest.TestCase):
             self.jr._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,client,args) "
                                 "values(?,?,?,?,?,?,?,?)", (ident, self.ws, recipe, "[]", state, 1, client,
                                                             json.dumps(args)))
-        self.started = []
-        self.jr.run = lambda ws, recipe, args, client=None: self.started.append((ws, recipe, args, client)) or {
-            "job_id": "e" * 32, "argv": [], "limits": {}}
+        self.started, self.fail = [], None
+        self.jr.run = self.fake_run
+
+    def fake_run(self, ws, recipe, args, client=None, _reserved_id=None):
+        """Stands in for run(): records the launch as a real jobs row under the reserved id (like _start does)."""
+        if self.fail:
+            raise self.fail
+        if self.jr._launched(_reserved_id):
+            raise JobError("job_id_in_use")
+        self.jr._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,client,args) values(?,?,?,?,?,?,?,?)",
+                            (_reserved_id, ws, recipe, "[]", "running", 2, client, json.dumps(args)))
+        self.started.append((ws, recipe, args, client, _reserved_id))
+        return {"job_id": _reserved_id, "argv": [], "limits": {}}
 
     def test_a_lost_test_job_runs_again_exactly_once(self):
         done = self.jr.rerun(A, "claude", ALLOWED)
-        self.assertEqual((done["job_id"], done["rerun_of"]), ("e" * 32, A))
-        self.assertEqual(self.started, [(self.ws, "pytest", ["-k", "cart"], "claude")])
+        self.assertEqual(done["rerun_of"], A)
+        self.assertEqual(self.started, [(self.ws, "pytest", ["-k", "cart"], "claude", done["job_id"])])
         with self.assertRaisesRegex(JobError, "job_already_rerun"):
             self.jr.rerun(A, "claude", ALLOWED)
-        self.assertEqual([r["id"] for r in self.jr.interrupted("claude")], [B])
+        self.assertEqual([r["id"] for r in self.jr.interrupted("claude", ALLOWED)], [B])
+
+    def test_the_reservation_is_durable_before_the_launch_and_a_retry_reuses_it(self):
+        self.fail = JobError("workspace_busy_with_job")          # admission refused: nothing launched
+        with self.assertRaisesRegex(JobError, "workspace_busy_with_job"):
+            self.jr.rerun(A, "claude", ALLOWED)
+        reserved = self.jr._db.execute("select rerun_id from jobs where id=?", (A,)).fetchone()[0]
+        self.assertRegex(reserved, r"^[0-9a-f]{32}$")
+        again = JobRunner(self.jr.dir, owner_uid=os.getuid(), home=self.jr.home, backend=LocalBackend(), gate=False,
+                          projects_dir=self.jr.projects_dir)       # a restart: the reservation is on disk
+        self.assertEqual(again._db.execute("select rerun_id from jobs where id=?", (A,)).fetchone()[0], reserved)
+        self.fail = None
+        done = self.jr.rerun(A, "claude", ALLOWED)
+        self.assertEqual(done["job_id"], reserved)                # same id: a crash after launch can't double it
+        with self.assertRaisesRegex(JobError, "job_already_rerun"):
+            self.jr.rerun(A, "claude", ALLOWED)
+        self.assertEqual(len(self.started), 1)
+
+    def test_a_launch_that_happened_before_a_crash_is_never_repeated(self):
+        child = "9" * 32
+        self.jr._db.execute("update jobs set rerun_id=? where id=?", (child, A))
+        self.jr._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,client) values(?,?,?,?,?,?,?)",
+                            (child, self.ws, "pytest", "[]", "running", 2, "claude"))
+        with self.assertRaisesRegex(JobError, "job_already_rerun"):
+            self.jr.rerun(A, "claude", ALLOWED)
+        self.assertEqual(self.started, [])
+
+    def test_the_list_says_which_jobs_can_run_again_and_why_not(self):
+        rows = {r["id"]: r for r in self.jr.interrupted("claude", ALLOWED)}
+        self.assertEqual(set(rows), {A, B})
+        self.assertEqual((rows[A]["can_rerun"], rows[A]["why_not"]), (True, None))
+        self.assertEqual((rows[B]["can_rerun"], rows[B]["why_not"]), (False, "job_recipe_not_rerunnable"))
+
+    def test_options_are_written_with_the_job_row_itself(self):
+        seen = []
+        bare = JobRunner.__new__(JobRunner)
+        import threading
+        bare._launch = threading.local()
+        bare.require_ready = lambda: None
+        bare._workspace_ok = lambda w: w
+        bare._start = lambda real, rid, argv, limits, seconds, **kw: seen.append(bare._launch.args) or {"job_id": "x"}
+        with patch("stynpilot.runner.build_argv", return_value=["/usr/bin/true"]):
+            bare.run(self.ws, "pytest", ["-q"])
+        self.assertEqual(seen, [["-q"]])
+        self.assertIsNone(bare._launch.args)
 
     def test_only_your_own_interrupted_rerunnable_jobs(self):
         for ident, client, code in ((B, "claude", "job_recipe_not_rerunnable"), (C, "claude", "job_not_interrupted"),
@@ -70,7 +124,7 @@ class ExecutorTests(unittest.TestCase):
         self.addCleanup(lambda: os.close(self.executor._alive))
         self.jobs = Mock(projects_dir=str(Path(temp.name) / "projects"))
         self.jobs.workspace_allowed.side_effect = lambda path, client: client == "claude"
-        self.jobs.interrupted.side_effect = lambda client: [{"id": A, "workspace": "/x/app", "recipe": "pytest",
+        self.jobs.interrupted.side_effect = lambda client, allowed: [{"id": A, "workspace": "/x/app", "recipe": "pytest",
                                                              "args": [], "created": 1}] if client == "claude" else []
         self.jobs.rerun.return_value = {"job_id": "e" * 32, "rerun_of": A, "argv": [], "limits": {}}
         self.executor.jobs = self.jobs

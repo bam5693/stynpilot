@@ -235,6 +235,7 @@ class JobRunner:
             raise ValueError("disk_reserve_smaller_than_what_two_writers_can_add_before_they_are_stopped")   # production never starts so configured
         self.edit_fence = nullcontext  # fixed production service replaces this with the root-owned fence
         self._ws_lock = threading.RLock()                 # enrol/unenrol/job start never interleave
+        self._launch = threading.local()                  # Dev62: the options of the job this thread is starting
         self._live = {}                                   # job id -> (thread, process)
         self._pids = {}                                   # job id -> process (group) id, kept until confirmed stopped
         self._confirmed = set()                           # job ids proven stopped (no process left anywhere)
@@ -845,7 +846,9 @@ class JobRunner:
         except tools.ToolError as error:
             raise JobError(error.code) from None
 
-    def run(self, workspace, recipe_id, args, *, relay_id=None, writable=None, job_id=None, client=None):
+    def run(self, workspace, recipe_id, args, *, relay_id=None, writable=None, job_id=None, client=None,
+            _reserved_id=None):
+        """``_reserved_id`` (Dev62, rerun only): the id durably reserved for this launch before it was attempted."""
         self.require_ready()
         real = self._workspace_ok(workspace)                                                      # still the same real folder
         if real != workspace:
@@ -903,46 +906,84 @@ class JobRunner:
             limits["npm_cache"] = str(plan)
         if job_id is not None and not recipe.coding_worker:
             raise JobError("job_id_only_for_coding")
+        if _reserved_id is not None:
+            job_id = _reserved_id
         owner = {"client": client} if client is not None else {}
-        if job_id is not None:
-            started = self._start(real, recipe_id, argv, limits, recipe.seconds, job_id=job_id, **owner)
-        else:
-            started = self._start(real, recipe_id, argv, limits, recipe.seconds, **owner)
-        if hasattr(self, "_db"):                                 # (unit tests build bare runners)
-            with self._lock:
-                self._db.execute("update jobs set args=? where id=?", (json.dumps(list(args)), started["job_id"]))
-        return started
+        # The options go into the job's row in the same insert that creates it (no window where a job exists
+        # without them). Thread-local: concurrent starts never see each other's options.
+        launch = getattr(self, "_launch", None)
+        if launch is not None:
+            launch.args = list(args)
+        try:
+            if job_id is not None:
+                return self._start(real, recipe_id, argv, limits, recipe.seconds, job_id=job_id, **owner)
+            return self._start(real, recipe_id, argv, limits, recipe.seconds, **owner)
+        finally:
+            if launch is not None:
+                launch.args = None
+
+    def _launched(self, job_id):
+        return self._db.execute("select 1 from jobs where id=?", (job_id,)).fetchone() is not None
+
+    @staticmethod
+    def _rerun_blocker(row, client, allowed):
+        if row["state"] != "lost":
+            return "job_not_interrupted"
+        if row["client"] is None or row["client"] != client:
+            return "job_not_yours"
+        if row["recipe"] not in allowed:
+            return "job_recipe_not_rerunnable"
+        if row["args"] is None:
+            return "job_options_not_recorded"
+        return None
 
     def rerun(self, job_id, client, allowed, check=None):
         """Dev62: start an INTERRUPTED job (state 'lost': the computer or StyNpilot restarted under it) again, with the
-        same recipe and options, in the same workspace, for the same assistant. Once per job; every admission check of
-        ``run`` applies again. ``allowed``: the re-runnable recipes. ``check(workspace)``: the caller's authorization."""
+        same recipe and options, in the same workspace, for the same assistant, against the workspace's CURRENT files
+        (not a pinned earlier revision). Exactly once, also across restarts: the new job's id is reserved durably on the
+        interrupted job BEFORE the launch is attempted, and the launch uses exactly that id. A reserved id with no job
+        means the launch never happened (it may be tried again with the same id); a reserved id that exists was
+        launched. Every admission check of ``run`` applies again. ``allowed``: re-runnable recipes."""
         with self._ws_lock:
             row = self._db.execute("select * from jobs where id=?", (job_id,)).fetchone() if _is_id(job_id) else None
             if row is None or (check is not None and not check(row["workspace"])):
                 raise JobError("unknown_job")
-            if row["state"] != "lost":
-                raise JobError("job_not_interrupted")
-            if row["client"] is None or row["client"] != client:
-                raise JobError("job_not_yours")
-            if row["recipe"] not in allowed:
-                raise JobError("job_recipe_not_rerunnable")
-            if row["rerun_id"] is not None:
+            blocker = self._rerun_blocker(row, client, allowed)
+            if blocker:
+                raise JobError(blocker)
+            child = row["rerun_id"]
+            if child is not None and self._launched(child):
                 raise JobError("job_already_rerun")
-            if row["args"] is None:
-                raise JobError("job_options_not_recorded")
-            started = self.run(row["workspace"], row["recipe"], json.loads(row["args"]), client=client)
-            with self._lock:
-                self._db.execute("update jobs set rerun_id=? where id=? and rerun_id is null",
-                                 (started["job_id"], job_id))
-            return {**started, "rerun_of": job_id}
+            if child is None:
+                child = secrets.token_hex(16)
+                with self._lock:
+                    reserved = self._db.execute("update jobs set rerun_id=? where id=? and rerun_id is null",
+                                                (child, job_id)).rowcount
+                if reserved != 1:
+                    raise JobError("job_already_rerun")
+            try:
+                started = self.run(row["workspace"], row["recipe"], json.loads(row["args"]), client=client,
+                                   _reserved_id=child)
+            except JobError as error:
+                if error.code == "job_id_in_use":
+                    raise JobError("job_already_rerun") from None
+                raise                                     # not launched: the reservation stays, a retry reuses it
+            return {**started, "rerun_of": job_id, "note": "Runs on the workspace's current files."}
 
-    def interrupted(self, client, limit=20):
-        """Dev62: this assistant's interrupted jobs that have not been run again yet (newest first)."""
-        rows = self._db.execute("select id,workspace,recipe,args,created from jobs where state='lost' and client=? "
-                                "and rerun_id is null order by created desc limit ?",
+    def interrupted(self, client, allowed, limit=20):
+        """Dev62: this assistant's interrupted jobs that were not run again, each with whether it can be (and why not)."""
+        rows = self._db.execute("select id,workspace,recipe,state,client,args,rerun_id,created from jobs "
+                                "where state='lost' and client=? order by created desc limit ?",
                                 (client, max(1, min(int(limit), 50)))).fetchall()
-        return [{**dict(r), "args": None if r["args"] is None else json.loads(r["args"])} for r in rows]
+        out = []
+        for row in rows:
+            if row["rerun_id"] is not None and self._launched(row["rerun_id"]):
+                continue                                          # already run again
+            blocker = self._rerun_blocker(row, client, allowed)
+            out.append({"id": row["id"], "workspace": row["workspace"], "recipe": row["recipe"], "created": row["created"],
+                        "args": None if row["args"] is None else json.loads(row["args"]),
+                        "can_rerun": blocker is None, "why_not": blocker})
+        return out
 
     @staticmethod
     def _safe_masked(real, paths):
@@ -1117,9 +1158,11 @@ class JobRunner:
                 if user is None or user in busy:
                     raise JobError("too_many_jobs_running")
                 who = client if type(client) is str and _CLIENT_ID.fullmatch(client) else None
-                self._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,run_user,client) "
-                                 "values(?,?,?,?,?,?,?,?)",
-                                 (job_id, real, label, json.dumps(argv), "running", int(self.clock()), user, who))
+                options = getattr(getattr(self, "_launch", None), "args", None)
+                self._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,run_user,client,args) "
+                                 "values(?,?,?,?,?,?,?,?,?)",
+                                 (job_id, real, label, json.dumps(argv), "running", int(self.clock()), user, who,
+                                  None if options is None else json.dumps(options)))
                 self._user_of[job_id] = user
                 self._info[job_id] = {"base": base, "masked": masked, "memory_mb": limits["memory_mb"],
                                       "cpu_quota": limits.get("cpu_quota", 200)}

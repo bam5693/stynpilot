@@ -978,14 +978,14 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return request("commander_request_workspace_authorization", device_id, "enroll", name)
 
     def self_grant(payload, client):
-        """Dev57 (owner direction): GREEN routine permissions. Removing/pausing the caller's own scoped grants, its own
-        hardware controls and desktop apps, and giving up its own project membership apply at once through the
-        installer's ``self_grant`` (same validation, no phone approval). Anything else returns None and is filed."""
+        """Dev57 (owner direction): GREEN routine permissions. Revoking the caller's own scoped grant, granting its own
+        bounded hardware controls (unless the owner vetoed) and giving up its own project membership apply at once
+        through the installer's ``self_grant`` (same validation, no phone approval). Anything else is filed."""
         from ..broker import batch as batching
         action, mode = payload.get("action"), payload.get("mode")
         own = payload.get("client") == client
-        if not ((action in batching.GRANT_ACTIONS and mode in ("revoke", "suspend") and own)
-                or (action in batching.SELF_GRANT_ACTIONS and mode in ("grant", "resume") and own)
+        if not ((action in batching.GRANT_ACTIONS and mode == "revoke" and own)
+                or (action in batching.SELF_GRANT_ACTIONS and mode == "grant" and own)
                 or (action == "project_access" and own)):
             return None
         try:

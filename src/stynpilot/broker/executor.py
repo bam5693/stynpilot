@@ -291,6 +291,10 @@ def _read_plain(path, limit):
     return data
 
 
+
+# Dev57: set while _self_grant applies a payload, so that change is not mistaken for an owner decision.
+_SELF_GRANTING = threading.local()
+
 class Executor:
     def __init__(self, *, state_dir, owner, device, verifier, run=apt.real_run, require_root=True,
                  sources_root="/etc/apt", file_root="/", owner_uid=None, release_keys=None, fetch_release=None,
@@ -1600,6 +1604,7 @@ class Executor:
                 result = book.apply(payload, rid)
             except service_profiles.ProfileError as denied:
                 result = {"ok": False, "stopped": denied.code, "changed_anything": False}
+            self._note_owner_grant(payload, result)
             self._record_result(rid, "done" if result["ok"] else "failed", result)
             return result
         if type(payload) is dict and payload.get("action") == "system_service_profile":
@@ -1849,7 +1854,9 @@ class Executor:
             if book is None:
                 return {"ok": False, "stopped": action + "_unavailable", "changed_anything": False}
             try:
-                return {**book.apply(payload, payload_hash(payload)[0]), "action": action}
+                applied = {**book.apply(payload, payload_hash(payload)[0]), "action": action}
+                self._note_owner_grant(payload, applied)          # batch steps; self-grants are skipped inside
+                return applied
             except service_profiles.ProfileError as denied:
                 return {"ok": False, "stopped": denied.code, "changed_anything": False, "action": action}
         if action == "software_publisher":
@@ -2464,12 +2471,13 @@ class Executor:
         # Dev57 (owner direction 2026-12-02): routine, low-risk, reversible permissions are GREEN. The SAME payload
         # a YELLOW request would carry is checked by the SAME per-action validation and applied by the SAME code;
         # only the phone approval is skipped, and only for:
-        #   - removing or pausing the caller's OWN scoped grants (revoke/suspend), which only reduces what it may do;
-        #   - granting or resuming the caller's OWN hardware controls (bounded volume, Bluetooth, RGB, backlight)
-        #     and desktop app launch/close for exact, digest-pinned applications;
+        #   - revoking the caller's OWN scoped grant, which only reduces what it may do;
+        #   - granting the caller's OWN bounded hardware controls (volume, Bluetooth, RGB, backlight), unless the
+        #     owner paused delegated automation, suspended that book, or revoked this assistant's grant;
         #   - giving up the caller's OWN membership of an owner-granted project (its files stay).
-        # Adding assistants to projects, screen view/keyboard/mouse, services, containers, VMs, repositories and
-        # anything else still need the owner's passkey: an assistant can never widen its own or another's access.
+        # Desktop app lists, adding assistants to projects, screen view/keyboard/mouse, services, containers, VMs,
+        # repositories, suspend/resume and anything else still need the owner's passkey: an assistant can never
+        # widen its own or another's access, nor undo an owner decision.
         # Each grant stays bound to its book revision, so a payload applies at most once.
         payload = args.get("payload")
         if set(args) != {"client", "payload"} or type(client) is not str or not lab.CLIENT.fullmatch(client) \
@@ -2477,8 +2485,13 @@ class Executor:
             raise ExecutionDenied("self_grant_invalid")
         action, mode = payload.get("action"), payload.get("mode")
         own = payload.get("client") == client
-        reducing = action in batch.GRANT_ACTIONS and mode in ("revoke", "suspend") and own
-        own_routine = action in batch.SELF_GRANT_ACTIONS and mode in ("grant", "resume") and own
+        # Suspend/resume pause a whole book for EVERY assistant, so they stay with the owner; revoking one's own
+        # grant only reduces what the caller may do.
+        reducing = action in batch.GRANT_ACTIONS and mode == "revoke" and own
+        # The owner's word stands (review 2026-12-02): no GREEN grant while delegated automation is paused, while
+        # the book is suspended, or after the owner revoked this assistant's grant (until the owner grants again).
+        own_routine = (action in batch.SELF_GRANT_ACTIONS and mode == "grant" and own
+                       and not self._owner_veto(action, client))
         project = False
         if action == "project_access" and own and self.jobs is not None and type(payload.get("name")) is str:
             # Only giving up one's OWN access is GREEN; adding anyone (or removing someone else) stays YELLOW.
@@ -2495,7 +2508,43 @@ class Executor:
             raise ExecutionDenied("self_grant_invalid")
         self._check_payload(payload)
         self._no_other_change()
-        return {**self._runner_do(payload), "approved_by": "self_grant_green"}
+        _SELF_GRANTING.active = True
+        try:
+            return {**self._runner_do(payload), "approved_by": "self_grant_green"}
+        finally:
+            _SELF_GRANTING.active = False
+
+    def _veto_table(self, db):
+        db.execute("CREATE TABLE IF NOT EXISTS self_grant_veto (action TEXT NOT NULL, client TEXT NOT NULL, "
+                   "decided REAL NOT NULL, PRIMARY KEY (action, client))")
+
+    def _owner_veto(self, action, client):
+        """True when the owner's own decision blocks a GREEN self-grant of ``action`` for ``client``."""
+        with self.runs._tx() as db:
+            self._veto_table(db)
+            if automation_policy.current(db)["paused"]:
+                return True
+            if db.execute("SELECT 1 FROM self_grant_veto WHERE action=? AND client IN (?, '*')",
+                          (action, client)).fetchone():
+                return True
+        book = self._grant_book_for(action)
+        return book is None or book.status(client)["suspended"]
+
+    def _note_owner_grant(self, payload, result):
+        """Owner-approved scoped-grant changes set or clear the veto that self-grants must respect."""
+        if _SELF_GRANTING.__dict__.get("active") or payload.get("action") not in batch.GRANT_ACTIONS \
+                or not isinstance(result, dict) or not result.get("ok"):
+            return
+        action, mode, client = payload["action"], payload.get("mode"), payload.get("client")
+        who = "*" if mode in ("suspend", "resume") else client
+        if type(who) is not str:
+            return
+        with self.runs._tx() as db:
+            self._veto_table(db)
+            if mode in ("revoke", "suspend"):
+                db.execute("INSERT OR REPLACE INTO self_grant_veto VALUES (?,?,?)", (action, who, self.runs.clock()))
+            elif mode in ("grant", "resume"):
+                db.execute("DELETE FROM self_grant_veto WHERE action=? AND client=?", (action, who))
 
     def _runner_green(self, call, args):
         jobs, base = self.jobs, self.jobs.projects_dir

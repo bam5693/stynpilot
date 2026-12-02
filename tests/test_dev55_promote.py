@@ -195,6 +195,16 @@ class ReviewReceiptTests(unittest.TestCase):
         self.assertEqual(self.code(self.review(), "stynpilot", self.COMMIT, "codex-connector"),
                          "review_is_not_of_your_work")
 
+    def test_receipt_requires_current_project_membership(self):
+        task = self.review()
+        with self.board._tx() as db:
+            db.execute("UPDATE assistants SET projects=? WHERE client_id=?", ('["deckplay-hq"]', "chatgpt-connector"))
+        self.assertEqual(self.code(task, "stynpilot", self.COMMIT, "claude-connector"), "reviewer_project_not_authorized")
+        with self.board._tx() as db:
+            db.execute("UPDATE assistants SET projects=? WHERE client_id=?", ('["stynpilot"]', "chatgpt-connector"))
+            db.execute("UPDATE assistants SET projects=? WHERE client_id=?", ('["deckplay-hq"]', "claude-connector"))
+        self.assertEqual(self.code(task, "stynpilot", self.COMMIT, "claude-connector"), "author_project_not_authorized")
+
     def test_a_work_task_is_not_a_receipt(self):
         work = self.board.create("claude-connector", "stynpilot", "Not a review", assignee="claude-connector")
         self.assertEqual(self.code(work["task_id"], "stynpilot", self.COMMIT, "chatgpt-connector"),

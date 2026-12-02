@@ -707,14 +707,20 @@ class Board:
                 raise Denied("review_not_approved")
             if row["assignee"] == author:
                 raise Denied("review_not_independent")
-            reviewer = db.execute("SELECT name, enabled FROM assistants WHERE client_id=?", (row["assignee"],)).fetchone()
+            reviewer = db.execute("SELECT name, enabled, projects FROM assistants WHERE client_id=?", (row["assignee"],)).fetchone()
             if reviewer is None or not reviewer["enabled"]:
                 raise Denied("reviewer_not_active")
+            if project not in json.loads(reviewer["projects"]):
+                raise Denied("reviewer_project_not_authorized")
             if row["ref"] != "commit:" + commit:
                 raise Denied("review_is_for_another_commit")
-            parent = db.execute("SELECT assignee FROM tasks WHERE task_id=?", (row["parent_task_id"],)).fetchone()
-            if parent is None or parent["assignee"] != author:
+            parent = db.execute("SELECT assignee, project, task_kind, state FROM tasks WHERE task_id=?", (row["parent_task_id"],)).fetchone()
+            if (parent is None or parent["assignee"] != author or parent["project"] != project
+                    or parent["task_kind"] != "work" or parent["state"] != "done"):
                 raise Denied("review_is_not_of_your_work")
+            author_row = db.execute("SELECT enabled, projects FROM assistants WHERE client_id=?", (author,)).fetchone()
+            if author_row is None or not author_row["enabled"] or project not in json.loads(author_row["projects"]):
+                raise Denied("author_project_not_authorized")
             return {"task_id": task_id, "project": project, "commit": commit, "reviewer": reviewer["name"],
                     "verdict": row["verdict"], "reviewed_at": row["updated"]}
 

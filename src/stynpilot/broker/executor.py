@@ -2434,6 +2434,11 @@ class Executor:
                 return self.lab.enrollment(client, lab.REPOSITORY)["enrolled"] is True
             except Exception:                                   # noqa: BLE001 - unknown enrollment never grants reads
                 return False
+        def peer_job_visible(path):
+            # Job reads require the owner service's current board-project grant as well as installer lab enrollment.
+            # Missing or malformed grants never expand visibility. The service binds and rechecks these names.
+            peers = args.get("peer_reads", [])
+            return type(peers) is list and name_of(path) in peers and peer_visible(path)
         if call in ("deps_fetch_npm", "deps_fetch_status", "deps_fetch_cancel"):
             from . import npm_plans
             if self.npm_plans is None:
@@ -2632,11 +2637,11 @@ class Executor:
             ws = args.get("workspace")
             rows = jobs.recent(args.get("limit", 20), None if ws is None else self._workspace_path(ws))
             return {"jobs": [dict(r, workspace=name_of(r["workspace"])) for r in rows
-                             if visible(r["workspace"]) or peer_visible(r["workspace"])]}
+                             if visible(r["workspace"]) or peer_job_visible(r["workspace"])]}
         if call in ("job_status", "job_output", "job_cancel"):
             job_id = args.get("job_id")
             st = jobs.status(job_id)
-            if not visible(st["workspace"]) and not (call != "job_cancel" and peer_visible(st["workspace"])):
+            if not visible(st["workspace"]) and not (call != "job_cancel" and peer_job_visible(st["workspace"])):
                 raise ExecutionDenied("job_not_found")
             if call == "job_cancel":
                 return jobs.cancel(job_id)

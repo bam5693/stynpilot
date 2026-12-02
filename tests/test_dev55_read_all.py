@@ -78,11 +78,20 @@ class InstallerPeerReadTests(unittest.TestCase):
                          "workspace_not_authorized")
 
     def test_peers_read_job_status_and_output_but_cannot_cancel(self):
-        self.assertEqual(self.call("job_status", client=CHATGPT, job_id="a" * 32)["workspace"], CLAUDE_CHECKOUT)
-        self.assertEqual(self.call("job_output", client=CHATGPT, job_id="a" * 32), {"text": "ok"})
-        self.assertEqual(self.denied("job_cancel", client=CHATGPT, job_id="a" * 32), "job_not_found")
+        grant = {"peer_reads": [CLAUDE_CHECKOUT]}
+        self.assertEqual(self.call("job_status", client=CHATGPT, job_id="a" * 32, **grant)["workspace"], CLAUDE_CHECKOUT)
+        self.assertEqual(self.call("job_output", client=CHATGPT, job_id="a" * 32, **grant), {"text": "ok"})
+        self.assertEqual(self.denied("job_cancel", client=CHATGPT, job_id="a" * 32, **grant), "job_not_found")
         self.executor.jobs.cancel.assert_not_called()
-        self.assertEqual(self.denied("job_status", client="stranger-client", job_id="a" * 32), "job_not_found")
+        for call in ("job_status", "job_output"):
+            self.assertEqual(self.denied(call, client=CHATGPT, job_id="a" * 32), "job_not_found")
+            self.assertEqual(self.denied(call, client=CHATGPT, job_id="a" * 32, peer_reads="bad"), "job_not_found")
+        self.executor.jobs.recent.return_value = [{"workspace": self.private, "id": "a" * 32}]
+        self.assertEqual(self.call("jobs", client=CHATGPT)["jobs"], [])
+        self.assertEqual(len(self.call("jobs", client=CHATGPT, **grant)["jobs"]), 1)
+        self.assertEqual(self.denied("job_status", client="stranger-client", job_id="a" * 32, **grant), "job_not_found")
+        self.enrolled.discard(CHATGPT)
+        self.assertEqual(self.denied("job_status", client=CHATGPT, job_id="a" * 32, **grant), "job_not_found")
 
 
 @unittest.skipIf(create_server is None, "MCP SDK not installed")
@@ -151,6 +160,46 @@ class ServerPeerReadTests(unittest.TestCase):
         self.assertFalse(self.read()["ok"])
         self.server = self.make_server()
         self.assertFalse(self.read()["ok"])
+
+    def test_peer_job_reads_require_board_membership_and_recheck_after_io(self):
+        original = self.broker.runner
+        jid = "e" * 32
+        revoke = [False]
+        def runner(call, args=None):
+            if call in ("jobs", "job_status", "job_output"):
+                granted = CLAUDE_CHECKOUT in args.get("peer_reads", [])
+                row = {"id": jid, "workspace": CLAUDE_CHECKOUT, "state": "done", "exit_code": 0, "recipe": "pytest"}
+                if call == "jobs":
+                    return {"jobs": [row] if granted else []}
+                if not granted:
+                    raise fixtures.Refused("job_not_found")
+                if call == "job_status":
+                    return row
+                if revoke[0]:
+                    self.board.revoke_assistant(CHATGPT)
+                return {"text": "1 passed in 0.1s", "total": 16, "next_offset": 16}
+            return original(call, args)
+        self.broker.runner = runner
+        def invoke(tool, **args):
+            return self.call(tool, self.d(**args), "chatgpt")
+        def results():
+            return invoke("stynpilot_read", operation="job.results", version=1, arguments={"job_id": jid})
+        self.assertTrue(invoke("job_status", job_id=jid)["ok"])
+        self.assertTrue(invoke("job_output", job_id=jid)["ok"])
+        self.assertTrue(results()["ok"])
+        self.assertEqual(len(invoke("jobs_list")["result"]["jobs"]), 1)
+        with self.board._tx() as db:
+            db.execute("UPDATE assistants SET projects=? WHERE client_id=?", ('["deckplay-hq"]', CHATGPT))
+        self.assertFalse(invoke("job_status", job_id=jid)["ok"])
+        self.assertFalse(invoke("job_output", job_id=jid)["ok"])
+        self.assertFalse(results()["ok"])
+        self.assertEqual(invoke("jobs_list")["result"]["jobs"], [])
+        self.assertEqual(invoke("workspace_list")["result"].get("readable_private_checkouts", []), [])
+        with self.board._tx() as db:
+            db.execute("UPDATE assistants SET projects=? WHERE client_id=?", ('["stynpilot"]', CHATGPT))
+        revoke[0] = True
+        self.assertFalse(invoke("job_output", job_id=jid)["ok"])
+        self.assertFalse(invoke("job_status", job_id=jid)["ok"])
 
     def test_the_installer_list_is_required(self):
         self.peers = []

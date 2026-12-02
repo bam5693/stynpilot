@@ -199,23 +199,25 @@ class Dev46OverHTTP(unittest.TestCase):
         run_patch.start()
         self.addCleanup(digest_patch.stop)
         self.addCleanup(run_patch.stop)
+        # Dev57: the assistant's own bounded hardware controls are GREEN: applied at once, no phone approval.
+        green = self.invoke("hardware.request-profile", {"mode": "grant", "days": 3, "controls": ["audio.volume"]})
+        self.assertTrue(green["ok"], green)
+        self.assertEqual((green["result"]["state"], green["result"]["owner_approval_needed"]), ("done", False))
         ids = []
         for operation, arguments in (
-                ("hardware.request-profile", {"mode": "grant", "days": 3, "controls": ["audio.volume"]}),
                 ("flatpak.request-profile", {"mode": "grant", "days": 3, "app_ids": ["org.gimp.GIMP"],
                                              "operations": ["install"]}),
                 ("adapter.request-profile", {"mode": "grant", "days": 3, "definitions": [echo]})):
             filed = self.invoke(operation, arguments)
             self.assertTrue(filed["ok"], (operation, filed))
             ids.append(filed["result"]["request_id"])
-        # Nothing is usable before the owner approves.
+        # Nothing else is usable before the owner approves.
         self.assertFalse(self.invoke("adapter.run", {"name": "say", "values": {}})["ok"])
         batch = self.invoke("approvals.request-batch", {"request_ids": ids})
         self.assertTrue(batch["ok"], batch)
         summary, result = self.approve_on_phone(batch["result"]["request_id"])
-        self.assertEqual(result["completed"], 3)
+        self.assertEqual(result["completed"], 2)
         text = " ".join(summary)
-        self.assertIn("speaker volume", text)
         self.assertIn("/usr/sbin/rfkill --json list", text)
         # GREEN use, end to end: owner tools -> installer admission with the assistant's live authority -> action.
         said = self.invoke("adapter.run", {"name": "say", "values": {}})

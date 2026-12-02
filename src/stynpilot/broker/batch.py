@@ -32,6 +32,8 @@ STEP_ACTIONS = frozenset({"repo_push", "repository_authorize", "repository_revok
                                               "hardware_profile", "flatpak_profile", "container_profile",
                                               "vm_profile", "adapter_profile", "wol_profile", "fan_profile",
                                               "screen_profile", "toolchain_profile", "safe_install_profile"))})
+# Dev57: scoped grants an assistant may give ITSELF without a phone approval (executor _runner_green "self_grant").
+SELF_GRANT_ACTIONS = frozenset({"hardware_profile", "desktop_app_profile"})
 KEYS = frozenset({"kind", "action", "name", "owner", "device", "expires_at", "operations", "supersedes"})
 # Dev40: catalog software installs may also be grouped, but never mixed with runner steps (an install holds the
 # installer's operation lock for its whole change, with its own backup and rollback). AI-named ("generic") packages

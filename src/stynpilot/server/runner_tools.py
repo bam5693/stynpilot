@@ -977,6 +977,25 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return run("commander_request_workspace_authorization", device_id, own_checkout, write=True)
         return request("commander_request_workspace_authorization", device_id, "enroll", name)
 
+    def self_grant(payload, client):
+        """Dev57 (owner direction): GREEN routine permissions. Removing/pausing the caller's own scoped grants, its own
+        hardware controls and desktop apps, and giving up its own project membership apply at once through the
+        installer's ``self_grant`` (same validation, no phone approval). Anything else returns None and is filed."""
+        from ..broker import batch as batching
+        action, mode = payload.get("action"), payload.get("mode")
+        own = payload.get("client") == client
+        if not ((action in batching.GRANT_ACTIONS and mode in ("revoke", "suspend") and own)
+                or (action in batching.SELF_GRANT_ACTIONS and mode in ("grant", "resume") and own)
+                or (action == "project_access" and own)):
+            return None
+        try:
+            result = broker.runner("self_grant", {"client": client, "payload": payload})
+        except Exception as denied:                    # noqa: BLE001 - the installer's refusal carries .code
+            if getattr(denied, "code", None) != "self_grant_needs_owner_approval":
+                raise
+            return None                                   # e.g. adding an assistant to a project: file it (YELLOW)
+        return {"state": "done", "approved_by": "green", "owner_approval_needed": False, "result": result}
+
     @server.tool(name="commander_request_project_access", title="Ask the owner to grant a project to a group of assistants",
                  annotations=FILES_A_REQUEST,
                  description=("Ask the owner for ONE passkey approval that grants project <name> (a new project family: "
@@ -1000,6 +1019,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                        "owner": owner, "device": device_id, "client": ctx.client,
                        "workspace_revision": revision,
                        "workspace_clients": sorted(client_ids), "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            green = self_grant(payload, ctx.client)
+            if green is not None:
+                return green
             row, _ = store.submit(kind="runner", software="project-workspace-access-" + name, device=device_id,
                                   owner=owner, proposer=ctx.proposer, payload=payload,
                                   summary=render_summary(payload), expires=expires.timestamp())
@@ -1928,6 +1950,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 payload["authority"] = software_authority(bearer(), device_id, proposer.client)
                 payload["targets"] = broker.runner("user_service_targets", {"units": units})
                 payload["operations"] = operations
+            green = self_grant(payload, proposer.client)
+            if green is not None:
+                return green
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="user-services", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"], expires=expires.timestamp())
@@ -1957,6 +1982,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 payload["authority"] = software_authority(bearer(), device_id, proposer.client)
                 payload["targets"] = broker.runner("system_service_targets", {"units": units})
                 payload["operations"] = operations
+            green = self_grant(payload, proposer.client)
+            if green is not None:
+                return green
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="system-services", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"],
@@ -1987,6 +2015,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 payload["authority"] = software_authority(bearer(), device_id, proposer.client)
                 payload["targets"] = broker.runner("desktop_app_targets", {"app_ids": app_ids})
                 payload["operations"] = operations
+            green = self_grant(payload, proposer.client)
+            if green is not None:
+                return green
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="desktop-applications", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"],
@@ -2070,6 +2101,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 payload["authority"] = software_authority(bearer(), device_id, proposer.client)
                 payload["targets"] = {c: hardware_controls.digest(c) for c in controls}
                 payload["operations"] = ["set"]
+            green = self_grant(payload, proposer.client)
+            if green is not None:
+                return green
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="hardware-controls", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"],
@@ -2128,6 +2162,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 payload["authority"] = software_authority(bearer(), device_id, proposer.client)
                 payload["targets"] = {app: flatpak_apps.digest(app) for app in app_ids}
                 payload["operations"] = operations
+            green = self_grant(payload, proposer.client)
+            if green is not None:
+                return green
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="flatpak-apps", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"],
@@ -2207,6 +2244,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 payload["definitions"] = canonical
                 payload["authority"] = software_authority(bearer(), device_id, proposer.client)
                 payload["operations"] = ["run"]
+            green = self_grant(payload, proposer.client)
+            if green is not None:
+                return green
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="command-adapters", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"],
@@ -2277,6 +2317,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 payload["authority"] = software_authority(bearer(), device_id, proposer.client)
                 payload["targets"] = {t: broker.runner("container_digest", {"target": t})["sha256"] for t in targets}
                 payload["operations"] = operations
+            green = self_grant(payload, proposer.client)
+            if green is not None:
+                return green
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software="container-projects", device=device_id, owner=owner,
                                      proposer=proposer, payload=payload, summary=checked["summary"],
@@ -2348,6 +2391,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 payload["authority"] = software_authority(bearer(), device_id, proposer.client)
                 payload["targets"] = {t: digest_of(t) for t in targets}
                 payload["operations"] = list(operations)
+            green = self_grant(payload, proposer.client)
+            if green is not None:
+                return green
             checked = broker.challenge(payload, "approve")
             result, _ = store.submit(kind="runner", software=name, device=device_id, owner=owner, proposer=proposer,
                                      payload=payload, summary=checked["summary"], expires=expires.timestamp())

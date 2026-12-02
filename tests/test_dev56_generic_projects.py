@@ -308,6 +308,11 @@ class ServerProjectToolsTests(unittest.TestCase):
                 return {"workspaces": list(self.peers)}
             if call == "project_pull":
                 return {"job_id": "b" * 32}
+            if call == "self_grant":
+                from stynpilot.broker.executor import ExecutionDenied
+                if args["payload"]["workspace_clients"] != [ALICE]:          # only giving up one's own access is GREEN
+                    raise ExecutionDenied("self_grant_needs_owner_approval")
+                return {"ok": True, "action": "project_access", "approved_by": "self_grant_green"}
             return original(call, args)
         self.broker.runner = runner
         folder = self.projects / self.peers[0]
@@ -315,12 +320,20 @@ class ServerProjectToolsTests(unittest.TestCase):
         self.server = self.make_server()
 
     def test_one_request_carries_the_whole_group_and_the_current_revision(self):
+        # Adding assistants still needs the owner: the installer refuses the GREEN path, so the request is filed.
         result = self.call("commander_request_project_access", self.d(name="future", client_ids=[BOB, ALICE]), "claude")
         self.assertTrue(result["ok"], result)
         payload = self.store.payload(result["result"]["request_id"])
         self.assertEqual((payload["action"], payload["name"], payload["workspace_clients"], payload["workspace_revision"]),
                          ("project_access", "future", [ALICE, BOB], self.revision))
         self.assertIn("Authorize independent workspaces for project future.", repr(result["result"]))
+
+    def test_giving_up_own_access_is_green(self):
+        result = self.call("commander_request_project_access", self.d(name="future", client_ids=[ALICE]), "claude")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["result"]["state"], result["result"]["owner_approval_needed"]), ("done", False))
+        sent = [args for call, args in self.broker.calls if call == "self_grant"][-1]
+        self.assertEqual(sent["payload"]["workspace_clients"], [ALICE])
 
     def test_invalid_requests_are_refused_before_anything_is_filed(self):
         for name, ids in (("stynpilot", [BOB]), ("deckplay-hq", [BOB]), ("Bad", [BOB]), ("a-dev-b", [BOB]),

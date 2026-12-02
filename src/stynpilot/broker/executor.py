@@ -2234,6 +2234,11 @@ class Executor:
                     "repository_archive_read", "gitlab_service_status", "repository_archive_shares",
                     "repository_archive_unshare", "repository_archive_end_client_shares"}:
             return self._repository_call(call, args)
+        if call == "self_grant":
+            try:
+                return self._self_grant(args)
+            except (JobError, runner_policy.RunnerError) as stopped:
+                raise ExecutionDenied(stopped.code) from None
         if self.jobs is None:
             raise ExecutionDenied("runner_not_available")
         self._settle_upgrades()
@@ -2453,6 +2458,44 @@ class Executor:
         if not self.lab.enrollment(client, repository)["enrolled"]:
             raise ExecutionDenied("lab_enrollment_required")
         return self._prepare_verification(commit, version, allow_current=True)
+
+    def _self_grant(self, args):
+        client = args.get("client")
+        # Dev57 (owner direction 2026-12-02): routine, low-risk, reversible permissions are GREEN. The SAME payload
+        # a YELLOW request would carry is checked by the SAME per-action validation and applied by the SAME code;
+        # only the phone approval is skipped, and only for:
+        #   - removing or pausing the caller's OWN scoped grants (revoke/suspend), which only reduces what it may do;
+        #   - granting or resuming the caller's OWN hardware controls (bounded volume, Bluetooth, RGB, backlight)
+        #     and desktop app launch/close for exact, digest-pinned applications;
+        #   - giving up the caller's OWN membership of an owner-granted project (its files stay).
+        # Adding assistants to projects, screen view/keyboard/mouse, services, containers, VMs, repositories and
+        # anything else still need the owner's passkey: an assistant can never widen its own or another's access.
+        # Each grant stays bound to its book revision, so a payload applies at most once.
+        payload = args.get("payload")
+        if set(args) != {"client", "payload"} or type(client) is not str or not lab.CLIENT.fullmatch(client) \
+                or type(payload) is not dict or payload.get("kind") != "runner":
+            raise ExecutionDenied("self_grant_invalid")
+        action, mode = payload.get("action"), payload.get("mode")
+        own = payload.get("client") == client
+        reducing = action in batch.GRANT_ACTIONS and mode in ("revoke", "suspend") and own
+        own_routine = action in batch.SELF_GRANT_ACTIONS and mode in ("grant", "resume") and own
+        project = False
+        if action == "project_access" and own and self.jobs is not None and type(payload.get("name")) is str:
+            # Only giving up one's OWN access is GREEN; adding anyone (or removing someone else) stays YELLOW.
+            try:
+                current = self.jobs.project_grants().read(payload["name"])["clients"]
+            except JobError:
+                current = None
+            wanted = payload.get("workspace_clients")
+            project = (type(current) is list and type(wanted) is list and set(wanted) <= set(current)
+                       and set(current) - set(wanted) <= {client})
+        if not (reducing or own_routine or project):
+            raise ExecutionDenied("self_grant_needs_owner_approval")
+        if payload.get("owner") != self.owner or payload.get("device") != self.device:
+            raise ExecutionDenied("self_grant_invalid")
+        self._check_payload(payload)
+        self._no_other_change()
+        return {**self._runner_do(payload), "approved_by": "self_grant_green"}
 
     def _runner_green(self, call, args):
         jobs, base = self.jobs, self.jobs.projects_dir

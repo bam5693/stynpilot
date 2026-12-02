@@ -238,7 +238,7 @@ def start(*, router, public_host, port, address=LISTEN_ADDRESS, startup_timeout=
     app = build_app(router=router, public_host=public_host, port=port, propose=propose, diag=diag, runner=runner)
     configure_journal_logging()
     web = uvicorn.Server(uvicorn.Config(app, host=address, port=port, log_level="warning",
-                                        access_log=False, proxy_headers=False, server_header=False))
+                                        access_log=False, proxy_headers=False, server_header=False, timeout_keep_alive=120))
     thread = threading.Thread(target=web.run, name="stynpilot-mcp", daemon=True)
     thread.start()
     deadline = time.monotonic() + startup_timeout
@@ -278,7 +278,7 @@ def start_approval(*, flow, public_host, port, address=LISTEN_ADDRESS, startup_t
     import uvicorn
     app = build_approval_app(flow=flow, public_host=host, secure_cookie=True)
     web = uvicorn.Server(uvicorn.Config(app, host=address, port=port, log_level="warning",
-                                        proxy_headers=False, server_header=False))
+                                        proxy_headers=False, server_header=False, timeout_keep_alive=120))
     thread = threading.Thread(target=web.run, name="stynpilot-approval", daemon=True)
     thread.start()
     deadline = time.monotonic() + startup_timeout

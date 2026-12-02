@@ -65,6 +65,26 @@ def _bearer():
     return "Bearer " + raw
 
 
+# Dev54: assistants that verified the front door live see only these five tools. Every other tool stays registered and
+# callable by name (cached tool lists keep working) and reachable as an operation through stynpilot_invoke/_read.
+COMPACT_TOOLS = ("stynpilot_capabilities", "stynpilot_read", "stynpilot_invoke", "computer_health", "stynpilot_readiness")
+COMPACT_KINDS = frozenset({"claude"})
+
+
+def compact_tool_list(server, clients, kinds=COMPACT_KINDS):
+    """List only COMPACT_TOOLS to callers whose enrolled client kind is in ``kinds``; everyone else sees every tool."""
+    async def list_tools():
+        tools = await server.list_tools()
+        try:
+            client = getattr(get_access_token(), "client_id", None)
+        except Exception:                                       # noqa: BLE001 - no verified caller: the full list
+            client = None
+        if clients.kind_of(client) in kinds:
+            return [tool for tool in tools if tool.name in COMPACT_TOOLS]
+        return tools
+    server._mcp_server.list_tools()(list_tools)
+
+
 def create_server(*, router, resource_url, allowed_hosts=None, propose=None, diag=None, runner=None):
     """``propose``: optional dict(clients=EnrolledClients, store=RequestStore, resolve_apt=..., approval_url=...)
     that adds the YELLOW request tools. Without it the server is read-only."""
@@ -172,5 +192,6 @@ def create_server(*, router, resource_url, allowed_hosts=None, propose=None, dia
         from .capabilities import bridge_registered_tools
         from .propose_tools import PROPOSE_ONLY_TOOLS
         bridge_registered_tools(server, guarded=PROPOSE_ONLY_TOOLS | frozenset(BOARD_TOOLS))
+        compact_tool_list(server, propose["clients"])
 
     return server

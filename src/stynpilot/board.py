@@ -675,6 +675,21 @@ class Board:
                     "assignee": row["assignee"], "kind": row["task_kind"], "state": row["state"],
                     "claims": json.loads(row["claims"]), "attempts": row["attempts"], "lease_id": row["lease_id"]}
 
+    def running_tasks(self):
+        """Dev54 owner view: who is working on which task right now (title, project, progress); no descriptions."""
+        with self._tx() as db:
+            rows = db.execute("SELECT t.task_id, t.project, t.title, t.assignee, t.progress, t.updated, t.role, "
+                              "a.name AS assignee_name FROM tasks t LEFT JOIN assistants a ON a.client_id=t.assignee "
+                              "WHERE t.state='running' ORDER BY t.updated DESC LIMIT 50").fetchall()
+            return [dict(r) for r in rows]
+
+    def enrolled(self):
+        """Dev54 owner view: the board identities, their projects and whether they are enabled."""
+        with self._tx() as db:
+            return [{"client_id": r["client_id"], "name": r["name"], "kind": r["kind"],
+                     "projects": json.loads(r["projects"]), "enabled": bool(r["enabled"])}
+                    for r in db.execute("SELECT * FROM assistants ORDER BY name")]
+
     def active(self, client_id):
         """Whether an identity is enrolled and enabled (owner-side check)."""
         with self._tx() as db:

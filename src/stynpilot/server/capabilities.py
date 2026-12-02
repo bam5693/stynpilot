@@ -588,9 +588,9 @@ FRONT_DOOR = frozenset({"stynpilot_capabilities", "stynpilot_invoke", "stynpilot
 # Dev53: dotted operations that only read. ``stynpilot_read`` refuses everything else. Bridged legacy tools are
 # read-only exactly when their MCP tool is annotated readOnlyHint=True.
 READ_OPERATIONS = frozenset({
-    "runner.status", "capabilities.readiness", "workspace.list", "workspace.deckplay-checkout-preview",
+    "runner.status", "runner.slots", "capabilities.readiness", "workspace.list", "workspace.deckplay-checkout-preview",
     "dev-lab.evidence", "dev-lab.status", "dev-lab.jobs", "dev-lab.job-status", "local-ai.readiness",
-    "local-ai.status", "local-ai.settlement-status", "deps.fetch-status", "job.list", "job.status", "job.output",
+    "local-ai.status", "local-ai.settlement-status", "deps.fetch-status", "job.list", "job.status", "job.output", "job.results",
     "browser.screenshot", "local-ai.runtime-status", "power.status", "repository.archive-status",
     "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
     "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",

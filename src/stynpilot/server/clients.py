@@ -219,6 +219,16 @@ class EnrolledClients:
     def active(self, client_id):
         return client_id in self._clients and client_id not in self._revoked()
 
+    def kind_of(self, client_id):
+        """The kind of an enrolled client ("chatgpt", "claude", "codex", "local"), else None."""
+        entry = self._clients.get(client_id) if type(client_id) is str else None
+        return entry["kind"] if entry is not None else None
+
+    def name_of(self, client_id):
+        """The owner-given name of an enrolled client (e.g. "claude"), else None."""
+        entry = self._clients.get(client_id) if type(client_id) is str else None
+        return entry["name"] if entry is not None else None
+
     def active_id(self, name, *, include_revoked=False):
         """The client_id of the enrolled (and, by default, unrevoked) client called ``name`` (e.g. "claude"), else None."""
         for client_id, entry in self._clients.items():

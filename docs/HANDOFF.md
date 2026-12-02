@@ -1,5 +1,15 @@
 # StyNpilot development handoff
 
+## Dev54 development environment (Claude branch `claude/dev54`, base Dev53 release `a28a988`, package `0.1.0~dev54`)
+
+Details: [DEV54_DEVELOPMENT_ENVIRONMENT.md](DEV54_DEVELOPMENT_ENVIRONMENT.md). In this candidate:
+- Fix: approved task board enrollments are applied right away (the owner-vault after-approval step had replaced the
+  board step, so enrollments only applied after a restart; the start-up replay applies the ones approved meanwhile).
+- `runner.slots` (GREEN read): live view of all runner slots with assistant, workspace, recipe, elapsed time, reserved
+  and used memory/CPU, the assistant's board task, queued jobs and blockers. The installer records `jobs.client`.
+- `job.results` (GREEN read): structured test result of a finished job; never ok on a bad exit, timeout or no tests.
+- Five-tool `tools/list` for client kinds in `COMPACT_KINDS` (`{"claude"}`); other assistants unchanged until they verify.
+
 ## Dev53 front door (Claude branch `claude/dev53`, base Dev52 `176ceab`, package `0.1.0~dev53`)
 
 Design and evidence: [DEV53_FRONT_DOOR.md](DEV53_FRONT_DOOR.md). In this candidate:

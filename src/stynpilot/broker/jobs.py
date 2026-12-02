@@ -46,6 +46,30 @@ _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 _WORKSPACE_REVISION = re.compile(r"[a-f0-9]{64}\Z")
 
 
+_CLIENT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+CGROUP_ROOT = "/sys/fs/cgroup/system.slice"
+
+
+def _unit_usage(job_id, root=None):
+    """Live memory and CPU time of one job's systemd unit, from its cgroup (empty when not readable)."""
+    folder = os.path.join(root or CGROUP_ROOT, "stynpilot-job-%s.service" % job_id)
+    usage = {}
+    try:
+        with open(os.path.join(folder, "memory.current"), "rb") as handle:
+            usage["memory_mb_used"] = int(handle.read(32).strip()) // (1 << 20)
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(os.path.join(folder, "cpu.stat"), "rb") as handle:
+            for line in handle.read(4096).decode("ascii", "replace").splitlines():
+                key, _, value = line.partition(" ")
+                if key == "usage_usec":
+                    usage["cpu_seconds_used"] = int(value) // 1_000_000
+    except (OSError, ValueError):
+        pass
+    return usage
+
+
 class JobError(Exception):
     def __init__(self, code):
         super().__init__(code)
@@ -215,6 +239,9 @@ class JobRunner:
             self._db.execute("alter table jobs add column run_user text")
         if "repair_id" not in columns:
             self._db.execute("alter table jobs add column repair_id text")
+        if "client" not in columns:
+            # Dev54: which assistant started the job (for the owner's live runner view). Older rows stay NULL.
+            self._db.execute("alter table jobs add column client text")
         self._workspace_policy = self.dir / "deckplay-workspace-authority.json"
         # Older releases read this table. Keep it empty even if a legacy
         # runner database was carried forward. A new grant needs a passkey.
@@ -599,7 +626,7 @@ class JobRunner:
         except tools.ToolError as error:
             raise JobError(error.code) from None
 
-    def run(self, workspace, recipe_id, args, *, relay_id=None, writable=None, job_id=None):
+    def run(self, workspace, recipe_id, args, *, relay_id=None, writable=None, job_id=None, client=None):
         self.require_ready()
         real = self._workspace_ok(workspace)                                                      # still the same real folder
         if real != workspace:
@@ -657,9 +684,10 @@ class JobRunner:
             limits["npm_cache"] = str(plan)
         if job_id is not None and not recipe.coding_worker:
             raise JobError("job_id_only_for_coding")
+        owner = {"client": client} if client is not None else {}
         if job_id is not None:
-            return self._start(real, recipe_id, argv, limits, recipe.seconds, job_id=job_id)
-        return self._start(real, recipe_id, argv, limits, recipe.seconds)
+            return self._start(real, recipe_id, argv, limits, recipe.seconds, job_id=job_id, **owner)
+        return self._start(real, recipe_id, argv, limits, recipe.seconds, **owner)
 
     @staticmethod
     def _safe_masked(real, paths):
@@ -772,7 +800,7 @@ class JobRunner:
 
     @_fenced
     def _start(self, real, label, argv, limits, seconds, need_enrolled=True, masked=None, run_user=None, input_data=None,
-               job_id=None):
+               job_id=None, client=None):
         with self._ws_lock:
             if isinstance(self.backend, SystemdBackend):
                 self._reap_finished_slots()
@@ -833,8 +861,10 @@ class JobRunner:
                 user = run_user if run_user is not None else next((u for u in self.pool if u not in busy), None)
                 if user is None or user in busy:
                     raise JobError("too_many_jobs_running")
-                self._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,run_user) values(?,?,?,?,?,?,?)",
-                                 (job_id, real, label, json.dumps(argv), "running", int(self.clock()), user))
+                who = client if type(client) is str and _CLIENT_ID.fullmatch(client) else None
+                self._db.execute("insert into jobs(id,workspace,recipe,argv,state,created,run_user,client) "
+                                 "values(?,?,?,?,?,?,?,?)",
+                                 (job_id, real, label, json.dumps(argv), "running", int(self.clock()), user, who))
                 self._user_of[job_id] = user
                 self._info[job_id] = {"base": base, "masked": masked, "memory_mb": limits["memory_mb"],
                                       "cpu_quota": limits.get("cpu_quota", 200)}
@@ -937,6 +967,26 @@ class JobRunner:
                     "disk_kill_free_bytes": self.disk_kill_free,
                     "resource_admission": self._resource_admission,
                     "next_standard_job_blocker": reason}
+
+    def slots(self):
+        """Dev54: the owner's live view of the running jobs: who, where, what, since when, reserved and used resources.
+        No argv, output or paths beyond the workspace folder name."""
+        now = int(self.clock())
+        with self._lock:
+            rows = self._db.execute("select id,workspace,recipe,client,started,created,run_user from jobs "
+                                    "where state='running' and recipe!='selftest' order by created").fetchall()
+            info = {job_id: dict(value) for job_id, value in self._info.items()}
+        running = []
+        for row in rows:
+            job = info.get(row["id"], {})
+            began = row["started"] or row["created"]
+            limits = runner.RECIPES.get(row["recipe"])
+            running.append({"job_id": row["id"], "client": row["client"], "workspace": os.path.basename(row["workspace"]),
+                            "recipe": row["recipe"], "started": began, "elapsed_seconds": max(0, now - began),
+                            "time_limit_seconds": limits.seconds if limits is not None else None,
+                            "run_user": row["run_user"], "memory_mb_reserved": job.get("memory_mb"),
+                            "cpu_quota_percent": job.get("cpu_quota"), **_unit_usage(row["id"])})
+        return {"running": running, "capacity": self.capacity_status(), "gate_open": self.gate_open()}
 
     def gate_open(self):
         try:

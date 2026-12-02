@@ -2437,6 +2437,13 @@ class Executor:
             return {**jobs.deckplay_snapshot(self._workspace_path("deckplay-hq"), client, args["archive_id"],
                                              args["ref"], args["commit"]), "workspace_clients": audience,
                     "workspace_revision": authority["revision"]}
+        if call == "runner_slots":
+            # Dev54: every running job (any client), for the owner's live view. Names only: no argv, output or paths.
+            from .jobs import JobRunner
+            if set(args) - {"client"} or not isinstance(jobs, JobRunner):
+                raise ExecutionDenied("runner_call_invalid")
+            view = jobs.slots()
+            return dict(view, gate_open=view["gate_open"] and not root_restore.held(self.dir))
         if call == "status":
             enabled = jobs.enabled()
             test = jobs.selftest_state()
@@ -2572,6 +2579,8 @@ class Executor:
                     raise ExecutionDenied("delegated_automation_paused")
                 if call == "coding_run":
                     extras["relay_id"] = relay_id
+                if type(client) is str and lab.CLIENT.fullmatch(client):
+                    extras["client"] = client                   # Dev54: shown in the owner's live runner view
                 started = jobs.run(path, recipe, extra, **extras)
             return {"job_id": started["job_id"], "argv": started["argv"], "limits": started["limits"]}
         if call == "jobs":

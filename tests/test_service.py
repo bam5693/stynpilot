@@ -225,6 +225,41 @@ class OwnerServiceTests(unittest.TestCase):
             self.start(self.broker(self.NOT_STARTED))
 
     # --- startup ordering with the root installer ---------------------------------------------------
+    def test_an_approved_board_enrollment_applies_right_away_not_only_after_a_restart(self):
+        # Dev54 regression: the owner-vault after-approval step replaced the board step, so an approved enrollment
+        # stayed "unknown_or_revoked" until the next service restart.
+        from stynpilot.board import Board
+        self.provision()
+        svc = self.start(self.broker(self.NOT_STARTED))
+        store = RequestStore(self.config.state_dir / "requests.sqlite3")
+        payload = {"kind": "runner", "action": "board_enroll", "name": "task-board", "owner": OWNER, "device": DEVICE,
+                   "client": "claude-connector", "client_kind": "claude", "client_name": "claude",
+                   "projects": ["stynpilot"], "can_assign": False, "expires_at": "2099-01-01T00:00:00Z"}
+        receipt, _ = store.submit(kind="runner", software="task-board-claude", device=DEVICE, owner=OWNER,
+                                  proposer=SimpleNamespace(client="claude-connector", name="claude"),
+                                  payload=payload, summary=["ask"], expires=time.time() + 3000)
+        rid = receipt["request_id"]
+        for old, new in (("pending", "approved"), ("approved", "running")):
+            store.transition(rid, old, new)
+        result = svc.flow.after_run(payload, rid, {"ok": True})
+        self.assertTrue(result["ok"], result)
+        board = Board(self.config.state_dir / "task-board.sqlite3")
+        with board._tx() as db:
+            enrolled = {r["client_id"]: json.loads(r["projects"]) for r in db.execute("SELECT * FROM assistants")}
+        self.assertEqual(enrolled, {"claude-connector": ["stynpilot"]})
+        # the owner-vault step still runs for its own requests (and leaves others alone)
+        self.assertEqual(svc.flow.after_run({"kind": "install"}, "b" * 64, {"ok": True}), {"ok": True})
+
+    def test_after_run_steps_chain_in_order_and_stop_at_a_failure(self):
+        seen = []
+        first = lambda payload, rid, result: seen.append("first") or dict(result, first=True)
+        failing = lambda payload, rid, result: seen.append("failing") or dict(result, ok=False)
+        never = lambda payload, rid, result: seen.append("never")
+        chained = service._chain_after_run(first, None, failing, never)
+        self.assertEqual(chained({}, "r", {"ok": True}), {"ok": False, "first": True})
+        self.assertEqual(seen, ["first", "failing"])
+        self.assertEqual(service._chain_after_run(lambda *a: None)({}, "r", {"ok": True}), {"ok": True})
+
     def test_start_runs_the_background_worker_and_both_loopback_listeners(self):
         self.provision()
         svc = self.start(self.broker(self.NOT_STARTED))

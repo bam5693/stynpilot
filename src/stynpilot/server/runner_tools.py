@@ -1093,6 +1093,62 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return state
         return run("runner_status", device_id, work, write=False)
 
+    def runner_slots(device_id):
+        """Dev54 GREEN read: the live view of every runner slot for the owner and all assistants: who owns each job,
+        its project, the board task that assistant is working on, elapsed time, reserved and used resources, plus
+        what is waiting and anything blocking new jobs. Names only: no arguments, output or file paths."""
+        def work(owner):
+            view = broker.runner("runner_slots", {"client": ctx.client})
+            tasks = task_board.running_tasks() if task_board is not None else []
+            identities = {row["client_id"]: row["name"] for row in task_board.enrolled()} if task_board is not None else {}
+
+            def who(client):
+                if client is None:
+                    return "unknown (started before Dev54)"
+                return clients.name_of(client) or identities.get(client) or "unenrolled client"
+
+            def place(name):
+                if repo_git.reserved_checkout(name):
+                    return "private checkout"
+                return name
+            slots = []
+            for job in view.get("running", []):
+                mine = [t for t in tasks if t["assignee"] == job.get("client")]
+                slots.append({**{k: v for k, v in job.items() if k not in ("client", "run_user", "workspace")},
+                              "assistant": who(job.get("client")), "workspace": place(job.get("workspace", "")),
+                              "board_tasks": [{k: t[k] for k in ("task_id", "project", "title", "progress", "role")}
+                                              for t in mine]})
+            capacity = view.get("capacity", {})
+            blockers = []
+            if not view.get("gate_open"):
+                blockers.append("sandbox_self_test_needed_or_recovery_hold")
+            if capacity.get("next_standard_job_blocker"):
+                blockers.append(capacity["next_standard_job_blocker"])
+            for call, flag, label in (("automation_status", "paused", "delegated_automation_paused"),):
+                try:
+                    if broker.runner(call, {}).get(flag):
+                        blockers.append(label)
+                except Exception:                                  # noqa: BLE001 - unknown is reported, never hidden
+                    blockers.append(call + "_unavailable")
+            try:
+                if broker.runner("power_status", {}).get("stynpilot") is not None:
+                    blockers.append("planned_restart_or_shutdown_pending")
+            except Exception:                                      # noqa: BLE001
+                blockers.append("power_status_unavailable")
+            waiting = []
+            if job_queue is not None:
+                waiting = [{**{k: v for k, v in row.items() if k != "client"}, "assistant": who(row["client"]),
+                            "workspace": place(row["workspace"])} for row in job_queue.waiting()]
+            idle = [{"assistant": t["assignee_name"] or who(t["assignee"]), **{k: t[k] for k in
+                     ("task_id", "project", "title", "progress", "role")}}
+                    for t in tasks if t["assignee"] not in {job.get("client") for job in view.get("running", [])}]
+            return {"slots_total": capacity.get("max_slots"), "slots_busy": len(slots), "running": slots,
+                    "waiting": waiting, "working_without_a_job": idle, "blockers": blockers,
+                    "capacity": {k: capacity.get(k) for k in ("logical_cpus", "available_memory_mb",
+                                                               "reserved_job_memory_mb", "reserved_cpu_quota_percent",
+                                                               "disk_start_free_bytes")}}
+        return run("runner.slots", device_id, work, write=False)
+
     @server.tool(name="workspace_list", title="List authorized project folders", annotations=READ_ONLY,
                  description="Names of the project folders the owner has authorized (StyNpilot-Projects/<name>).")
     def workspace_list(device_id: str) -> dict:
@@ -1141,6 +1197,21 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
     def job_output(device_id: str, job_id: str, offset: int = 0, limit: int = 32768) -> dict:
         return run("job_output", device_id, lambda owner: broker.runner("job_output", {"job_id": job_id, "offset": offset, "limit": limit, "client": ctx.client}),
                    write=False)
+
+    def job_results(device_id, job_id):
+        """Dev54 GREEN read: a finished job's structured test result (tool, counts, duration, failing tests), from its
+        state, exit code and the end of its redacted output. Never 'ok' unless the job exited 0 and nothing failed."""
+        from .. import test_results
+
+        def work(owner):
+            status = broker.runner("job_status", {"job_id": job_id, "client": ctx.client})
+            head = broker.runner("job_output", {"job_id": job_id, "offset": 0, "limit": 1, "client": ctx.client})
+            total = int(head.get("total", 0))
+            start = max(0, total - 65536)
+            tail = broker.runner("job_output", {"job_id": job_id, "offset": start, "limit": 65536,
+                                                "client": ctx.client}) if total else {"text": ""}
+            return test_results.summarize(status, tail.get("text", ""), truncated=False)
+        return run("job.results", device_id, work, write=False)
 
     # -- work inside an authorized workspace -----------------------------------------------------------------
     @server.tool(name="workspace_write", title="Create or replace a file in an authorized project folder", annotations=WORKS,
@@ -2546,6 +2617,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
     operations = (
         capabilities.Operation("runner.status", 1, "GREEN", "health.read", capabilities.EmptyInput, runner_status),
+        capabilities.Operation("runner.slots", 1, "GREEN", "health.read", capabilities.EmptyInput, runner_slots),
         capabilities.Operation("capabilities.readiness", 1, "GREEN", "health.read", capabilities.EmptyInput,
                                stynpilot_readiness),
         capabilities.Operation("workspace.list", 1, "GREEN", "health.read", capabilities.EmptyInput, workspace_list),
@@ -2602,6 +2674,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                lambda device_id, workspace, limit: jobs_list(device_id, workspace, limit)),
         capabilities.Operation("job.status", 1, "GREEN", "health.read", capabilities.LabJobInput, job_status),
         capabilities.Operation("job.output", 1, "GREEN", "health.read", capabilities.JobOutputInput, job_output),
+        capabilities.Operation("job.results", 1, "GREEN", "health.read", capabilities.LabJobInput, job_results),
         capabilities.Operation("job.run", 1, "GREEN", "workspace.propose", capabilities.JobRunInput,
                                lambda device_id, workspace, recipe, args: job_run(device_id, workspace, recipe, args)),
         capabilities.Operation("job.cancel", 1, "GREEN", "workspace.propose", capabilities.LabJobInput, job_cancel),

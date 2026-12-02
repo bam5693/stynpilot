@@ -155,13 +155,13 @@ def run(recipe, args, folder):
         if Path(folder).name not in allowed or len(args) != 2:
             raise WorkspaceError("git_workspace_not_bound")
     elif recipe == PROMOTE_EXPORT:
-        if not _CHECKOUT.fullmatch(Path(folder).name) or len(args) != 3:
+        if project_workspaces.project_for(Path(folder).name) not in (WORKSPACE, DECKPLAY_WORKSPACE) or len(args) != 3:
             raise WorkspaceError("git_workspace_not_bound")
         validate_push(args[0], args[1], args[2])
         if args[2] == "0" * 40:
             raise WorkspaceError("git_promote_basis_required")
     elif recipe == PROMOTE_IMPORT:
-        if Path(folder).name != WORKSPACE or len(args) != 4:
+        if Path(folder).name not in (WORKSPACE, DECKPLAY_WORKSPACE) or len(args) != 4:
             raise WorkspaceError("git_workspace_not_bound")
         validate_push(args[0], args[2], args[1])
     else:
@@ -291,7 +291,15 @@ def run(recipe, args, folder):
             raise WorkspaceError("git_promote_basis_not_ancestor") from None
         with tempfile.TemporaryDirectory(prefix="stynpilot-git-promote-") as scratch:
             archive = Path(scratch) / "promote.bundle"
-            git("bundle", "create", str(archive), ref, "^" + basis)
+            # DeckPlay snapshots may have different root commit IDs even when their
+            # reviewed trees are identical. Transfer the isolated history, not any
+            # original archive ancestry. The shared worktree is never replaced.
+            if project_workspaces.project_for(folder.name) == DECKPLAY_WORKSPACE:
+                if git("rev-list", "--max-parents=0", commit).splitlines() != [basis.encode("ascii")]:
+                    raise WorkspaceError("git_promote_snapshot_root_required")
+                git("bundle", "create", str(archive), ref)
+            else:
+                git("bundle", "create", str(archive), ref, "^" + basis)
             if git("bundle", "list-heads", str(archive)).splitlines() != [f"{commit} {ref}".encode("ascii")]:
                 raise WorkspaceError("git_promote_commit_mismatch")
             if not 0 < archive.stat().st_size <= BUNDLE_LIMIT:

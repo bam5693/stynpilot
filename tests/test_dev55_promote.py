@@ -123,6 +123,26 @@ class PromoteRecipeTests(unittest.TestCase):
                          "git_promote_target_checked_out")
         self.assertEqual(git(self.shared, "rev-parse", "HEAD"), self.base)
 
+    def test_deckplay_independent_roots_transfer_without_touching_shared_files(self):
+        shared = self.root / repo_git.DECKPLAY_WORKSPACE
+        private = self.root / repo_git.project_workspaces.private_name(repo_git.DECKPLAY_WORKSPACE, "claude-connector")
+        self.shared.rename(shared)
+        self.private.rename(private)
+        self.shared, self.private = shared, private
+        for folder in (shared, private):
+            git(folder, "remote", "set-url", "origin", repo_git.DECKPLAY_ORIGIN)
+        # Give the shared project its own unrelated root.
+        git(shared, "switch", "--orphan", "independent")
+        (shared / "owner.txt").write_text("shared only")
+        git(shared, "add", "owner.txt")
+        git(shared, "commit", "-qm", "independent snapshot")
+        head = git(shared, "rev-parse", "HEAD")
+        bundle = self.export(basis=self.base)
+        self.assertEqual(self.import_(bundle), self.tip)
+        self.assertEqual(git(shared, "rev-parse", "HEAD"), head)
+        self.assertEqual((shared / "owner.txt").read_text(), "shared only")
+        self.assertEqual(self.code(lambda: self.export(basis=self.first)), "git_promote_snapshot_root_required")
+
     def test_a_basis_the_shared_repository_lacks_is_refused(self):
         bundle = self.export(basis=self.first)
         fresh = self.root / "fresh" / repo_git.WORKSPACE

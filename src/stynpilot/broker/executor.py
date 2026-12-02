@@ -1884,7 +1884,7 @@ class Executor:
             result = self.jobs.deckplay_snapshot(path, client,
                                                  plan["archive_id"], plan["ref"], plan["source_commit"], payload["plan_sha256"])
             if private:
-                self.jobs.record_deckplay_private(path, client)
+                self.jobs.record_deckplay_private(path, client, result["receipt"]["snapshot_commit"])
             else:
                 self.jobs.set_workspace_clients(path, payload["workspace_clients"], payload["workspace_revision"])
             receipt = result["receipt"]
@@ -2516,6 +2516,24 @@ class Executor:
             return {**jobs.deckplay_snapshot(self._workspace_path("deckplay-hq"), client, args["archive_id"],
                                              args["ref"], args["commit"]), "workspace_clients": audience,
                     "workspace_revision": authority["revision"]}
+        if call == "deckplay_promote":
+            from .. import repo_git
+            required = {"client", "source_branch", "commit", "basis", "branch", "expected"}
+            if set(args) != required or type(client) is not str or not lab.CLIENT.fullmatch(client):
+                raise ExecutionDenied("git_promote_workspace_invalid")
+            name = repo_git.project_workspaces.private_name(repo_git.DECKPLAY_WORKSPACE, client)
+            source, target = self._workspace_path(name), self._workspace_path(repo_git.DECKPLAY_WORKSPACE)
+            if not visible(source) or not visible(target):
+                raise ExecutionDenied("workspace_not_authorized")
+            if not jobs.deckplay_private_basis(source, client, args["basis"]):
+                raise ExecutionDenied("git_promote_snapshot_root_required")
+            if not any(row["path"] == target for row in jobs.workspaces()):
+                raise ExecutionDenied("workspace_not_enrolled")
+            self._no_other_change()
+            if managed_activity.held(self.dir):
+                raise ExecutionDenied("managed_activity_busy")
+            return jobs.promote(source, target, args["source_branch"], args["commit"], args["basis"],
+                                args["branch"], args["expected"])
         if call == "runner_slots":
             # Dev54: every running job (any client), for the owner's live view. Names only: no argv, output or paths.
             from .jobs import JobRunner

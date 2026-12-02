@@ -495,6 +495,15 @@ class DeckPlayCheckoutRequest(DeckPlayPreviewInput):
     plan_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class DeckPlayPromoteInput(EmptyInput):
+    source_branch: str
+    commit: str = Field(pattern=r"^[a-f0-9]{40}$")
+    basis: str = Field(pattern=r"^[a-f0-9]{40}$")
+    branch: str
+    expected: str = Field(pattern=r"^[a-f0-9]{40}$")
+    review_task_id: str = Field(pattern=r"^[a-f0-9]{16}$")
+
+
 class DeckPlayWorkspaceAccessInput(EmptyInput):
     name: Literal["deckplay-hq"]
     client_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]] = Field(max_length=8)

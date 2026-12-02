@@ -63,7 +63,7 @@ class PrivateGrantTests(unittest.TestCase):
             runner.workspace_authority = lambda: {"clients": grants}
             name = pw.private_name(pw.DECKPLAY, owner)
             path = str(Path(tmp) / name)
-            marker = {"client": owner, "workspace": name}
+            marker = {"client": owner, "workspace": name, "snapshot_commit": "a" * 40}
             with patch("stynpilot.broker.jobs.vault._read_private", side_effect=FileNotFoundError):
                 self.assertFalse(runner.workspace_allowed(path, owner))
             with patch("stynpilot.broker.jobs.vault._read_private", return_value=json.dumps(marker).encode()):

@@ -198,6 +198,22 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return dict(result, review=receipt)
         return run("workspace_promote_stynpilot", device_id, work, write=True)
 
+    @server.tool(name="workspace_promote_deckplay", title="Transfer reviewed DeckPlay work to a shared branch",
+                 annotations=WORKS,
+                 description=("Transfer an exact independently approved commit from your private DeckPlay checkout "
+                              "to a new or fast-forwarded work/ or test/ branch in the shared project. "
+                              "Use the private snapshot root as basis; never overwrite shared files or publish."))
+    def workspace_promote_deckplay(device_id: str, source_branch: str, commit: str, basis: str,
+                                  branch: str, expected: str, review_task_id: str) -> dict:
+        def work(owner):
+            if task_board is None:
+                raise RequestError("task_board_unavailable")
+            receipt = task_board.review_receipt(review_task_id, repo_git.DECKPLAY_WORKSPACE, commit, ctx.proposer.client)
+            result = broker.runner("deckplay_promote", {"client": ctx.proposer.client, "source_branch": source_branch,
+                                  "commit": commit, "basis": basis, "branch": branch, "expected": expected})
+            return dict(result, review=receipt)
+        return run("workspace_promote_deckplay", device_id, work, write=True)
+
     @server.tool(name="deckplay_checkout_preview", title="Review existing DeckPlay archive for offline checkout",
                  annotations=READ_ONLY, description="Inspect the exact archived branch tip, protected and unreviewed content counts, and review plan. Does not copy files.")
     def deckplay_checkout_preview(device_id: str, archive_id: str, ref: str, commit: str, independent: bool = False) -> dict:
@@ -2742,6 +2758,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayPreviewInput, deckplay_checkout_preview),
         capabilities.Operation("workspace.request-deckplay-checkout", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayCheckoutRequest, request_deckplay_checkout),
+        capabilities.Operation("workspace.promote-deckplay", 1, "GREEN", "workspace.propose",
+                               capabilities.DeckPlayPromoteInput, workspace_promote_deckplay),
         capabilities.Operation("workspace.request-deckplay-access", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayWorkspaceAccessInput, request_workspace_authorization),
         capabilities.Operation("dev-lab.evidence", 1, "GREEN", "workspace.propose",

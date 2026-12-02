@@ -456,8 +456,9 @@ class JobRunner:
             return False
         try:
             row = json.loads(vault._read_private(self.dir / ("private-" + name + ".json"), 4096))
-            owner = row["client"]
-            if (row != {"client": owner, "workspace": name}
+            owner, root = row["client"], row["snapshot_commit"]
+            if (row != {"client": owner, "workspace": name, "snapshot_commit": root}
+                    or type(root) is not str or not re.fullmatch(r"[0-9a-f]{40}", root)
                     or not repo_git.project_workspaces.owned_by(name, owner)
                     or owner not in (self.workspace_authority()["clients"] or [])):
                 return False
@@ -474,14 +475,25 @@ class JobRunner:
             return repo_git.checkout_allowed(name, client)
         return name != repo_git.DECKPLAY_WORKSPACE or client in (self.workspace_authority()["clients"] or [])
 
-    def record_deckplay_private(self, path, client):
+    def record_deckplay_private(self, path, client, snapshot_commit):
         name = os.path.basename(path)
         if (repo_git.project_workspaces.project_for(name) != repo_git.DECKPLAY_WORKSPACE
                 or not repo_git.project_workspaces.owned_by(name, client)
-                or client not in (self.workspace_authority()["clients"] or [])):
+                or client not in (self.workspace_authority()["clients"] or [])
+                or type(snapshot_commit) is not str or not re.fullmatch(r"[0-9a-f]{40}", snapshot_commit)):
             raise JobError("workspace_not_authorized")
         vault._write_atomic(self.dir, "private-" + name + ".json",
-                            json.dumps({"client": client, "workspace": name}).encode())
+                            json.dumps({"client": client, "workspace": name,
+                                        "snapshot_commit": snapshot_commit}).encode())
+
+    def deckplay_private_basis(self, path, client, basis):
+        if not self.workspace_allowed(path, client):
+            return False
+        try:
+            row = json.loads(vault._read_private(self.dir / ("private-" + os.path.basename(path) + ".json"), 4096))
+            return row["client"] == client and row["snapshot_commit"] == basis
+        except (OSError, ValueError, KeyError, TypeError, vault.VaultError):
+            return False
 
     @_fenced
     def import_checkout(self, workspace, commit, digest, bundle, *, client=None):
@@ -629,7 +641,8 @@ class JobRunner:
         """Dev55: copy one exact reviewed commit from an assistant's private checkout into the shared checkout as a
         work/ or test/ branch (create, or fast-forward only). Only basis..commit travels; HEAD, the index and the
         working tree of the shared checkout are never touched. Returns the import job."""
-        if os.path.basename(target) != repo_git.WORKSPACE or not repo_git.reserved_checkout(os.path.basename(source)):
+        project = repo_git.project_workspaces.project_for(os.path.basename(source))
+        if project is None or os.path.basename(target) != project:
             raise JobError("git_promote_workspace_invalid")
         argv = [self.python, "-IB", "-c", runner._GIT_WORKER[-1], repo_git.PROMOTE_EXPORT, source_branch, commit, basis]
         bundle = self._export_bundle(source, argv, label="git_promote")

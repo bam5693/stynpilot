@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from .workspace import WorkspaceError, parts_of
+from . import project_workspaces
 
 WORKSPACE = "stynpilot"
 ORIGIN = "https://github.com/bam5693/stynpilot.git"
@@ -32,7 +33,8 @@ def checkout_name(client):
 
 
 def reserved_checkout(name):
-    return type(name) is str and name.startswith(CHECKOUT_PREFIX)
+    # Dev56: never let a private namespace fall back to a broadly enrolled folder.
+    return project_workspaces.reserved(name)
 
 
 def checkout_allowed(name, client):

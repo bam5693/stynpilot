@@ -794,7 +794,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         try:
             return workspace(name)
         except WorkspaceError as refused:
-            if refused.code != "workspace_not_authorized" or not repo_git.reserved_checkout(name):
+            if (refused.code != "workspace_not_authorized"
+                    or repo_git.project_workspaces.project_for(name) != repo_git.WORKSPACE):
                 raise
         reader = ctx.client
         if task_board is None or reader is None or not task_board.active(reader):

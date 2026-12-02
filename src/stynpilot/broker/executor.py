@@ -2426,7 +2426,8 @@ class Executor:
             """Dev55 read-all: another enrolled StyNpilot developer may READ a private checkout (files through the
             owner service, read-only Git recipes, job status and output). Writes stay with the owning client."""
             from .. import repo_git
-            if not repo_git.reserved_checkout(name_of(path)) or jobs.workspace_allowed(path, client):
+            if (repo_git.project_workspaces.project_for(name_of(path)) != repo_git.WORKSPACE
+                    or jobs.workspace_allowed(path, client)):
                 return False
             if self.lab is None or type(client) is not str or not lab.CLIENT.fullmatch(client):
                 return False

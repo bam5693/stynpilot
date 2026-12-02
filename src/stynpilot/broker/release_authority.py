@@ -750,12 +750,17 @@ class Authority:
         self.intent(intent["commit"], intent["version"], intent.get("review_note", ""), intent["from_min"],
                     push=None if push is None else {"branch": push["branch"], "expected_remote": push["expected_remote"]})
         self._inspect(path, intent["version"])
+        # Dev62: the exact manifest shape the approval will produce must be valid BEFORE the approval is spent.
+        try:
+            self.manifest_for(intent, ["preflight"])
+        except ReleaseError as error:
+            raise AuthorityError("manifest_would_be_refused_%s" % str(error)[:40]) from None
 
     # -- after approval ---------------------------------------------------------------------------------------------------
     def manifest_for(self, intent, notes):
         tag = release.tag_for_version(intent["version"])
         manifest = {"schema": release.SCHEMA, "package": release.PACKAGE, "version": intent["version"], "tag": tag,
-                    "asset": "stynpilot-%s.deb" % tag, "sha256": intent["sha256"], "size": intent["size"],
+                    "asset": release.asset_for_tag(tag), "sha256": intent["sha256"], "size": intent["size"],
                     "git_commit": intent["commit"], "from_min": intent["from_min"],
                     "created": datetime.fromtimestamp(self.clock(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "notes": list(notes)}

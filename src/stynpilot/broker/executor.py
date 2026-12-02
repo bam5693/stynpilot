@@ -3345,13 +3345,42 @@ class Executor:
         if tx is None or tx["state"] in ("started", "abandoned"):
             return False
         if self.clock_now() - tx["created"] > self.TX_LIFETIME:
-            tx["state"] = "abandoned"
-            self._tx_save(tx)
-            self._tx_copy_path(rid).unlink(missing_ok=True)
-            self.runs.finish(rid, "failed", {"ok": False, "approval_spent": True, "release_state": "abandoned_after_%s" % tx.get("last", "?"),
-                                             "resumable": False})
+            self._tx_abandon(tx)
             return False
         return True
+
+    def _tx_abandon(self, tx, why=None):
+        rid = tx["rid"]
+        tx["state"] = "abandoned"
+        if why:
+            tx["abandoned_because"] = why
+        self._tx_save(tx)
+        self._tx_copy_path(rid).unlink(missing_ok=True)
+        self.runs.finish(rid, "failed", {"ok": False, "approval_spent": True, "release_state": "abandoned_after_%s" % tx.get("last", "?"),
+                                         "resumable": False, **({"abandoned_because": why} if why else {})})
+
+    # Before "published" nothing of the release is public (a GitHub draft at most) and nothing was installed.
+    ABANDONABLE = ("authorized", "reserved", "pushed", "signed", "drafted", "uploaded")
+
+    def release_abandon(self, rid):
+        """Dev62: give up a stalled release NOW instead of waiting for the 24-hour expiry. It only stops: nothing is signed,
+        published, installed or undone, and the spent approval is not reused. Needs no approval (it can never make a change
+        happen); a published or started release cannot be abandoned (finish it with release_resume)."""
+        tx = self._tx_load(rid)
+        if tx is None or self.runs.status(rid)["state"] != "running":
+            raise ExecutionDenied("nothing_to_abandon")
+        if tx["state"] not in self.ABANDONABLE:
+            raise ExecutionDenied("release_already_public_cannot_abandon")
+        try:
+            with statelock.operation(self.dir):
+                tx = self._tx_load(rid)                          # again, under the lock
+                if tx is None or tx["state"] not in self.ABANDONABLE or self.runs.status(rid)["state"] != "running":
+                    raise ExecutionDenied("nothing_to_abandon")
+                self._tx_abandon(tx, "abandoned_on_request")
+        except statelock.Busy:
+            raise ExecutionDenied("a_backup_or_restore_is_running_try_again") from None
+        return {"ok": True, "request_id": rid, "abandoned_after": tx.get("last", "?"),
+                "note": "Nothing was published or installed by this release. A new release needs a new approval."}
 
     def release(self, payload, proof_token, challenge):
         """ONE approval. Order: validate everything that can be validated; check the owner's proof and that the challenge is fresh,

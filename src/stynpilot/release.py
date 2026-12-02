@@ -111,7 +111,16 @@ def tag_for_version(version):
     """The git tag a release is published under: v + the version with '~' written as '-'."""
     if type(version) is not str or _VERSION.fullmatch(version) is None:
         raise ReleaseError("invalid_version")
-    return "v" + version.replace("~", "-")
+    # Dev62: the tag and the asset name built from it must also be valid HERE, before any approval is spent (Dev61.1
+    # was approved as 0.1.0~dev61+hotfix1 and only failed when the manifest refused the '+').
+    tag = "v" + version.replace("~", "-")
+    if _TAG.fullmatch(tag) is None or _ASSET.fullmatch(asset_for_tag(tag)) is None:
+        raise ReleaseError("invalid_version_for_a_release_tag")
+    return tag
+
+
+def asset_for_tag(tag):
+    return "stynpilot-%s.deb" % tag
 
 
 # -- keys ------------------------------------------------------------------------------------------------------

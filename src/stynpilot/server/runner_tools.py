@@ -1211,6 +1211,17 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.release_resume(request_id)
         return run("commander_resume_stynpilot_release", device_id, work, write=True)
 
+    @server.tool(name="commander_abandon_stynpilot_release", title="Give up a stalled release", annotations=WORKS,
+                 description=("Dev62: stop a release whose approval was spent but which stalled before it became public, instead of "
+                              "waiting for the 24-hour expiry (which otherwise blocks other changes). Nothing is published, installed "
+                              "or undone; a new release needs a new approval. request_id is the request's id."))
+    def abandon_release(device_id: str, request_id: str) -> dict:
+        def work(owner):
+            if type(request_id) is not str or not re.fullmatch(r"[0-9a-f]{64}", request_id):
+                raise WorkspaceError("request_id_invalid")
+            return broker.release_abandon(request_id)
+        return run("commander_abandon_stynpilot_release", device_id, work, write=True)
+
     # -- passkeys (dev15): ask to add or remove one; the owner approves on his phone ---------------------------------
     def passkey_request(owner, device_id, *, action, label, kid):
         info = broker.passkey_list()

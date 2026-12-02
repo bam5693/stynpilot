@@ -346,7 +346,8 @@ class AuthorityTests(unittest.TestCase):
         self.assertEqual((record["state"], record["why"]), ("failed", "work_area_not_visible_to_root"))
 
     def test_unusable_requests_are_refused_up_front(self):
-        for commit, version in (("abc", VERSION), (COMMIT.upper(), VERSION), (COMMIT, "bad version")):
+        for commit, version in (("abc", VERSION), (COMMIT.upper(), VERSION), (COMMIT, "bad version"),
+                                (COMMIT, "0.1.0~dev61+hotfix1")):        # Dev62: '+' can never become a tag
             with self.assertRaises(AuthorityError):
                 self.auth.prepare_check(commit, version)
         bare = Authority(self.tmp / "bare", run=self.machine, http=self.http, build_prefix=["env"])
@@ -873,6 +874,27 @@ class OneApprovalTests(tu.UpgradeTests):
         self.assertEqual(self.http.assets(), {})
         self.assertEqual(self.launched, [])
         self.assertTrue(self.executor.release_resume(self.rid)["pending"])      # all clear: it finishes
+
+    def test_a_stalled_release_can_be_abandoned_now_instead_of_blocking_for_a_day(self):
+        self.interrupted()
+        result = self.executor.release_abandon(self.rid)
+        self.assertTrue(result["ok"])
+        record = self.executor.runs.status(self.rid)
+        self.assertEqual(record["state"], "failed")
+        self.assertEqual(record["result"]["abandoned_because"], "abandoned_on_request")
+        self.assertFalse(self.executor._tx_copy_path(self.rid).exists())
+        self.assertIn("nothing_to_abandon", self.expect_denied(self.executor.release_abandon, self.rid))
+        self.assertIn("nothing_to_resume", self.expect_denied(self.executor.release_resume, self.rid))
+        self.assertEqual(self.launched, [])
+        for bad in ("short", None, "../x", "0" * 64):
+            with self.assertRaises(ExecutionDenied):
+                self.executor.release_abandon(bad)
+
+    def test_a_published_release_cannot_be_abandoned(self):
+        payload, challenge, proof = self.go()
+        self.executor.release(payload, proof, challenge)
+        self.assertIn("release_already_public_cannot_abandon",
+                      self.expect_denied(self.executor.release_abandon, self.rid))
 
     def expect_denied(self, fn, *args):
         with self.assertRaises(ExecutionDenied) as caught:

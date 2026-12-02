@@ -274,6 +274,13 @@ class BrokerService:
                         message.get("commit"), message.get("version"), message.get("review_note", ""), push=message["push"])}
                 return {"ok": True, "result": self.executor.release_intent(message.get("commit"), message.get("version"),
                                                                            message.get("review_note", ""))}
+            if op == "release_abandon":
+                if not self._busy.acquire(blocking=False):
+                    return {"ok": False, "error": "busy"}
+                try:
+                    return {"ok": True, "result": self.executor.release_abandon(message.get("request_id"))}
+                finally:
+                    self._busy.release()
             if op == "release_resume":
                 if not self._busy.acquire(blocking=False):
                     return {"ok": False, "error": "busy"}
@@ -680,6 +687,9 @@ class BrokerClient:
 
     def release_resume(self, request_id):
         return self._ask({"op": "release_resume", "request_id": request_id}, 900)["result"]
+
+    def release_abandon(self, request_id):
+        return self._ask({"op": "release_abandon", "request_id": request_id}, 60)["result"]
 
     def release_prepare(self, commit, version, branch=None):
         message = {"op": "release_prepare", "commit": commit, "version": version}

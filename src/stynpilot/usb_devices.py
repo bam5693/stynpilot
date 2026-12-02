@@ -14,6 +14,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from . import usb_eject_safety
 from .hardware_inventory import _entries, _read, _text, usb as usb_devices
 
 UDISKSCTL = "/usr/bin/udisksctl"
@@ -82,10 +83,10 @@ def devices(sys_root="/sys", proc_root="/proc"):
         code = (item.get("class") or "").lower()
         listed.append({**item, "kind": CLASSES.get(code, "see interfaces" if code == "00" else code or None)})
     return {"devices": listed, "drives": drives(sys_root, proc_root),
-            "note": "usb.eject device=sdX safely removes an ejectable drive (refused while files on it are open)."}
+            "note": "usb.eject device=sdX requires additional stable USB identity, mount and UDisks proof; busy or ambiguous devices are refused."}
 
 
-def eject(device, *, sys_root="/sys", proc_root="/proc", run=None):
+def eject(device, *, sys_root="/sys", proc_root="/proc", run=None, prove=usb_eject_safety.prove):
     if type(device) is not str or not DISK.fullmatch(device):
         raise USBError("usb_device_invalid")
     match = [d for d in drives(sys_root, proc_root) if d["device"] == device]
@@ -97,6 +98,22 @@ def eject(device, *, sys_root="/sys", proc_root="/proc", run=None):
     if not os.access(UDISKSCTL, os.X_OK):
         raise USBError("usb_eject_tool_missing")
     runner = run or subprocess.run
+    unmounted = []
+
+    def verify():
+        try:
+            return prove(device, sys_root=sys_root, proc_root=proc_root)
+        except usb_eject_safety.UnsafeUSB as error:
+            raise USBError("usb_safety_evidence_unavailable", str(error) + "; already unmounted: " + ", ".join(unmounted)) from None
+
+    initial = verify()
+    remaining = dict(initial["mounted"])
+
+    def revalidate():
+        current = verify()
+        if current["identity"] != initial["identity"] or current["mounted"] != remaining:
+            raise USBError("usb_device_changed", "Already unmounted: " + ", ".join(unmounted))
+        return current
 
     def call(*argv):
         try:
@@ -104,17 +121,20 @@ def eject(device, *, sys_root="/sys", proc_root="/proc", run=None):
                           capture_output=True, timeout=60, check=False,
                           env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
         except (OSError, subprocess.SubprocessError):
-            raise USBError("usb_eject_failed") from None
+            raise USBError("usb_eject_failed", "Already unmounted: " + ", ".join(unmounted)) from None
         if done.returncode != 0:
             text = " ".join((done.stderr or b"").decode("utf-8", "replace").split())[-200:]
             busy = "busy" in text.lower() or "target is busy" in text.lower()
-            raise USBError("usb_device_busy" if busy else "usb_eject_failed", text or None)
+            raise USBError("usb_device_busy" if busy else "usb_eject_failed", (text or "") + "; already unmounted: " + ", ".join(unmounted))
 
-    unmounted = []
-    for item in [{"name": device, "mounted_at": drive.get("mounted_at", [])}] + drive["partitions"]:
-        if item.get("mounted_at"):
-            call("unmount", "-b", "/dev/" + item["name"])
-            unmounted.append(item["name"])
-    call("power-off", "-b", "/dev/" + device)
+    for name, points in initial["mounted"].items():
+        if points:
+            current = revalidate()
+            call("unmount", "-b", current["aliases"][name])
+            unmounted.append(name)
+            remaining[name] = ()
+            revalidate()
+    current = revalidate()
+    call("power-off", "-b", current["aliases"][device])
     return {"ok": True, "device": device, "unmounted": unmounted, "powered_off": True,
             "note": "Safe to unplug. Plug it back in to use it again."}

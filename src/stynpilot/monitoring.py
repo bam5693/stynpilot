@@ -12,10 +12,13 @@ runs the owner's VMs). It never restarts system services, never changes settings
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,7 +34,7 @@ RESOLVED_KEEP = 20
 EVENTS_KEEP = 30
 INTERVAL = 300.0
 _UNIT = re.compile(r"[A-Za-z0-9@_.:\\-]{1,120}\.(service|socket|mount|timer|target|path|swap|scope|slice|automount)\Z")
-_ALERT_ID = re.compile(r"[a-z0-9_.:@-]{1,160}\Z")
+_ALERT_ID = re.compile(r"[A-Za-z0-9_.:@\-\\]{1,160}\Z")
 CRITICAL_SYSTEM_UNITS = ("stynpilot-installer.service", "NetworkManager.service", "tailscaled.service")
 REBOOT_FLAG = "/var/run/reboot-required"
 APT_CHECK = "/usr/lib/update-notifier/apt-check"
@@ -87,10 +90,18 @@ def failed_units(run, user=False):
     return units[:MAX_FAILED_UNITS]
 
 
-def check_units(run):
+class CheckUnavailable(Exception):
+    """A check could not establish a result."""
+
+
+def check_units(run, user=None):
     found = []
-    for user, units in ((False, failed_units(run)), (True, failed_units(run, user=True))):
-        for unit in units or []:
+    groups = (False, True) if user is None else (user,)
+    for user in groups:
+        units = failed_units(run, user=user)
+        if units is None:
+            raise CheckUnavailable("service inventory unavailable")
+        for unit in units:
             critical = not user and unit in CRITICAL_SYSTEM_UNITS
             found.append(alert("unit.failed:%s%s" % ("user:" if user else "", unit), "critical" if critical else "warning",
                                "A %s service failed" % ("user" if user else "system"), "%s is in the failed state." % unit,
@@ -103,6 +114,8 @@ def check_units(run):
 def check_stynpilot(run):
     code, out, _ = run(["/usr/bin/systemctl", "is-active", "stynpilot-installer.service"])
     state = out.strip()[:32]
+    if code == 127 or not state:
+        raise CheckUnavailable("installer status unavailable")
     if state != "active":
         return [alert("stynpilot.installer", "critical", "StyNpilot's installer service is not running",
                       "stynpilot-installer.service is %s: approvals, installs and grants cannot run." % (state or "unknown"),
@@ -110,27 +123,40 @@ def check_stynpilot(run):
     return []
 
 
-def check_updates(run, reboot_flag=REBOOT_FLAG):
-    found = []
-    if os.path.exists(reboot_flag):
-        found.append(alert("system.reboot_required", "warning", "Restart needed",
-                           "Installed updates take effect after a restart.",
-                           "power.request-change mode=reboot (owner fingerprint) when nothing is running"))
-    if os.access(APT_CHECK, os.X_OK):
-        code, _, err = run([APT_CHECK], timeout=60)
-        match = re.fullmatch(r"\s*([0-9]{1,6});([0-9]{1,6})\s*", err or "")
-        if code == 0 and match and int(match.group(2)) > 0:
-            found.append(alert("updates.security", "warning", "Security updates waiting",
-                               "%s security update(s) of %s pending." % (match.group(2), match.group(1)),
-                               "commander_request_software_install / software.install-routine within a software grant"))
-    return found
+def check_reboot(reboot_flag=REBOOT_FLAG):
+    try:
+        os.stat(reboot_flag)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise CheckUnavailable("reboot status unavailable") from error
+    return [alert("system.reboot_required", "warning", "Restart needed",
+                  "Installed updates take effect after a restart.",
+                  "power.request-change mode=reboot (owner fingerprint) when nothing is running")]
 
+
+def check_security_updates(run):
+    if not os.access(APT_CHECK, os.X_OK):
+        raise CheckUnavailable("apt security check unavailable")
+    code, _, err = run([APT_CHECK], timeout=60)
+    match = re.fullmatch(r"\s*([0-9]{1,6});([0-9]{1,6})\s*", err or "")
+    if code != 0 or not match:
+        raise CheckUnavailable("apt security check failed")
+    if int(match.group(2)) > 0:
+        return [alert("updates.security", "warning", "Security updates waiting",
+                      "%s security update(s) of %s pending." % (match.group(2), match.group(1)),
+                      "commander_request_software_install / software.install-routine within a software grant")]
+    return []
+
+
+def check_updates(run, reboot_flag=REBOOT_FLAG):
+    return check_reboot(reboot_flag) + check_security_updates(run)
 
 def check_ssh(run):
-    code, out, _ = run(["/usr/bin/journalctl", "--no-pager", "-q", "-o", "cat", "--since", "-24h",
+    code, out, err = run(["/usr/bin/journalctl", "--no-pager", "-o", "cat", "--since", "-24h",
                         "_SYSTEMD_UNIT=ssh.service"], timeout=15)
-    if code != 0:
-        return []                                       # not readable by the owner: nothing to report
+    if code != 0 or err.strip():
+        raise CheckUnavailable("SSH journal unavailable or incomplete")
     failures = sum(1 for line in out.splitlines() if "Failed password" in line or "Invalid user" in line)
     if failures >= SSH_FAILURES_WARN:
         return [alert("security.ssh_failures", "warning", "Many failed SSH logins",
@@ -166,17 +192,32 @@ class AlertLog:
         data.setdefault("boot_id", None)
         data.setdefault("checked", None)
         data.setdefault("expect", {})
+        data.setdefault("checks", {})
         return data
+
+    @contextlib.contextmanager
+    def locked(self):
+        self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(self.folder / ".monitor.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
     def save(self, data):
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = self.path.with_name(".alerts.%d.tmp" % os.getpid())
-        tmp.write_text(json.dumps(data, sort_keys=True))
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
+        fd, tmp = tempfile.mkstemp(prefix=".alerts.", suffix=".tmp", dir=self.folder)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                json.dump(data, handle, sort_keys=True)
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
     @staticmethod
-    def merge(data, found, now):
+    def merge(data, found, now, unavailable=()):
         """New alerts get first_seen; ones no longer found move to resolved. Returns the ids that are new."""
         active, new = data["active"], []
         current = {}
@@ -188,7 +229,13 @@ class AlertLog:
             if old is None:
                 new.append(item["id"])
         for alert_id, old in active.items():
-            if alert_id not in current:
+            if alert_id not in current and any(
+                (alert_id.startswith("unit.failed:") and not alert_id.startswith("unit.failed:user:"))
+                if prefix == "unit.failed:system:" else alert_id.startswith(prefix)
+                for prefix in unavailable
+            ):
+                current[alert_id] = old
+            elif alert_id not in current:
                 data["resolved"] = ([{**old, "resolved": now}] + data["resolved"])[:RESOLVED_KEEP]
         data["active"] = current
         data["checked"] = now
@@ -216,24 +263,48 @@ class Monitor:
         vms.ensure_session(self.uid)
 
     def checks(self):
-        found = []
-        for check in (lambda: check_health(self.snapshot()), lambda: check_units(self.run),
-                      lambda: check_stynpilot(self.run), lambda: check_updates(self.run, self.reboot_flag),
-                      lambda: check_ssh(self.run)):
+        found, unavailable, coverage = [], [], {}
+        try:
+            snapshot = self.snapshot()
+        except Exception:
+            snapshot = {}
+        def observe(name, prefix, check):
             try:
                 found.extend(check())
-            except Exception:                           # noqa: BLE001 - one broken check must not hide the rest
-                continue
-        return found
+                coverage[name] = "ok"
+            except Exception:
+                unavailable.append(prefix)
+                coverage[name] = "unavailable"
+        def metric(key):
+            value = snapshot.get(key)
+            if value is None:
+                raise CheckUnavailable("metric missing")
+            return check_health({key: value})
+        for name, key, prefix in (("disk", "disk_used_percent", "disk."),
+                                  ("memory", "memory_used_percent", "memory."),
+                                  ("temperature", "cpu_temperature_c", "temperature.")):
+            observe(name, prefix, lambda key=key: metric(key))
+        observe("system_units", "unit.failed:system:", lambda: check_units(self.run, user=False))
+        observe("user_units", "unit.failed:user:", lambda: check_units(self.run, user=True))
+        observe("installer", "stynpilot.installer", lambda: check_stynpilot(self.run))
+        observe("reboot", "system.reboot_required", lambda: check_reboot(self.reboot_flag))
+        observe("updates", "updates.security", lambda: check_security_updates(self.run))
+        observe("ssh", "security.ssh_failures", lambda: check_ssh(self.run))
+        return found, unavailable, coverage
 
     def expect(self, name, value=True):
         """Remember that the owner uses something StyNpilot should bring back after a restart (e.g. VMs)."""
-        data = self.log.load()
-        if bool(data["expect"].get(name)) != bool(value):
-            data["expect"][name] = bool(value)
-            self.log.save(data)
+        with self.log.locked():
+            data = self.log.load()
+            if bool(data["expect"].get(name)) != bool(value):
+                data["expect"][name] = bool(value)
+                self.log.save(data)
 
     def tick(self):
+        with self.log.locked():
+            return self._tick()
+
+    def _tick(self):
         now = self.clock()
         data = self.log.load()
         current_boot = boot_id(self.proc)
@@ -250,12 +321,16 @@ class Monitor:
             except Exception as error:                  # noqa: BLE001 - reported as an alert, never raised
                 code = getattr(error, "code", type(error).__name__)
                 data.setdefault("recovery_errors", {})["vm_session"] = str(code)[:80]
-        found = self.checks()
+        found, unavailable, coverage = self.checks()
+        for name, status in coverage.items():
+            old = data['checks'].get(name, {})
+            data['checks'][name] = {'status': status, 'checked_at': now,
+                                    'last_success': now if status == 'ok' else old.get('last_success')}
         if data.get("recovery_errors", {}).get("vm_session"):
             found.append(alert("recovery.vm_session", "warning", "VM service could not be restarted",
                                "Automatic recovery failed: %s." % data["recovery_errors"]["vm_session"], "vm.list"))
             data["recovery_errors"].pop("vm_session", None)
-        new = AlertLog.merge(data, found, now)
+        new = AlertLog.merge(data, found, now, unavailable)
         self.log.save(data)
         return {"new": new, "active": len(data["active"]), "restarted": restarted}
 
@@ -263,7 +338,7 @@ class Monitor:
         data = self.log.load()
         order = {level: i for i, level in enumerate(reversed(LEVELS))}
         active = sorted(data["active"].values(), key=lambda a: (order.get(a.get("level"), 9), a.get("first_seen") or 0))
-        return {"checked_at": data["checked"], "active": active, "resolved": data["resolved"][:10],
+        return {"checked_at": data["checked"], "checks": data["checks"], "active": active, "resolved": data["resolved"][:10],
                 "events": data["events"][:10], "counts": {level: sum(1 for a in active if a.get("level") == level)
                                                           for level in LEVELS},
                 "note": "Checked every %d minutes by StyNpilot; monitor.check runs a pass now." % int(INTERVAL // 60)}

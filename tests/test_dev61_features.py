@@ -152,24 +152,37 @@ class USBTests(unittest.TestCase):
 
     def test_eject_unmounts_then_powers_off_through_udisks(self):
         calls = []
+        mounts = {"sdb": (), "sdb1": ("/media/owner/STICK",)}
+
+        def proof(*args, **kwargs):
+            return {"identity": ("usb", 42), "mounted": dict(mounts),
+                    "aliases": {"sdb": "/dev/disk/by-id/usb-stick",
+                                "sdb1": "/dev/disk/by-id/usb-stick-part1"}}
 
         def run(argv, **kw):
-            calls.append(argv[1:3] + [argv[3]] if len(argv) > 3 else argv)
+            calls.append(argv[1:4])
+            if argv[1] == "unmount":
+                mounts["sdb1"] = ()
             return SimpleNamespace(returncode=0, stderr=b"")
         with patch.object(usb_devices.os, "access", return_value=True):
-            result = usb_devices.eject("sdb", sys_root=self.sys, proc_root=self.proc, run=run)
+            result = usb_devices.eject("sdb", sys_root=self.sys, proc_root=self.proc, run=run, prove=proof)
         self.assertEqual(result["unmounted"], ["sdb1"])
-        self.assertEqual(calls, [["unmount", "-b", "/dev/sdb1"], ["power-off", "-b", "/dev/sdb"]])
+        self.assertEqual(calls, [["unmount", "-b", "/dev/disk/by-id/usb-stick-part1"],
+                                 ["power-off", "-b", "/dev/disk/by-id/usb-stick"]])
         for device, code in (("sda", "usb_device_not_ejectable"), ("sdz", "usb_device_not_found"),
                              ("../x", "usb_device_invalid")):
             with self.subTest(device=device), self.assertRaisesRegex(usb_devices.USBError, code):
-                usb_devices.eject(device, sys_root=self.sys, proc_root=self.proc, run=run)
+                usb_devices.eject(device, sys_root=self.sys, proc_root=self.proc, run=run, prove=proof)
 
     def test_a_busy_drive_is_reported_not_forced(self):
         run = lambda argv, **kw: SimpleNamespace(returncode=1, stderr=b"Error unmounting: target is busy")
+        def proof(*args, **kwargs):
+            return {"identity": ("usb", 42), "mounted": {"sdb1": ("/media/owner/STICK",)},
+                    "aliases": {"sdb": "/dev/disk/by-id/usb-stick",
+                                "sdb1": "/dev/disk/by-id/usb-stick-part1"}}
         with patch.object(usb_devices.os, "access", return_value=True), \
                 self.assertRaisesRegex(usb_devices.USBError, "usb_device_busy"):
-            usb_devices.eject("sdb", sys_root=self.sys, proc_root=self.proc, run=run)
+            usb_devices.eject("sdb", sys_root=self.sys, proc_root=self.proc, run=run, prove=proof)
 
 
 class SteamTests(unittest.TestCase):

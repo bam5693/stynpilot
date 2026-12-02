@@ -39,13 +39,13 @@ class _SDKTokenVerifier:
     async def verify_token(self, token):
         try:
             who = self.router.tokens.authorize("Bearer " + token, required_scope=READ_SCOPE)
-        except (TokenDenied, ValueError):
-            record_auth("rejected")
+        except (TokenDenied, ValueError) as error:
+            record_auth("rejected", reason=getattr(error, "reason", "invalid"))
             return None
         except Exception:
             record_auth("error")
             raise
-        record_auth("accepted", who.scopes)
+        record_auth("accepted", who.scopes, lifetime=(getattr(who, "issued_at", None), getattr(who, "expires_at", None)))
         # Keep the AI client and the owner apart: client_id is the OAuth client (ChatGPT, Claude...),
         # subject is the owner account. Never collapse them into one caller identity.
         return AccessToken(token=token, client_id=getattr(who, "client", None) or UNIDENTIFIED_CLIENT,

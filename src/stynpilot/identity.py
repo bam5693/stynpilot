@@ -21,7 +21,18 @@ _ACCOUNT = re.compile(r"acct_[a-f0-9]{40}\Z")
 
 
 class TokenDenied(ValueError):
-    """A bearer token was refused. Never put a token or claim in this error."""
+    """A bearer token was refused. Never put a token or claim in this error.
+
+    ``reason`` (Dev62) is a fixed category for diagnostics only (e.g. ``expired``, ``unknown_key``); the caller still
+    sees the same plain refusal."""
+
+    REASONS = frozenset({"malformed", "unknown_key", "expired", "not_yet_valid", "bad_issuer", "bad_audience",
+                         "bad_signature", "missing_claim", "bad_subject", "scope_missing", "client_invalid",
+                         "revoked", "revocation_unreadable", "keys_stale", "invalid"})
+
+    def __init__(self, message="Access denied", reason="invalid"):
+        super().__init__(message)
+        self.reason = reason if reason in self.REASONS else "invalid"
 
 
 class RevocationError(RuntimeError):

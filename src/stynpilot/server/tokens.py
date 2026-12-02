@@ -42,6 +42,8 @@ class Authorization:
     issuer: str
     audience: str
     client: str | None = None
+    expires_at: int | None = None        # Dev62: for diagnostics (token lifetime), never logged with an identity
+    issued_at: int | None = None
 
 
 def _load_keys(jwks):
@@ -84,45 +86,54 @@ class TokenVerifier:
         self.revocations = revocations if revocations is not None else MemoryRevocations()
         self.keys = _load_keys(jwks)
 
+    # Dev62: which check refused a token, for credential-free diagnostics (the caller always sees "Access denied").
+    _JWT_REASONS = ((jwt.ExpiredSignatureError, "expired"), (jwt.ImmatureSignatureError, "not_yet_valid"),
+                    (jwt.InvalidIssuerError, "bad_issuer"), (jwt.InvalidAudienceError, "bad_audience"),
+                    (jwt.InvalidSignatureError, "bad_signature"), (jwt.MissingRequiredClaimError, "missing_claim"),
+                    (jwt.DecodeError, "malformed"))
+
     def authorize(self, authorization_header, *, required_scope):
         if (not isinstance(authorization_header, str) or not authorization_header.startswith("Bearer ")
                 or len(authorization_header) > MAX_BEARER or authorization_header.count(" ") != 1):
-            raise TokenDenied("Access denied")
+            raise TokenDenied("Access denied", "malformed")
         token = authorization_header[7:]
         if len(token) < 20 or type(required_scope) is not str or required_scope not in self.allowed_scopes:
-            raise TokenDenied("Access denied")
+            raise TokenDenied("Access denied", "malformed")
         try:
             header = jwt.get_unverified_header(token)
             if (header.get("alg") != "RS256" or "jku" in header or "x5u" in header
                     or not isinstance(header.get("kid"), str)):
-                raise TokenDenied("Access denied")
+                raise TokenDenied("Access denied", "malformed")
             key = self.keys.get(header["kid"])
             if key is None:
-                raise TokenDenied("Access denied")
+                raise TokenDenied("Access denied", "unknown_key")
             claims = jwt.decode(token, key=key, algorithms=["RS256"], issuer=self.issuer,
                                 audience=self.audience, leeway=self.leeway,
                                 options={"require": ["iss", "aud", "exp", "iat", "sub"]})
+        except TokenDenied:
+            raise
         except (jwt.PyJWTError, KeyError, TypeError, ValueError) as error:
-            raise TokenDenied("Access denied") from error
+            reason = next((name for kind, name in self._JWT_REASONS if isinstance(error, kind)), "invalid")
+            raise TokenDenied("Access denied", reason) from error
         subject, scope_text = claims.get("sub"), claims.get("scope")
         if (not isinstance(subject, str) or not 1 <= len(subject) <= MAX_SUBJECT
                 or not isinstance(scope_text, str) or len(scope_text) > 1024):
-            raise TokenDenied("Access denied")
+            raise TokenDenied("Access denied", "bad_subject")
         scopes = frozenset(scope_text.split())
         if required_scope not in scopes:
-            raise TokenDenied("Access denied")
+            raise TokenDenied("Access denied", "scope_missing")
         client = claims.get("azp", claims.get("client_id"))
         if client is not None and (not isinstance(client, str) or not _CLIENT.fullmatch(client)):
-            raise TokenDenied("Access denied")
+            raise TokenDenied("Access denied", "client_invalid")
         try:
             account = account_id(verified_issuer=self.issuer, verified_subject=subject)
             cutoff = self.revocations.revoked_before(self.issuer, account)
         except Exception as error:      # an unreadable store must never restore access
-            raise TokenDenied("Access denied") from error
+            raise TokenDenied("Access denied", "revocation_unreadable") from error
         if cutoff is not None and int(claims["iat"]) <= cutoff:
-            raise TokenDenied("Access denied")
+            raise TokenDenied("Access denied", "revoked")
         return Authorization(account=account, scopes=scopes, issuer=self.issuer, audience=self.audience,
-                             client=client)
+                             client=client, expires_at=int(claims["exp"]), issued_at=int(claims["iat"]))
 
 
 class RotatingTokenVerifier:
@@ -175,6 +186,6 @@ class RotatingTokenVerifier:
                 self._try_refresh(now)
                 now = self._clock()
             if now - self._last_success > self._max_stale:
-                raise TokenDenied("Access denied")
+                raise TokenDenied("Access denied", "keys_stale")
             verifier = self._verifier
         return verifier.authorize(authorization_header, required_scope=required_scope)

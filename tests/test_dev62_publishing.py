@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import time
 from unittest.mock import Mock, patch
 
 from stynpilot import repo_git
@@ -15,6 +16,7 @@ GH = "github_pat_" + "A" * 40
 GL = "glpat-" + "b" * 20
 FJ = "a" * 40
 C1, C2 = "1" * 40, "2" * 40
+ZERO = "0" * 40
 PRIVATE = "shop-dev-" + "c" * 32
 
 
@@ -40,7 +42,7 @@ class UnitTests(unittest.TestCase):
 
     def body(self, **change):
         body = {"client": "claude", "project": "shop", "destination": "github", "provider": "github",
-                "url": "https://github.com/bam5693/shop.git", "routine": True}
+                "url": "https://github.com/bam5693/shop.git", "routine": True, "days": 90}
         body.update(change)
         return body
 
@@ -49,9 +51,11 @@ class UnitTests(unittest.TestCase):
         path = self.state / publishing.FOLDER / "shop--github.json"
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         listed = publishing.listing(self.state)
+        expires = listed[0].pop("expires_at")
+        self.assertAlmostEqual(expires, time.time() + 90 * 86400, delta=60)
         self.assertEqual(listed, [{"project": "shop", "destination": "github", "provider": "github",
                                    "url": "https://github.com/bam5693/shop.git", "generation": generation,
-                                   "routine": True}])
+                                   "routine": True, "expired": False}])
         self.assertNotIn(GH, str(listed))
         with self.assertRaisesRegex(publishing.PublishRefused, "does_not_match_provider"):
             publishing.save(self.state, self.body(destination="other"), GL)
@@ -82,13 +86,41 @@ class UnitTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(publishing.PublishRefused, code):
                 publishing.check_publish(self.request(**change), self.state)
 
-    def test_routine_is_only_work_and_test_branches_of_a_routine_destination(self):
-        data = {"routine": True}
-        self.assertTrue(publishing.routine_allowed(data, "work/claude-cart"))
-        self.assertTrue(publishing.routine_allowed(data, "test/ci/run-1"))
+    def test_routine_is_only_new_or_own_work_and_test_branches_of_a_routine_destination(self):
+        data = {"routine": True, "project": "shop", "destination": "github"}
+        allowed = lambda branch, client="claude", expected=ZERO, d=data: publishing.routine_allowed(
+            d, branch, client, expected, self.state)
+        self.assertTrue(allowed("work/claude-cart"))
+        self.assertTrue(allowed("test/ci/run-1"))
         for branch in ("main", "release/1.0", "work/../main", "work/", "WORK/x"):
-            self.assertFalse(publishing.routine_allowed(data, branch), branch)
-        self.assertFalse(publishing.routine_allowed({"routine": False}, "work/claude-cart"))
+            self.assertFalse(allowed(branch), branch)
+        self.assertFalse(allowed("work/claude-cart", d=dict(data, routine=False)))
+        # an existing remote branch nobody created here (default/protected, whatever its name) needs the owner
+        self.assertFalse(allowed("work/main", expected=C1))
+        publishing.claim_branch(self.state, "shop", "github", "work/claude-cart", "claude")
+        self.assertTrue(allowed("work/claude-cart", expected=C1))               # its own branch: keeps pushing
+        self.assertFalse(allowed("work/claude-cart", client="chatgpt", expected=C1))   # another assistant's branch
+        self.assertFalse(allowed("work/claude-cart", client="chatgpt"))         # even when it "looks" new
+        publishing.claim_branch(self.state, "shop", "github", "work/claude-cart", "chatgpt")   # never re-owned
+        self.assertTrue(allowed("work/claude-cart", expected=C1))
+
+    def test_a_registration_expires_and_a_new_repository_forgets_branch_owners(self):
+        publishing.save(self.state, self.body(days=1), GH)
+        publishing.claim_branch(self.state, "shop", "github", "work/claude-cart", "claude")
+        data = publishing.record(self.state, "shop", "github")
+        self.assertFalse(publishing.expired(data))
+        self.assertTrue(publishing.expired(data, now=time.time() + 86401))
+        with patch("time.time", return_value=time.time() + 86401):
+            with self.assertRaisesRegex(publishing.PublishRefused, "expired_register_again"):
+                publishing.check_publish(self.request(), self.state)
+        for days in (0, 366, "90", True):
+            with self.subTest(days=days), self.assertRaisesRegex(publishing.PublishRefused, "days_invalid"):
+                publishing.check_destination({"action": publishing.DESTINATION, "name": "shop.github",
+                                              **self.body(days=days)})
+        publishing.save(self.state, self.body(), GH)                            # same repository: owners kept
+        self.assertEqual(publishing.branch_owners(self.state, "shop", "github"), {"work/claude-cart": "claude"})
+        publishing.save(self.state, self.body(url="https://github.com/bam5693/other.git"), GH)
+        self.assertEqual(publishing.branch_owners(self.state, "shop", "github"), {})
 
     def test_the_sandbox_refuses_a_token_or_url_that_does_not_fit_the_provider(self):
         from stynpilot import repo_push
@@ -131,7 +163,7 @@ class ExecutorFlowTests(unittest.TestCase):
     def destination(self, routine=True):
         return {"kind": "runner", "action": publishing.DESTINATION, "name": "shop.github", "owner": "owner",
                 "device": DEVICE, "client": "claude", "project": "shop", "destination": "github",
-                "provider": "github", "url": "https://github.com/bam5693/shop.git", "routine": routine,
+                "provider": "github", "url": "https://github.com/bam5693/shop.git", "routine": routine, "days": 30,
                 "expires_at": self.expires()}
 
     def register(self, routine=True):
@@ -185,6 +217,13 @@ class ExecutorFlowTests(unittest.TestCase):
         done = self.routine(self.publication("work/claude-cart"))
         self.assertTrue(done["ok"] and done["result"]["ok"], done)
         self.assertEqual(self.pushed[0][2], "work/claude-cart")
+        # the new branch is now Claude's: Claude keeps pushing it, ChatGPT needs the owner for it
+        self.assertEqual(publishing.branch_owners(self.state, "shop", "github"), {"work/claude-cart": "claude"})
+        again = dict(self.publication("work/claude-cart"), expected=C2)
+        self.assertTrue(self.routine(again)["result"]["ok"])
+        self.jobs.workspace_allowed.side_effect = lambda path, client: True
+        theirs = dict(self.publication("work/claude-cart", client="chatgpt"), expected=C2)
+        self.assertIn("needs_owner_approval", str(self.routine(theirs)))
 
     def test_routine_refuses_main_a_non_routine_destination_and_other_assistants_workspaces(self):
         self.register()
@@ -235,6 +274,8 @@ class ServerTests(unittest.TestCase):
                                           "routine": self.routine}]}
             if call == "project_publish_routine":
                 self.broker.calls.append((call, dict(args or {})))
+                if args["request"]["branch"] == "work/someone-elses":
+                    raise fixtures.Refused("project_publish_needs_owner_approval")
                 return {"ok": True, "branch": args["request"]["branch"]}
             return original(call, args)
         self.broker.runner = runner
@@ -261,6 +302,12 @@ class ServerTests(unittest.TestCase):
         self.routine = False
         self.assertEqual(self.store.payload(self.push("work/claude-cart")["result"]["request_id"])["action"],
                          "project_publish")
+
+    def test_a_branch_the_installer_does_not_count_as_yours_becomes_a_fingerprint_request(self):
+        asked = self.push("work/someone-elses")
+        self.assertTrue(asked["ok"], asked)
+        payload = self.store.payload(asked["result"]["request_id"])
+        self.assertEqual((payload["action"], payload["branch"]), ("project_publish", "work/someone-elses"))
 
     def test_built_in_projects_and_bad_urls_are_refused(self):
         self.assertIn("own_release_flow", str(self.invoke("publish.push", {

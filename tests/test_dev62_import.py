@@ -14,11 +14,17 @@ C1 = "1" * 40
 
 
 class ImportBranchTests(unittest.TestCase):
-    def test_remote_branches_land_on_a_work_branch(self):
-        self.assertEqual(publishing.import_branch("github", "main"), "work/import-github-main")
-        self.assertEqual(publishing.import_branch("gl", "release/1.2"), "work/import-gl-release-1-2")
-        long = publishing.import_branch("github", "release/" + "x" * 200)
-        self.assertRegex(long, r"^work/[a-z0-9][a-z0-9_-]{0,63}$")
+    def test_remote_branches_land_on_a_readable_work_branch_that_never_collides(self):
+        self.assertRegex(publishing.import_branch("github", "main"), r"^work/import-github-main-[0-9a-f]{8}$")
+        self.assertRegex(publishing.import_branch("gl", "release/1.2"), r"^work/import-gl-release-1-2-[0-9a-f]{8}$")
+        pairs = [("github", "work/foo-bar"), ("github", "work/foo/bar"), ("github", "Main"), ("github", "main"),
+                 ("git", "hub-main"), ("github", "release/" + "x" * 200), ("github", "release/" + "x" * 201)]
+        names = [publishing.import_branch(d, b) for d, b in pairs]
+        self.assertEqual(len(set(names)), len(names), names)
+        for name in names:
+            self.assertRegex(name, r"^work/[a-z0-9][a-z0-9_-]{0,63}$")
+            repo_git.validate_push(name, "1" * 40, "0" * 40)                 # what the import job accepts
+        self.assertEqual(publishing.import_branch("github", "main"), publishing.import_branch("github", "main"))
 
 
 class FetchFlowTests(unittest.TestCase):
@@ -49,7 +55,7 @@ class FetchFlowTests(unittest.TestCase):
         self.addCleanup(p.stop)
         publishing.save(self.state, {"project": "shop", "destination": "github", "provider": "github",
                                      "url": "https://github.com/bam5693/shop.git", "routine": True,
-                                     "client": "claude"}, GH)
+                                     "client": "claude", "days": 90}, GH)
 
     def fetch(self, client="claude", **extra):
         args = {"client": client, "project": "shop", "destination": "github", "branch": "main",
@@ -59,12 +65,19 @@ class FetchFlowTests(unittest.TestCase):
     def test_a_member_imports_main_into_its_own_checkout_without_a_fingerprint(self):
         done = self.fetch()
         self.assertTrue(done["ok"], done)
-        self.assertEqual(done["result"]["branch"], "work/import-github-main")
+        self.assertEqual(done["result"]["branch"], publishing.import_branch("github", "main"))
         self.assertEqual(done["result"]["remote_commit"], C1)
         self.assertEqual(self.fetched, [("https://github.com/bam5693/shop.git", "main")])
         target, bundle, commit, branch, expected = self.jobs.import_bundle.call_args[0]
         self.assertEqual(os.path.basename(target), project_workspaces.private_name("shop", "claude"))
-        self.assertEqual((bundle, commit, branch, expected), (b"bundle", C1, "work/import-github-main", "0" * 40))
+        self.assertEqual((bundle, commit, branch, expected),
+                         (b"bundle", C1, publishing.import_branch("github", "main"), "0" * 40))
+
+    def test_an_expired_registration_is_refused(self):
+        import time
+        with patch("time.time", return_value=time.time() + 91 * 86400):
+            self.assertIn("expired_register_again", str(self.fetch()))
+        self.assertEqual(self.fetched, [])
 
     def test_other_assistants_unknown_destinations_and_bad_branches_are_refused(self):
         self.assertIn("workspace_not_authorized", str(self.fetch(client="chatgpt")))

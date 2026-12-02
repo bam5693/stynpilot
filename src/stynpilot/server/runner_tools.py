@@ -2165,7 +2165,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run(tool, device_id, work, write=True)
 
-    def request_publish_destination(device_id, project, destination, provider, url, routine=False):
+    def request_publish_destination(device_id, project, destination, provider, url, routine=False, days=90):
         """YELLOW: the owner approves with a fingerprint and pastes a token for THIS repository on the phone."""
         from ..broker import publishing
         try:
@@ -2178,7 +2178,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return _publish_request(device_id, "publish.request-destination", publishing.DESTINATION,
                                 "%s.%s" % (project, destination),
                                 {"project": project, "destination": destination, "provider": provider, "url": url,
-                                 "routine": routine}, "publish-%s-%s" % (project, destination))
+                                 "routine": routine, "days": days}, "publish-%s-%s" % (project, destination))
 
     def remove_publish_destination(device_id, project, destination):
         from ..broker import publishing
@@ -2209,15 +2209,21 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         if not found.get("ok"):
             return found
         data = found["result"]
+        if data.get("expired"):
+            return {"ok": False, "error": "publish_destination_expired_register_again"}
         body = {"project": project, "workspace": workspace, "destination": destination, "url": data["url"],
                 "branch": branch, "commit": commit, "expected": expected, "generation": data["generation"]}
-        if publishing.routine_allowed(data, branch):
+        if data.get("routine") and type(branch) is str and publishing.ROUTINE_BRANCH.fullmatch(branch):
+            # The installer decides whether this branch is the caller's (it records who created which branch); a
+            # branch that is not becomes the usual one-fingerprint request below.
             def routine(_):
                 request = {"kind": "runner", "action": publishing.PUBLISH, "name": "%s.%s" % (project, destination),
                            "client": ctx.client, **body}
                 return {"routine": True, **broker.runner("project_publish_routine",
                                                          {"client": ctx.client, "request": request})}
-            return run("publish.push", device_id, routine, write=True)
+            done = run("publish.push", device_id, routine, write=True)
+            if done.get("ok") or "project_publish_needs_owner_approval" not in str(done.get("error", "")):
+                return done
         return _publish_request(device_id, "publish.push", publishing.PUBLISH, "%s.%s" % (project, destination),
                                 body, "publish-%s-%s" % (project, branch.replace("/", "-")[:40]))
 

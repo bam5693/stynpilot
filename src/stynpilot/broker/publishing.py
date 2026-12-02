@@ -9,8 +9,14 @@ Two owner decisions, both on the phone:
   to one branch, non-force, with the remote's old value pinned (compare-and-swap).
 
 Routine publishing (GREEN): when the owner registered the destination with ``routine=true``, an authorized assistant
-may push to its own ``work/...`` or ``test/...`` branches without a fingerprint. Default branches, release branches and
-anything else always need the fingerprint. Never force, never delete, never tags.
+may push to its own ``work/...`` or ``test/...`` branches without a fingerprint. "Its own" (Dev62 review): a branch it
+creates through StyNpilot is recorded as its branch; it may then keep pushing it. A branch another assistant created,
+or any branch that already existed on the remote without being created here (a default or protected branch included,
+whatever its name), needs the fingerprint. Never force, never delete, never tags.
+
+Registrations expire (``days``, 1-365, chosen at registration and shown to the owner); an expired destination is
+refused for publishing and importing until it is registered again. That is StyNpilot's own authorization; the
+provider's token may expire earlier, which shows up as a failed push.
 
 StyNpilot and DeckPlay HQ keep their own stricter release / publication flows and are not published here.
 """
@@ -45,7 +51,9 @@ _HOST = re.compile(r"(?=.{1,253}(?::|\Z))[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 ROUTINE_BRANCH = re.compile(r"(?:work|test)/[a-z0-9][a-z0-9._-]{0,47}(?:/[a-z0-9][a-z0-9._-]{0,47}){0,2}\Z")
 BUILT_IN = project_workspaces.PROJECTS            # stynpilot, deckplay-hq: their own flows
-DEST_KEYS = frozenset({"client", "project", "destination", "provider", "url", "routine"})
+DEST_KEYS = frozenset({"client", "project", "destination", "provider", "url", "routine", "days"})
+BRANCHES = "publish-branches"
+MAX_DAYS = 365
 REMOVE_KEYS = frozenset({"client", "project", "destination"})
 PUBLISH_KEYS = frozenset({"client", "project", "workspace", "destination", "url", "branch", "commit", "expected",
                           "generation"})
@@ -103,6 +111,8 @@ def check_destination(payload):
     if keys is DEST_KEYS and (type(body["routine"]) is not bool
                               or check_url(body["provider"], body["url"]) != body["url"]):
         raise PublishRefused("publish_destination_url_invalid")
+    if keys is DEST_KEYS and (type(body["days"]) is not int or not 1 <= body["days"] <= MAX_DAYS):
+        raise PublishRefused("publish_destination_days_invalid")
     return body
 
 
@@ -123,7 +133,8 @@ def record(state, project, destination):
     except (OSError, vault.VaultError, ValueError):
         return None
     if (type(data) is not dict or set(data) != {"project", "destination", "provider", "url", "token", "generation",
-                                                "routine", "registered_by"}
+                                                "routine", "registered_by", "expires_at"}
+            or type(data["expires_at"]) is not int
             or data["project"] != project or data["destination"] != destination
             or data["provider"] not in PROVIDERS or type(data["token"]) is not str
             or not re.fullmatch(PROVIDERS[data["provider"]][1], data["token"])):
@@ -136,9 +147,24 @@ def record(state, project, destination):
     return data
 
 
+def expired(data, now=None):
+    import time
+    return (time.time() if now is None else now) >= data["expires_at"]
+
+
+def require_current(data):
+    """A registered, unexpired destination, or the reason it cannot be used."""
+    if data is None:
+        raise PublishRefused("publish_destination_not_registered")
+    if expired(data):
+        raise PublishRefused("publish_destination_expired_register_again")
+    return data
+
+
 def public(data):
     """What an assistant may see: never the token."""
-    return {k: data[k] for k in ("project", "destination", "provider", "url", "generation", "routine")}
+    return dict({k: data[k] for k in ("project", "destination", "provider", "url", "generation", "routine",
+                                      "expires_at")}, expired=expired(data))
 
 
 def listing(state, project=None):
@@ -158,6 +184,7 @@ def listing(state, project=None):
 
 
 def remove(state, body):
+    _forget_branches(state, body["project"], body["destination"])
     try:
         (_folder(state) / _file(body["project"], body["destination"])).unlink()
         return True
@@ -165,15 +192,50 @@ def remove(state, body):
         return False
 
 
+# -- which assistant created which routine branch (per destination) ---------------------------------------------------
+def _branches_path(state, project, destination):
+    return Path(state) / BRANCHES / _file(project, destination)
+
+
+def branch_owners(state, project, destination):
+    try:
+        data = json.loads(vault._read_private(_branches_path(state, project, destination), 262144))
+    except (OSError, vault.VaultError, ValueError):
+        return {}
+    return data if type(data) is dict and all(type(k) is str and type(v) is str for k, v in data.items()) else {}
+
+
+def claim_branch(state, project, destination, branch, client):
+    """Record ``client`` as the creator of ``branch`` (first push through StyNpilot). Never changes an existing owner."""
+    owners = branch_owners(state, project, destination)
+    if branch in owners or not ROUTINE_BRANCH.fullmatch(branch) or len(owners) >= 2000:
+        return
+    owners[branch] = client
+    folder = Path(state) / BRANCHES
+    folder.mkdir(mode=0o700, exist_ok=True)
+    vault._write_atomic(folder, _file(project, destination), json.dumps(owners, sort_keys=True).encode(), mode=0o600)
+
+
+def _forget_branches(state, project, destination):
+    try:
+        _branches_path(state, project, destination).unlink()
+    except FileNotFoundError:
+        pass
+
+
 def save(state, body, token):
     """Owner-approved registration (installer, after the fingerprint). Returns the new generation."""
     if type(token) is not str or not re.fullmatch(PROVIDERS[body["provider"]][1], token):
         raise PublishRefused("publish_token_does_not_match_provider")
+    import time
     folder = _folder(state)
     folder.mkdir(mode=0o700, exist_ok=True)
+    previous = record(state, body["project"], body["destination"])
+    if previous is None or previous["url"] != body["url"]:
+        _forget_branches(state, body["project"], body["destination"])   # another repository: no inherited owners
     data = {"project": body["project"], "destination": body["destination"], "provider": body["provider"],
             "url": body["url"], "token": token, "generation": secrets.token_hex(32), "routine": body["routine"],
-            "registered_by": body["client"]}
+            "registered_by": body["client"], "expires_at": int(time.time()) + body["days"] * 86400}
     vault._write_atomic(folder, _file(body["project"], body["destination"]),
                         json.dumps(data, sort_keys=True).encode(), mode=0o600)
     return data["generation"]
@@ -192,23 +254,33 @@ def check_publish(payload, state):
         repo_git.validate_publish(body["branch"], body["commit"], body["expected"])
     except repo_git.WorkspaceError as error:
         raise PublishRefused(error.code) from None
-    data = record(state, body["project"], body["destination"])
-    if data is None:
-        raise PublishRefused("publish_destination_not_registered")
+    data = require_current(record(state, body["project"], body["destination"]))
     if data["generation"] != body["generation"] or data["url"] != body["url"]:
         raise PublishRefused("publish_destination_changed")
     return data
 
 
 def import_branch(destination, branch):
-    """The local work/ branch a fetched remote branch lands on, e.g. github + main -> work/import-github-main."""
-    import re as _re
-    slug = _re.sub(r"[^a-z0-9_-]+", "-", ("import-%s-%s" % (destination, branch)).lower()).strip("-")[:64].rstrip("-")
-    return "work/" + slug
+    """The local work/ branch a fetched remote branch lands on: a readable part plus a short hash of the EXACT
+    destination and branch, so different remote branches never share one local branch (review: work/foo-bar and
+    work/foo/bar, case, truncation). github + main -> work/import-github-main-<8 hex>."""
+    digest = hashlib.sha256(("%s\0%s" % (destination, branch)).encode("utf-8")).hexdigest()[:8]
+    readable = re.sub(r"[^a-z0-9_-]+", "-", ("import-%s-%s" % (destination, branch)).lower()).strip("-")[:55]
+    return "work/%s-%s" % (readable.rstrip("-_"), digest)
 
 
-def routine_allowed(data, branch):
-    return bool(data.get("routine")) and type(branch) is str and bool(ROUTINE_BRANCH.fullmatch(branch))
+def routine_allowed(data, branch, client=None, expected=None, state=None):
+    """GREEN only for: routine ON, a work/ or test/ branch, and either the caller's own branch (it created it through
+    StyNpilot) or a NEW branch (expected 40 zeros) nobody created yet. An existing remote branch StyNpilot did not create
+    (default or protected branches included, whatever their name) always needs the owner."""
+    if not (bool(data.get("routine")) and type(branch) is str and ROUTINE_BRANCH.fullmatch(branch)):
+        return False
+    if state is None:
+        return False
+    owner = branch_owners(state, data["project"], data["destination"]).get(branch)
+    if owner is not None:
+        return owner == client
+    return expected == ZERO
 
 
 def destination_summary(payload):
@@ -220,10 +292,12 @@ def destination_summary(payload):
              "Paste a token below that can push to THIS repository only. It is stored on this computer, readable "
              "only by StyNpilot's installer; no assistant ever sees it."]
     if payload["routine"]:
-        lines.append("Routine publishing ON: authorized assistants may push their own work/... and test/... branches "
-                     "without asking you. Every other branch (main, releases) still needs your fingerprint.")
+        lines.append("Routine publishing ON: authorized assistants may create their own NEW work/... and test/... "
+                     "branches and keep pushing them without asking you. Every other branch (main, releases, anything "
+                     "already on the repository or created by the other assistant) still needs your fingerprint.")
     else:
         lines.append("Every push to this repository will need your fingerprint.")
+    lines.append("This permission lasts %d days; after that it must be registered again." % payload["days"])
     lines.append("Pushes are never forced: no history is ever overwritten or deleted.")
     return lines
 

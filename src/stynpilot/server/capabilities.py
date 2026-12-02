@@ -302,6 +302,7 @@ class PublishDestinationRequest(EmptyInput):
     provider: Literal["github", "gitlab", "forgejo"]
     url: str = Field(max_length=300, description="https://host/owner/repo.git")
     routine: StrictBool = Field(default=False, description="Allow pushes of work/ and test/ branches without a fingerprint")
+    days: StrictInt = Field(default=90, ge=1, le=365, description="How long this permission lasts (owner sees it)")
 
 
 class PublishDestinationRemove(EmptyInput):

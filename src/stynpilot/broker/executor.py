@@ -1542,6 +1542,13 @@ class Executor:
         except (JobError, repo_git.WorkspaceError) as error:
             return {"ok": False, "action": "project_publish", "stopped": getattr(error, "code", "git_push_failed"),
                     "hint": "If the branch moved on the remote, ask again with its current commit as expected."}
+        if payload["expected"] == "0" * 40:
+            from . import publishing
+            try:                                               # the creator of a new work/test branch owns it
+                publishing.claim_branch(self.dir, payload["project"], payload["destination"], payload["branch"],
+                                        payload["client"])
+            except (OSError, vault.VaultError):
+                pass                                           # unrecorded: later routine pushes simply ask the owner
         return {"ok": True, "action": "project_publish", "project": payload["project"],
                 "destination": payload["destination"], "url": data["url"], "branch": payload["branch"],
                 "commit": payload["commit"]}
@@ -2942,7 +2949,7 @@ class Executor:
                 raise ExecutionDenied("runner_call_invalid")
             try:
                 data = publishing.check_publish(request, self.dir)
-                if not publishing.routine_allowed(data, request["branch"]):
+                if not publishing.routine_allowed(data, request["branch"], client, request["expected"], self.dir):
                     raise publishing.PublishRefused("project_publish_needs_owner_approval")
                 self._publish_source_allowed(request)
             except publishing.PublishRefused as error:
@@ -2957,9 +2964,10 @@ class Executor:
             if (set(args) != {"client", "project", "destination", "branch", "expected"} or type(client) is not str
                     or not lab.CLIENT.fullmatch(client)):
                 raise ExecutionDenied("runner_call_invalid")
-            data = publishing.record(self.dir, args["project"], args["destination"])
-            if data is None:
-                raise ExecutionDenied("publish_destination_not_registered")
+            try:
+                data = publishing.require_current(publishing.record(self.dir, args["project"], args["destination"]))
+            except publishing.PublishRefused as error:
+                raise ExecutionDenied(error.code) from None
             try:
                 repo_git.validate_publish(args["branch"], "1" * 40, args["expected"])
             except repo_git.WorkspaceError as error:

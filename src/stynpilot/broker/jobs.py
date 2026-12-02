@@ -477,13 +477,30 @@ class JobRunner:
             except HelperError as error:
                 raise JobError(error.code) from None
 
+    def deckplay_private_preview(self, client, archive_id, ref, commit):
+        """Review an exact archive tree for a caller's private folder, without enrolling or writing it."""
+        self.require_ready()
+        name = repo_git.project_workspaces.private_name(repo_git.DECKPLAY_WORKSPACE, client)
+        if client not in (self.workspace_authority()["clients"] or []):
+            raise JobError("workspace_not_authorized")
+        request = {"op": "deckplay_snapshot_preview", "home": self.home, "projects": self.projects_dir,
+                   "name": name, "client": client, "archive_id": archive_id, "ref": ref, "commit": commit}
+        try:
+            return self.helper.call(request, timeout=90)
+        except HelperError as error:
+            raise JobError(error.code) from None
+
     @_fenced
     def deckplay_snapshot(self, workspace, client, archive_id, ref, commit, plan_sha256=None):
         """Owner-side review or approved materialization under workspace exclusion."""
         self.require_ready()
         real = self._workspace_ok(workspace)
-        if os.path.basename(real) != repo_git.DECKPLAY_WORKSPACE:
-            raise JobError("git_workspace_not_bound")
+        name = os.path.basename(real)
+        if name != repo_git.DECKPLAY_WORKSPACE:
+            if (repo_git.project_workspaces.project_for(name) != repo_git.DECKPLAY_WORKSPACE
+                    or not repo_git.project_workspaces.owned_by(name, client)
+                    or client not in (self.workspace_authority()["clients"] or [])):
+                raise JobError("git_workspace_not_bound")
         with self._ws_lock:
             self._exclusion(real, "checkout-operation", {})
             with self._lock:
@@ -494,7 +511,7 @@ class JobRunner:
             if self._measure(real, local=False)["free"] < self.disk_start_free:
                 raise JobError("not_enough_free_disk_space_to_start_a_job")
             request = {"op": "deckplay_snapshot_preview" if plan_sha256 is None else "deckplay_snapshot_checkout",
-                       "home": self.home, "projects": self.projects_dir, "name": repo_git.DECKPLAY_WORKSPACE,
+                       "home": self.home, "projects": self.projects_dir, "name": name,
                        "client": client, "archive_id": archive_id, "ref": ref, "commit": commit}
             if plan_sha256 is not None:
                 return self._dispatch_deckplay_checkout(request, plan_sha256)

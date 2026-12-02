@@ -8,6 +8,7 @@ from .. import vault
 from . import apt
 
 MINIMUM = "0.1.0~dev34"
+PROJECT_MINIMUM = "0.1.0~dev56"
 UNIT = "stynpilot-installer.service"
 DROP_IN = Path("/etc/systemd/system") / (UNIT + ".d") / "60-stynpilot-private-floor.conf"
 _CHECK = (
@@ -17,6 +18,10 @@ _CHECK = (
     f"sys.exit(subprocess.run(['/usr/bin/dpkg','--compare-versions',v,'ge','{MINIMUM}'],timeout=10).returncode)"
 )
 BODY = ("[Service]\nExecStartPre=/usr/bin/python3 -I -B -c \"" + _CHECK + "\"\n").encode("ascii")
+
+
+PROJECT_DROP_IN = DROP_IN.with_name("61-stynpilot-project-floor.conf")
+PROJECT_BODY = BODY.replace(MINIMUM.encode("ascii"), PROJECT_MINIMUM.encode("ascii"))
 
 
 class FloorError(Exception):
@@ -29,37 +34,39 @@ def _trusted_folder(folder):
         raise FloorError()
 
 
-def ready(*, run=apt.real_run):
+def ready(*, run=apt.real_run, project=False):
+    drop_in, body = (PROJECT_DROP_IN, PROJECT_BODY) if project else (DROP_IN, BODY)
     try:
-        for parent in reversed(DROP_IN.parents):
+        for parent in reversed(drop_in.parents):
             _trusted_folder(parent)
-        if vault._read_private(DROP_IN, 4096, uid=0) != BODY:
+        if vault._read_private(drop_in, 4096, uid=0) != body:
             return False
         query = ["/usr/bin/systemctl", "show", "--property=DropInPaths", "--value", UNIT]
         code, result = run(query, 10)
-        return code == 0 and str(DROP_IN) in result.split()
+        return code == 0 and str(drop_in) in result.split()
     except (FloorError, OSError, vault.VaultError):
         return False
 
 
-def install(*, run=apt.real_run):
+def install(*, run=apt.real_run, project=False):
     """Arm the persistent fence before granting any private access."""
-    folder = DROP_IN.parent
+    drop_in, expected = (PROJECT_DROP_IN, PROJECT_BODY) if project else (DROP_IN, BODY)
+    folder = drop_in.parent
     try:
         for parent in reversed(folder.parents):
             _trusted_folder(parent)
         folder.mkdir(mode=0o755, exist_ok=True)
         _trusted_folder(folder)
         try:
-            body = vault._read_private(DROP_IN, 4096, uid=0)
+            body = vault._read_private(drop_in, 4096, uid=0)
         except FileNotFoundError:
-            vault._write_atomic(folder, DROP_IN.name, BODY)
+            vault._write_atomic(folder, drop_in.name, expected)
         else:
-            if body != BODY:
+            if body != expected:
                 raise FloorError()
-        if ready(run=run):
+        if ready(run=run, project=project):
             return
-        if run(["/usr/bin/systemctl", "daemon-reload"], 20)[0] or not ready(run=run):
+        if run(["/usr/bin/systemctl", "daemon-reload"], 20)[0] or not ready(run=run, project=project):
             raise FloorError()
     except (OSError, vault.VaultError) as error:
         raise FloorError() from error

@@ -575,8 +575,11 @@ def _deckplay_client_active(request):
 
 
 def _deckplay_empty(request):
-    if request.get("name") != repo_git.DECKPLAY_WORKSPACE:
-        raise Refuse("git_workspace_not_bound")
+    name = request.get("name")
+    if name != repo_git.DECKPLAY_WORKSPACE:
+        if (repo_git.project_workspaces.project_for(name) != repo_git.DECKPLAY_WORKSPACE
+                or not repo_git.project_workspaces.owned_by(name, request.get("client"))):
+            raise Refuse("git_workspace_not_bound")
     path = _workspace(request)
     if os.listdir(path):
         raise Refuse("checkout_workspace_not_empty")
@@ -584,7 +587,18 @@ def _deckplay_empty(request):
 
 
 def op_deckplay_snapshot_preview(request):
-    _deckplay_empty(request)
+    name = request.get("name")
+    if name == repo_git.DECKPLAY_WORKSPACE:
+        _deckplay_empty(request)
+    elif (repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE
+          and repo_git.project_workspaces.owned_by(name, request.get("client"))):
+        # Private preview is read-only and may precede the passkey-approved folder creation.
+        projects = _projects(request)
+        _own_folder(projects)
+        if os.path.lexists(os.path.join(projects, name)):
+            _deckplay_empty(request)
+    else:
+        raise Refuse("git_workspace_not_bound")
     try:
         plan = deckplay_snapshot.review(_deckplay_archive(request), request["client"], request["archive_id"],
                                         request["ref"], request["commit"])
@@ -625,7 +639,7 @@ def _deckplay_checkout(request, path):
         raise Refuse(error.code) from None
     finally:
         os.close(parent_fd)
-    return {"workspace": repo_git.DECKPLAY_WORKSPACE, "receipt": receipt}
+    return {"workspace": request["name"], "receipt": receipt}
 
 
 @contextmanager

@@ -322,6 +322,37 @@ class DeckPlaySnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(projects_helper.Refuse, "deckplay_publication_bundle_invalid"):
                 projects_helper.op_deckplay_publication_stage(request, data=b"")
 
+    def test_private_snapshot_preview_and_materialization_leave_shared_workspace_untouched(self):
+        from stynpilot import project_workspaces
+        archive_id, commit = self.adopt()
+        projects = self.root / "StyNpilot-Projects"
+        projects.mkdir()
+        shared = projects / "deckplay-hq"
+        shared.mkdir()
+        (shared / "sentinel").write_text("keep existing work")
+        name = project_workspaces.private_name("deckplay-hq", "scope.chatgpt")
+        work = projects / name
+        request = {"home": str(self.root), "projects": str(projects), "name": name,
+                   "client": "scope.chatgpt", "archive_id": archive_id,
+                   "ref": "refs/heads/main", "commit": commit}
+        with patch.object(projects_helper, "_deckplay_archive", return_value=self.store):
+            plan = projects_helper.op_deckplay_snapshot_preview(request)
+            self.assertTrue(plan["plan"]["eligible"])
+            self.assertFalse(work.exists())
+            with self.assertRaisesRegex(projects_helper.Refuse, "git_workspace_not_bound"):
+                projects_helper.op_deckplay_snapshot_preview({**request, "client": "scope.other"})
+            work.mkdir()
+            self.assertEqual(projects_helper._deckplay_empty(request), str(work))
+            result = projects_helper._deckplay_checkout({**request, "plan_sha256": plan["plan_sha256"]}, str(work))
+            self.assertEqual(result["workspace"], name)
+            self.assertEqual(result["receipt"]["source_commit"], commit)
+            self.assertEqual((work / "README").read_text(), "reviewed text\n")
+            self.assertEqual((shared / "sentinel").read_text(), "keep existing work")
+            with self.assertRaisesRegex(projects_helper.Refuse, "checkout_workspace_not_empty"):
+                projects_helper.op_deckplay_snapshot_preview(request)
+            with self.assertRaisesRegex(projects_helper.Refuse, "checkout_workspace_not_empty"):
+                projects_helper._deckplay_empty(request)
+
     def test_owner_helper_materializes_exact_empty_workspace_only(self):
         archive_id, commit = self.adopt()
         projects = self.root / "StyNpilot-Projects"

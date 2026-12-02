@@ -99,6 +99,26 @@ def validate_push(branch, commit, expected):
         raise WorkspaceError("git_push_binding_invalid")
 
 
+# Dev62: branches of other projects' own repositories (main, release/1.2, work/x ...). Owner-approved per push unless a
+# routine work/ or test/ branch; never refs outside refs/heads/.
+_PUBLISH_REF = re.compile(r"(?!.*\.\.)(?!.*\.lock(?:/|\Z))(?!.*\.(?:/|\Z))"
+                          r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,62}){0,3}\Z")
+
+
+def validate_publish(branch, commit, expected):
+    if (type(branch) is not str or not _PUBLISH_REF.fullmatch(branch) or branch == "HEAD"
+            or type(commit) is not str or not _SHA.fullmatch(commit) or commit == "0" * 40
+            or type(expected) is not str or not _SHA.fullmatch(expected)):
+        raise WorkspaceError("git_push_binding_invalid")
+
+
+def publish_folder(name):
+    """Dev62: a folder whose history may be exported for publishing to its own registered destination: an
+    assistant's private checkout of a generic project (where generic projects' Git history lives; never StyNpilot's or
+    DeckPlay's, which keep their own release and publication flows)."""
+    return generic_project(name) is not None
+
+
 def read_bundle(commit, digest, stream):
     if not _SHA.fullmatch(commit) or not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise WorkspaceError("checkout_binding_invalid")
@@ -196,7 +216,8 @@ def run(recipe, args, folder):
         # Network fetch stays StyNpilot-only. An approved export (a bundle of one exact local branch, no network) may
         # also come from the DeckPlay workspace, for the separately approved, ancestry-preserving DeckPlay publication.
         allowed = (WORKSPACE, DECKPLAY_WORKSPACE) if recipe == EXPORT else (WORKSPACE,)
-        if Path(folder).name not in allowed or len(args) != 2:
+        if (Path(folder).name not in allowed and not (recipe == EXPORT and publish_folder(Path(folder).name))
+                or len(args) != 2):
             raise WorkspaceError("git_workspace_not_bound")
     elif recipe == PROMOTE_EXPORT:
         if project_workspaces.project_for(Path(folder).name) is None or len(args) != 3:
@@ -392,7 +413,7 @@ def run(recipe, args, folder):
         return commit
 
     if recipe == EXPORT:
-        validate_push(branch, expected, "0" * 40)
+        (validate_publish if publish_folder(folder.name) else validate_push)(branch, expected, "0" * 40)
         ref = "refs/heads/" + branch
         if git("show-ref", "--verify", "--hash", ref).strip().decode("ascii") != expected:
             raise WorkspaceError("git_push_commit_mismatch")

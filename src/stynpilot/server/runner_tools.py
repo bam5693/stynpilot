@@ -2112,6 +2112,86 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                     _LOG.warning("desktop outcome not recorded")
         return run(tool or "desktop." + operation, device_id, work, write=True)
 
+    # -- Dev62: publishing any authorized project to GitHub, GitLab or Forgejo ----------------------------------------
+    def publish_destinations(device_id, project=None):
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            args = {"client": ctx.client}
+            if project is not None:
+                args["project"] = project
+            return broker.runner("publish_destinations", args)
+        return run("publish.destinations", device_id, work, write=False)
+
+    def _publish_request(device_id, tool, action, name, body, software):
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": action, "name": name, "owner": owner, "device": device_id,
+                       "client": proposer.client, **body, "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            checked = broker.challenge(payload, "approve")
+            result, _ = store.submit(kind="runner", software=software, device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=checked["summary"],
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run(tool, device_id, work, write=True)
+
+    def request_publish_destination(device_id, project, destination, provider, url, routine=False):
+        """YELLOW: the owner approves with a fingerprint and pastes a token for THIS repository on the phone."""
+        from ..broker import publishing
+        try:
+            url = publishing.check_url(provider, url)
+        except publishing.PublishRefused as error:
+            return {"ok": False, "error": error.code}
+        if not publishing.valid_project(project):
+            return {"ok": False, "error": "publish_project_uses_its_own_release_flow"
+                    if project in publishing.BUILT_IN else "publish_destination_invalid"}
+        return _publish_request(device_id, "publish.request-destination", publishing.DESTINATION,
+                                "%s.%s" % (project, destination),
+                                {"project": project, "destination": destination, "provider": provider, "url": url,
+                                 "routine": routine}, "publish-%s-%s" % (project, destination))
+
+    def remove_publish_destination(device_id, project, destination):
+        from ..broker import publishing
+        return _publish_request(device_id, "publish.remove-destination", publishing.REMOVE,
+                                "%s.%s" % (project, destination), {"project": project, "destination": destination},
+                                "unpublish-%s-%s" % (project, destination))
+
+    def publish_push(device_id, workspace, destination, branch, commit, expected):
+        """Routine work/ and test/ branches to a destination the owner marked routine: GREEN, done now. Everything
+        else becomes ONE fingerprint request on the owner's phone."""
+        from .. import project_workspaces
+        from ..broker import publishing
+        if bearer() is None:
+            return NOT_AUTHORIZED
+        project = project_workspaces.project_for(workspace)
+        if project is None or not publishing.valid_project(project):
+            return {"ok": False, "error": "publish_project_uses_its_own_release_flow"
+                    if project in publishing.BUILT_IN or workspace in publishing.BUILT_IN
+                    else "project_publish_workspace_not_in_project"}
+
+        def lookup(_):
+            listed = broker.runner("publish_destinations", {"client": ctx.client, "project": project})
+            match = [d for d in listed.get("destinations", []) if d["destination"] == destination]
+            if not match:
+                raise RequestError("publish_destination_not_registered")
+            return match[0]
+        found = run("publish.push", device_id, lookup, write=False)
+        if not found.get("ok"):
+            return found
+        data = found["result"]
+        body = {"project": project, "workspace": workspace, "destination": destination, "url": data["url"],
+                "branch": branch, "commit": commit, "expected": expected, "generation": data["generation"]}
+        if publishing.routine_allowed(data, branch):
+            def routine(_):
+                request = {"kind": "runner", "action": publishing.PUBLISH, "name": "%s.%s" % (project, destination),
+                           "client": ctx.client, **body}
+                return {"routine": True, **broker.runner("project_publish_routine",
+                                                         {"client": ctx.client, "request": request})}
+            return run("publish.push", device_id, routine, write=True)
+        return _publish_request(device_id, "publish.push", publishing.PUBLISH, "%s.%s" % (project, destination),
+                                body, "publish-%s-%s" % (project, branch.replace("/", "-")[:40]))
+
     # -- Dev61: monitoring, USB, games ---------------------------------------------------------------------------
     def monitor_alerts(device_id):
         def work(_):
@@ -3255,6 +3335,13 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                lambda device_id, app_id: desktop_operation(device_id, app_id, "launch")),
         capabilities.Operation("desktop.close", 1, "GREEN", "workspace.propose", capabilities.DesktopClose,
                                lambda device_id, app_id, unit: desktop_operation(device_id, app_id, "close", unit)),
+        capabilities.Operation("publish.destinations", 1, "GREEN", "health.read", capabilities.PublishDestinations,
+                               publish_destinations),
+        capabilities.Operation("publish.request-destination", 1, "YELLOW", "workspace.propose",
+                               capabilities.PublishDestinationRequest, request_publish_destination),
+        capabilities.Operation("publish.remove-destination", 1, "YELLOW", "workspace.propose",
+                               capabilities.PublishDestinationRemove, remove_publish_destination),
+        capabilities.Operation("publish.push", 1, "GREEN", "workspace.propose", capabilities.PublishPush, publish_push),
         capabilities.Operation("monitor.alerts", 1, "GREEN", "health.read", capabilities.EmptyInput, monitor_alerts),
         capabilities.Operation("monitor.check", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, monitor_check),
         capabilities.Operation("usb.devices", 1, "GREEN", "health.read", capabilities.EmptyInput, usb_list),

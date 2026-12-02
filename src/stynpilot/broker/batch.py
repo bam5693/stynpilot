@@ -31,6 +31,8 @@ STEP_ACTIONS = frozenset({"repo_push", "repository_authorize", "repository_revok
                           # Ubuntu package profile and project group access. (Board enrollment stays single: the
                           # server applies it from the request store's completed board_enroll requests.)
                           "software_profile", "project_access", "power_button",
+                          # Dev62: several exact publications under one fingerprint (no token is entered here).
+                          "project_publish", "publish_destination_remove",
                           # Dev46: scoped capability grants, so one phone approval can grant several at once.
                           *(GRANT_ACTIONS := ("service_profile", "system_service_profile", "desktop_app_profile",
                                               "hardware_profile", "flatpak_profile", "container_profile",

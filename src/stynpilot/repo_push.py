@@ -45,11 +45,25 @@ class DeckPlayPublication:
             raise repo_git.WorkspaceError("deckplay_publication_anchor_changed")
 
 
-def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIGIN, deckplay=None):
-    """Native Git validates ancestry and its receive-pack protocol checks old ref state."""
-    repo_git.validate_push(branch, commit, expected)
+def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIGIN, deckplay=None, project=None):
+    """Native Git validates ancestry and its receive-pack protocol checks old ref state.
+
+    ``project``: Dev62, an owner-registered destination of another project: ``(provider, user)`` for the exact
+    remote URL the installer re-validated (publishing.check_url) and passed on the command line."""
+    (repo_git.validate_push if project is None else repo_git.validate_publish)(branch, commit, expected)
     if not 0 < len(bundle) <= repo_git.BUNDLE_LIMIT:
         raise repo_git.WorkspaceError("git_push_bundle_invalid")
+    if project is not None:
+        from .broker import publishing
+        provider, user = project
+        try:
+            exact = publishing.check_url(provider, remote)
+        except publishing.PublishRefused:
+            exact = None
+        if (provider not in publishing.PROVIDERS or user != publishing.PROVIDERS[provider][2] or exact != remote
+                or remote in (repo_git.ORIGIN, repo_git.DECKPLAY_ORIGIN, gitlab_service.ORIGIN)
+                or not re.fullmatch(publishing.PROVIDERS[provider][1], token) or deckplay is not None):
+            raise repo_git.WorkspaceError("git_push_binding_invalid")
     github = remote in (repo_git.ORIGIN, repo_git.DECKPLAY_ORIGIN)
     if github and not re.fullmatch(r"[A-Za-z0-9_]{20,255}", token):
         raise repo_git.WorkspaceError("git_push_credential_unavailable")
@@ -98,8 +112,8 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
         # repository. It has no workspace hooks, config, files or credentials.
         if git("rev-parse", "--verify", ref + "^{commit}").strip() != commit.encode("ascii"):
             raise repo_git.WorkspaceError("git_push_commit_mismatch")
-        if remote in (repo_git.ORIGIN, repo_git.DECKPLAY_ORIGIN, gitlab_service.ORIGIN):
-            username = "x-access-token" if github else "oauth2"
+        if remote in (repo_git.ORIGIN, repo_git.DECKPLAY_ORIGIN, gitlab_service.ORIGIN) or project is not None:
+            username = project[1] if project is not None else "x-access-token" if github else "oauth2"
             auth = base64.b64encode((username + ":" + token).encode("ascii")).decode("ascii")
             auth_config = folder / "auth.conf"
             fd = os.open(auth_config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -146,6 +160,14 @@ def main():
             token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / name).read_text("ascii").strip()
             push_bundle(sys.stdin.buffer.read(repo_git.BUNDLE_LIMIT + 1), branch, commit, expected, token,
                         remote=remote, deckplay=DeckPlayPublication(tree, parent, anchor))
+            return 0
+        if sys.argv[1:2] == ["project"]:
+            # Dev62: an owner-registered destination of another project (publishing.py), one exact push.
+            from .broker import publishing
+            provider, remote, branch, commit, expected = sys.argv[2:]
+            token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "publish").read_text("ascii").strip()
+            push_bundle(sys.stdin.buffer.read(repo_git.BUNDLE_LIMIT + 1), branch, commit, expected, token,
+                        remote=remote, project=(provider, publishing.PROVIDERS[provider][2]))
             return 0
         branch, commit, expected = sys.argv[1:]
         token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "github").read_text("ascii").strip()

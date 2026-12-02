@@ -287,6 +287,36 @@ class DesktopLaunch(EmptyInput):
     app_id: DesktopAppId
 
 
+ProjectName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,10}$")]
+DestinationName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,23}$")]
+CommitId = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+
+
+class PublishDestinations(EmptyInput):
+    project: Optional[ProjectName] = None
+
+
+class PublishDestinationRequest(EmptyInput):
+    project: ProjectName
+    destination: DestinationName = Field(description="Short name, e.g. github or pi")
+    provider: Literal["github", "gitlab", "forgejo"]
+    url: str = Field(max_length=300, description="https://host/owner/repo.git")
+    routine: StrictBool = Field(default=False, description="Allow pushes of work/ and test/ branches without a fingerprint")
+
+
+class PublishDestinationRemove(EmptyInput):
+    project: ProjectName
+    destination: DestinationName
+
+
+class PublishPush(EmptyInput):
+    workspace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    destination: DestinationName
+    branch: str = Field(max_length=200)
+    commit: CommitId
+    expected: CommitId = Field(description="The branch's current commit on the remote, or 40 zeros for a new branch")
+
+
 class USBEject(EmptyInput):
     device: str = Field(pattern=r"^sd[a-z]{1,2}$", description="The drive from usb.devices, e.g. sdb")
 
@@ -635,7 +665,7 @@ READ_OPERATIONS = frozenset({
     "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
     "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",
     "hardware.inventory", "services.discover-system", "services.system-status", "services.discover",
-    "monitor.alerts", "usb.devices", "games.status",
+    "monitor.alerts", "usb.devices", "games.status", "publish.destinations",
     "services.status", "services.profile-status", "software.safe-installs", "software.installed-any",
     "software.foreign-recovery-status", "toolchain.detect", "toolchain.profile", "screen.profile", "wol.profile",
     "fan.profile", "fan.status", "vm.profile", "vm.list", "containers.profile", "containers.engine-status",

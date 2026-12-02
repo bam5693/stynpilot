@@ -46,6 +46,37 @@ ACTIVITY = "service_change"
 HELPER = re.compile(r"stynpilot-service-change-[a-f0-9]{32}(?:-restore)?\.service\Z")
 COMMAND_RUNNERS = re.compile(r"(?:ba|da|fi|z|tc|c|k)?sh|env|node(js)?|deno|bun|python[0-9.]*|perl|ruby|php|lua|"
                              r"systemctl|systemd.*|sudo|pkexec|doas|make|gmake|nix|git|flatpak|docker|podman", re.I)
+# Dev62: services installed by system packages (Podman, OBEX, Baloo, ...). Their unit files and drop-ins live in
+# root-owned folders the owner's account cannot change, so the package's own choices (dependencies, Type, privileges,
+# helper programs under /usr) are accepted as they are; an assistant can only run that exact, package-defined unit.
+VENDOR_DIRS = (Path("/usr/lib/systemd/user"), Path("/usr/share/systemd/user"), Path("/etc/systemd/user"),
+               Path("/usr/local/lib/systemd/user"))
+VENDOR_TYPES = frozenset({"simple", "exec", "notify", "notify-reload", "forking", "oneshot", "dbus"})
+
+
+def root_owned(path):
+    """The file and every folder above it belong to root and nobody else can write them."""
+    import os
+    import stat as stat_module
+    try:
+        path = Path(path)
+        for item in (path, *path.parents):
+            info = os.lstat(item)
+            if stat_module.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def vendor_unit(fragment, drop_ins, *, owned=root_owned):
+    if not fragment:
+        return False
+    paths = [Path(fragment)] + [Path(p) for p in (drop_ins or "").split()]
+    return all(any(p.parent == d or d in p.parents for d in VENDOR_DIRS) and ".." not in p.parts and owned(p)
+               for p in paths)
+
+
 LIMITS = {"memory_mib": (16, 32768, "MemoryMax", lambda v: f"{v}M"),
           "cpu_percent": (10, 1600, "CPUQuota", lambda v: f"{v}%"),
           "tasks": (4, 4096, "TasksMax", str)}
@@ -160,16 +191,20 @@ class Services:
         return {"unit": unit, "load": row["LoadState"], "activity": row["ActiveState"],
                 "startup": row["UnitFileState"] or "not-found"}
 
+    vendor_check = staticmethod(vendor_unit)
+
     def _definition(self, unit):
         fields = self._show(unit, LIFECYCLE + IDENTITY)
+        vendor = self.vendor_check(fields["FragmentPath"], fields["DropInPaths"])
         require(fields["Id"] == unit and fields["LoadState"] == "loaded" and fields["NeedDaemonReload"] in ("yes", "no")
-                and fields["NoNewPrivileges"] == "yes" and fields["User"] == "" and fields["ExecStart"]
+                and (vendor or fields["NoNewPrivileges"] == "yes") and fields["User"] == "" and fields["ExecStart"]
                 and fields["SuccessAction"] == fields["FailureAction"] == "none"
-                and fields["Names"] == unit and fields["KillMode"] == "control-group"
-                and fields["Type"] in ("simple", "exec", "notify")
+                and unit in fields["Names"].split() and (vendor or fields["Names"] == unit)
+                and (fields["KillMode"] == "control-group" or vendor and fields["KillMode"] in ("mixed", "process"))
+                and fields["Type"] in (VENDOR_TYPES if vendor else ("simple", "exec", "notify"))
                 and not any(fields[name] for name in ("RootDirectory", "RootImage", "EnvironmentFiles")),
                 "service_definition_requires_owner_setup")
-        require(all(set(fields[key].split()) <= safe for key, safe in UNIT_SETS.items()),
+        require(vendor or all(set(fields[key].split()) <= safe for key, safe in UNIT_SETS.items()),
                 "service_has_external_lifecycle_dependencies")
         for key in UNIT_SETS:
             fields[key] = " ".join(sorted(fields[key].split()))
@@ -180,8 +215,10 @@ class Services:
                 stable, observations = EXEC_RUNTIME.subn(" }", fields[key])
                 require(bool(programs) and len(programs) == fields[key].count("{ path=")
                         and len(programs) == observations and " ; start_time=" not in stable
-                        and all(".." not in path.parts and not COMMAND_RUNNERS.fullmatch(path.name)
-                                and (path.parent == Path("/usr/bin") or path.is_relative_to(home / ".local/opt"))
+                        and all(".." not in path.parts
+                                and (path.is_relative_to("/usr") and root_owned(path) if vendor else
+                                     not COMMAND_RUNNERS.fullmatch(path.name)
+                                     and (path.parent == Path("/usr/bin") or path.is_relative_to(home / ".local/opt")))
                                 for path in programs), "service_executable_requires_owner_setup")
                 fields[key] = stable
         protected = ("stynpilot", "StyNpilot-Projects", "deckplay")
@@ -191,16 +228,16 @@ class Services:
                         "service_definition_depends_on_protected_state")
         require(not any(part.casefold() in fields["WorkingDirectory"].casefold() for part in protected),
                 "service_definition_depends_on_protected_state")
-        source, startup = self._source_definition(unit)
+        source, startup = self._source_definition(unit, vendor=vendor)
         return {**{key: value for key, value in fields.items()
                    if key in IDENTITY and key not in ("DropInPaths", "WantedBy", "NeedDaemonReload")},
-                "source": source, "startup_supported": startup}
+                "source": source, "startup_supported": startup, **({"vendor": True} if vendor else {})}
 
-    def _source_definition(self, unit):
-        return self._interpret_source(self._call("cat", "--no-pager", "--", unit))
+    def _source_definition(self, unit, vendor=False):
+        return self._interpret_source(self._call("cat", "--no-pager", "--", unit), vendor=vendor)
 
     @staticmethod
-    def _interpret_source(text):
+    def _interpret_source(text, vendor=False):
         sections = ("[Unit]", "[Service]", "[Install]")
         kept, section, startup = [], None, False
         for row in text.splitlines():
@@ -215,10 +252,17 @@ class Services:
             require(section is not None and key.isascii() and sep, "service_definition_requires_owner_setup")
             key, value = key.strip(), value.strip()
             if section == "[Install]":
+                if vendor:
+                    # A package unit installs where its package says (graphical session, sockets ...); StyNpilot
+                    # only turns startup on or off when that is plainly the user's default target.
+                    startup = startup or (key == "WantedBy" and value == "default.target")
+                    kept.append([section, key, value])
+                    continue
                 require(key == "WantedBy" and value == "default.target", "service_startup_definition_not_isolated")
                 startup = True
             elif section == "[Service]":
-                require("Credential" not in key and key not in ("PAMName", "Sockets", "BusName"),
+                require("Credential" not in key and key != "PAMName"
+                        and (vendor or key not in ("Sockets", "BusName")),
                         "service_definition_requires_owner_setup")
                 if key in ("MemoryMax", "TasksMax", "CPUQuota"):
                     continue
@@ -281,7 +325,8 @@ class Services:
             require(definition["startup_supported"] and before["startup"] in ("enabled", "disabled"),
                     "service_startup_change_unsupported")
             raw = self._call("cat", "--no-pager", "--", unit)
-            require(self._interpret_source(raw) == (definition["source"], True), "service_definition_changed")
+            require(self._interpret_source(raw, vendor=definition.get("vendor", False)) == (definition["source"], True),
+                    "service_definition_changed")
             source = (unit, hashlib.sha256(raw.encode("utf-8")).hexdigest())
         job = secrets.token_hex(16)
         with self.runs._tx() as db:

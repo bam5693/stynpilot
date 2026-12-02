@@ -39,7 +39,9 @@ def pi_digest(token):
 def credential_validator(action):
     from . import gitlab_service
     from .repo_push import credential_digest
-    return {gitlab_service.INSTALL: gitlab_service.digest, DESTINATION: pi_digest}.get(action, credential_digest)
+    from .publishing import token_digest
+    return {gitlab_service.INSTALL: gitlab_service.digest, DESTINATION: pi_digest,
+            "publish_destination": token_digest}.get(action, credential_digest)
 
 
 class MirrorRefused(Exception):

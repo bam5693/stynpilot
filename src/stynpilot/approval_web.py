@@ -277,14 +277,17 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
             if view.get("repository_credential"):
                 provider = view.get("credential_provider")
                 from .broker import mirror
+                from .broker import publishing
                 options.update(credential_pattern={"gitlab": gitlab_service.TOKEN_PATTERN,
-                                                   "forgejo": mirror.PI_TOKEN_PATTERN}.get(provider, repo_push.TOKEN_PATTERN),
-                               credential_max=gitlab_service.MAX_TOKEN if provider == "gitlab" else 255)
+                                                   "forgejo": mirror.PI_TOKEN_PATTERN,
+                                                   "publish": publishing.TOKEN_PATTERN}.get(provider, repo_push.TOKEN_PATTERN),
+                               credential_max=gitlab_service.MAX_TOKEN if provider in ("gitlab", "publish") else 255)
             warning = ("<p><b>Note:</b> at least one enrolled passkey is synced through your Google account, so anyone who can "
                        "sign in to that account could use it. Add a device-only passkey when you can.</p>"
                        if passkey["synced"] else "")
             credential_label = {"gitlab": "GitLab service-account token",
-                                "forgejo": "Raspberry Pi Forgejo access token"}.get(view.get("credential_provider"),
+                                "forgejo": "Raspberry Pi Forgejo access token",
+                                "publish": "Access token for this repository (GitHub, GitLab or Forgejo)"}.get(view.get("credential_provider"),
                                                                                     "Fine-grained GitHub token")
             credential_field = (
                 "<label for=repository-credential>" + credential_label + "</label>"

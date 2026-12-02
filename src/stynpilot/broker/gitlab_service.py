@@ -17,7 +17,7 @@ ACCOUNTS = {
 }
 INSTALL = "gitlab_service_credential"
 REVOKE = "gitlab_service_revoke"
-SECRET_ACTIONS = frozenset({"repo_credential", INSTALL, "mirror_destination"})
+SECRET_ACTIONS = frozenset({"repo_credential", INSTALL, "mirror_destination", "publish_destination"})
 ACTIONS = frozenset({INSTALL, REVOKE})
 SELF = "/api/v4/personal_access_tokens/self"
 ASSOCIATIONS = SELF + "/associations?min_access_level=10&per_page=2"

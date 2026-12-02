@@ -752,6 +752,8 @@ class Executor:
                 raise ExecutionDenied("lab_enrollment_requires_passkey")
             if payload.get("action") == "repo_push":
                 raise ExecutionDenied("git_push_requires_passkey")
+            if payload.get("action") in ("project_publish", "publish_destination_remove"):
+                raise ExecutionDenied("project_publish_requires_passkey")
             if payload.get("action") == "deckplay_checkout":
                 raise ExecutionDenied("deckplay_checkout_requires_passkey")
             if payload.get("action") in ("workspace_access", "project_access"):
@@ -1085,6 +1087,8 @@ class Executor:
             return self._check_power_payload(payload)
         if action == "power_button":
             return self._check_power_button_payload(payload)
+        if action in ("publish_destination", "publish_destination_remove", "project_publish"):
+            return self._check_publishing_payload(payload)
         if action in ("repository_mirror_sync", "mirror_destination"):
             return self._check_mirror_payload(payload)
         if action == "board_enroll":
@@ -1482,6 +1486,66 @@ class Executor:
             raise ExecutionDenied("power_change_decision_unavailable")
         return payload
 
+    def _check_publishing_payload(self, payload):
+        """Dev62: register/remove a publishing destination, or one exact publication of another project."""
+        from . import publishing
+        if (payload.get("owner") != self.owner or payload.get("device") != self.device
+                or not {"kind", "action", "name", "owner", "device", "expires_at"} <= set(payload)
+                or type(payload.get("client")) is not str or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("publish_request_invalid")
+        try:
+            if payload["action"] == publishing.PUBLISH:
+                if payload["name"] != "%s.%s" % (payload.get("project"), payload.get("destination")):
+                    raise publishing.PublishRefused("project_publish_invalid")
+                publishing.check_publish(payload, self.dir)
+                self._publish_source_allowed(payload)
+            else:
+                publishing.check_destination(payload)
+        except publishing.PublishRefused as error:
+            raise ExecutionDenied(error.code) from None
+        if self.passkeys is None:
+            raise ExecutionDenied("project_publish_unavailable")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("publish_request_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("publish_decision_unavailable")
+        return payload
+
+    def _publish_source_allowed(self, payload):
+        """The workspace must belong to the project AND be one the asking assistant may write (its own private copy,
+        or a project folder the owner granted it)."""
+        from . import publishing
+        if self.jobs is None:
+            raise publishing.PublishRefused("runner_not_available")
+        try:
+            path = self._workspace_path(payload["workspace"])
+        except ExecutionDenied:
+            raise publishing.PublishRefused("project_publish_workspace_not_in_project") from None
+        if not self.jobs.workspace_allowed(path, payload["client"]):
+            raise publishing.PublishRefused("workspace_not_authorized")
+        return path
+
+    def _project_publish(self, payload, data):
+        from .. import repo_git
+        from .repo_push import Transport
+        if managed_activity.held(self.dir):
+            return {"ok": False, "action": "project_publish", "stopped": "managed_activity_busy"}
+        try:
+            bundle = self.jobs.export_push(self._workspace_path(payload["workspace"]), payload["branch"],
+                                           payload["commit"])
+            Transport(self.dir).publish_project(bundle, data, payload["branch"], payload["commit"],
+                                                payload["expected"])
+        except (JobError, repo_git.WorkspaceError) as error:
+            return {"ok": False, "action": "project_publish", "stopped": getattr(error, "code", "git_push_failed"),
+                    "hint": "If the branch moved on the remote, ask again with its current commit as expected."}
+        return {"ok": True, "action": "project_publish", "project": payload["project"],
+                "destination": payload["destination"], "url": data["url"], "branch": payload["branch"],
+                "commit": payload["commit"]}
+
     def _check_power_button_payload(self, payload):
         from . import power_button
         keys = self._RUNNER_KEYS | {"client", "mode"}
@@ -1846,6 +1910,18 @@ class Executor:
                 result = {"ok": False, "stopped": getattr(error, "code", "repository_credential_write_unverified")}
             self._record_result(rid, "done" if result["ok"] else "failed", result)
             return result
+        if payload["action"] == "publish_destination":
+            from . import publishing
+            try:
+                generation = publishing.save(self.dir, publishing.check_destination(payload), credential)
+                result = {"ok": True, "action": "publish_destination", "project": payload["project"],
+                          "destination": payload["destination"], "generation": generation, "configured": True}
+            except publishing.PublishRefused as error:
+                result = {"ok": False, "stopped": error.code}
+            except (OSError, vault.VaultError, ValueError):
+                result = {"ok": False, "stopped": "repository_credential_write_unverified"}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
         if payload["action"] == "mirror_destination":
             from . import mirror
             try:
@@ -1961,6 +2037,15 @@ class Executor:
             return self._local_ai_contain(payload)
         if action == "local_ai_runtime":
             return self._local_ai_runtime(payload)
+        if action in ("project_publish", "publish_destination_remove"):
+            from . import publishing
+            try:
+                if action == "project_publish":
+                    return self._project_publish(payload, publishing.check_publish(payload, self.dir))
+                removed = publishing.remove(self.dir, publishing.check_destination(payload))
+                return {"ok": True, "action": action, "removed": removed}
+            except publishing.PublishRefused as error:
+                return {"ok": False, "action": action, "stopped": error.code, "changed_anything": False}
         if action == "power_button":
             from . import power_button
             try:
@@ -2841,6 +2926,28 @@ class Executor:
             if not visible(path):
                 raise ExecutionDenied("workspace_not_authorized")
             return jobs.check_edit_idle(path)
+        if call == "publish_destinations":
+            # Dev62 GREEN read: registered destinations, never their tokens.
+            from . import publishing
+            if set(args) - {"project"} != {"client"} or (args.get("project") is not None
+                                                         and not publishing.valid_project(args["project"])):
+                raise ExecutionDenied("runner_call_invalid")
+            return {"destinations": publishing.listing(self.dir, args.get("project"))}
+        if call == "project_publish_routine":
+            # Dev62 GREEN: an owner-registered destination with routine publishing ON, the assistant's own work/ or
+            # test/ branch, from a workspace it may write. Anything else must be a fingerprint-approved request.
+            from . import publishing
+            request = args.get("request")
+            if set(args) != {"client", "request"} or type(request) is not dict or request.get("client") != client:
+                raise ExecutionDenied("runner_call_invalid")
+            try:
+                data = publishing.check_publish(request, self.dir)
+                if not publishing.routine_allowed(data, request["branch"]):
+                    raise publishing.PublishRefused("project_publish_needs_owner_approval")
+                self._publish_source_allowed(request)
+            except publishing.PublishRefused as error:
+                raise ExecutionDenied(error.code) from None
+            return self._project_publish(request, data)
         if call == "workspaces":
             return {"workspaces": [{"name": name_of(w["path"]), "enrolled_at": w["enrolled_at"]}
                                    for w in jobs.workspaces() if visible(w["path"])]}

@@ -80,6 +80,25 @@ class Transport:
             except FileNotFoundError:
                 pass
 
+    def publish_project(self, bundle, data, branch, commit, expected):
+        """Dev62: one owner-approved push of another project to its registered destination. The token exists on disk
+        only as a root-private file for the life of this one sandboxed push."""
+        from . import publishing
+        repo_git.validate_publish(branch, commit, expected)
+        if publishing.check_url(data["provider"], data["url"]) != data["url"]:
+            raise repo_git.WorkspaceError("git_push_binding_invalid")
+        state = self.credential.parent
+        name = "project-publish-" + secrets.token_hex(12)
+        vault._write_atomic(state, name, data["token"].encode("ascii") + b"\n")
+        try:
+            self._sandboxed(bundle, "publish", state / name,
+                            ["project", data["provider"], data["url"], branch, commit, expected])
+        finally:
+            try:
+                (state / name).unlink()
+            except FileNotFoundError:
+                pass
+
     _MIRROR_ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
                      "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
                      "from stynpilot.repo_mirror import main;raise SystemExit(main())")

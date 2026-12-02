@@ -275,7 +275,8 @@ class Authority:
         if rec is None:
             return {"state": "not_started"}
         return {k: rec[k] for k in ("state", "version", "why", "sha256", "size", "tests_passed", "tests_failed", "tests_skipped",
-                                    "reproducible", "commit", "started", "finished", "detail", "lab_source_sha256", "checkout_bundle_sha256") if k in rec}
+                                    "reproducible", "commit", "started", "finished", "detail", "lab_source_sha256", "checkout_bundle_sha256",
+                                    "source") if k in rec}
 
     def prepare_check(self, commit, version):
         """Refuse an unusable request up front (before any background work)."""
@@ -301,25 +302,32 @@ class Authority:
             raise AuthorityError("another_build_is_running") from None
         return fd
 
-    def prepare(self, commit, version, installed_version):
+    def prepare(self, commit, version, installed_version, source=None):
         """Build and verify (synchronous; the installer runs it in the background). Records the outcome; raises nothing for a
-        failed build - the record says why. Only one build runs at a time and only the most recent few are kept."""
+        failed build - the record says why. Only one build runs at a time and only the most recent few are kept.
+        Dev58 ``source`` = {"branch", "bundle"}: build from a full-history bundle of that branch of the owner's shared
+        checkout (taken by the installer itself) instead of fetching the commit from GitHub."""
         self.prepare_check(commit, version)
         lock = self._take_lock()
         try:
-            return self._prepare_locked(commit, version)
+            return self._prepare_locked(commit, version, source)
         finally:
             os.close(lock)
 
-    def _prepare_locked(self, commit, version):
+    def _prepare_locked(self, commit, version, source=None):
         d = self._dir(commit)
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True, mode=0o700)
         record = {"state": "building", "commit": commit, "version": version, "started": self.clock()}
+        if source is not None:
+            bundle = source["bundle"]
+            vault._write_atomic(d, "source.bundle", bundle)
+            record["source"] = {"kind": "local", "branch": source["branch"],
+                                "bundle_sha256": hashlib.sha256(bundle).hexdigest()}
         self._save(commit, record)
         self.last_phase = None
         try:
-            record.update(self._build(commit, version, d))
+            record.update(self._build(commit, version, d, source))
             record["state"] = "ready"
         except AuthorityError as failed:
             record.update(state="failed", why=failed.code)
@@ -384,7 +392,7 @@ class Authority:
             raise AuthorityError("work_area_unavailable")
         return True
 
-    def _build(self, commit, version, d):
+    def _build(self, commit, version, d, source=None):
         work = (self.work_root / commit) if self.work_root else d / "work"
         if self.mount_work:
             self.run(self.host_ns + ["/usr/bin/umount", "-l", str(work)], 30)   # a work area left by a crashed build is released first
@@ -399,7 +407,7 @@ class Authority:
             if mounted:
                 os.chmod(work, 0o700)
                 self._prove_shared_work(commit, work)
-            return self._build_in(commit, version, d, work)
+            return self._build_in(commit, version, d, work, source)
         finally:
             if mounted:
                 self.run(self.host_ns + ["/usr/bin/umount", "-l", str(work)], 30)
@@ -429,13 +437,40 @@ class Authority:
         if code != 0 or out.strip() != token:
             raise AuthorityError("work_area_not_shared_with_the_sandbox")
 
-    def _build_in(self, commit, version, d, work):
+    @staticmethod
+    def _share_file(work, name, data):
+        """Write ``data`` into the shared work area exclusively (never through a link), readable by the build sandbox."""
+        top = os.open(str(work), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=top)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fchmod(fd, 0o644)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(top)
+
+    def _build_in(self, commit, version, d, work, source=None):
         git = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
                "-c", "protocol.https.allow=always", "-c", "advice.detachedHead=false"]
         ph = lambda name, argv, **kw: self._phase(commit, name, argv, work, **kw)
-        steps = ((["/usr/bin/git", "init", "-q", "src"], False), (git + ["-C", "src", "remote", "add", "origin", self.clone_url], False),
-                 (git + ["-C", "src", "fetch", "-q", "--no-tags"] + ([] if self.retain_lab_source else ["--depth", "1"]) + ["origin", commit], True),
-                 (git + ["-C", "src", "checkout", "-q", "--detach", "FETCH_HEAD"], False))
+        if source is not None:
+            # Dev58 local-first: the exact bundle the installer took from the owner's shared checkout, handed to the
+            # sandbox through the shared work area (never a network fetch); HEAD must still be exactly ``commit``.
+            self._share_file(work, "source.bundle", source["bundle"])
+            local = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+                     "-c", "protocol.file.allow=always", "-c", "advice.detachedHead=false"]
+            steps = ((["/usr/bin/git", "init", "-q", "src"], False),
+                     (local + ["-C", "src", "fetch", "-q", "--no-tags", "../source.bundle",
+                               "refs/heads/" + source["branch"]], False),
+                     (git + ["-C", "src", "checkout", "-q", "--detach", "FETCH_HEAD"], False))
+        else:
+            steps = ((["/usr/bin/git", "init", "-q", "src"], False), (git + ["-C", "src", "remote", "add", "origin", self.clone_url], False),
+                     (git + ["-C", "src", "fetch", "-q", "--no-tags"] + ([] if self.retain_lab_source else ["--depth", "1"]) + ["origin", commit], True),
+                     (git + ["-C", "src", "checkout", "-q", "--detach", "FETCH_HEAD"], False))
         for n, (argv, net) in enumerate(steps):
             code, _ = ph("git%d" % n, argv, seconds=GIT_TIMEOUT, network=net, memory_mb=1024, tasks=64)
             if code != 0:
@@ -638,7 +673,7 @@ class Authority:
         return None
 
     # -- what the owner is asked to approve (from the verified record only) --------------------------------------------------
-    def intent(self, commit, version, review_note="", from_min=""):
+    def intent(self, commit, version, review_note="", from_min="", push=None):
         """The exact, installer-derived intent for a verified build. Raises unless the build is ready and still matches.
         ``review_note`` is the assistant's own words and is shown to the owner labelled as UNVERIFIED."""
         rec = self._state(commit) if type(commit) is str and _HEX40.fullmatch(commit) else None
@@ -649,10 +684,43 @@ class Authority:
         data = self.package_bytes(commit, rec)
         if hashlib.sha256(data).hexdigest() != rec["sha256"] or len(data) != rec["size"]:
             raise AuthorityError("verified_package_was_altered")
-        return {"commit": commit, "version": version, "sha256": rec["sha256"], "size": rec["size"],
-                "tests_passed": rec["tests_passed"], "tests_failed": rec["tests_failed"], "tests_skipped": rec["tests_skipped"],
-                "reproducible": True, "key_id": self.key_entry()["key_id"], "from_min": from_min,
-                "review_note": review_note}
+        out = {"commit": commit, "version": version, "sha256": rec["sha256"], "size": rec["size"],
+               "tests_passed": rec["tests_passed"], "tests_failed": rec["tests_failed"], "tests_skipped": rec["tests_skipped"],
+               "reproducible": True, "key_id": self.key_entry()["key_id"], "from_min": from_min,
+               "review_note": review_note}
+        if push is not None:
+            # Dev58: the same approval also pushes the exact commit (non-forced, expected remote) from the bundle the
+            # build used. Only for a local-source build, only to the branch that bundle came from.
+            src = rec.get("source") or {}
+            if (type(push) is not dict or set(push) != {"branch", "expected_remote"} or src.get("kind") != "local"
+                    or push["branch"] != src.get("branch") or type(push["expected_remote"]) is not str
+                    or not _HEX40.fullmatch(push["expected_remote"]) or push["expected_remote"] == commit):
+                raise AuthorityError("release_push_binding_invalid")
+            self.source_bundle(commit, rec)
+            out["push"] = {"branch": push["branch"], "expected_remote": push["expected_remote"],
+                           "bundle_sha256": src["bundle_sha256"]}
+        return out
+
+    def source_bundle(self, commit, rec=None):
+        """The exact source bundle a local-first build used, re-checked against its recorded SHA-256."""
+        rec = rec or self._state(commit)
+        src = (rec or {}).get("source") or {}
+        if src.get("kind") != "local":
+            raise AuthorityError("build_has_no_local_source")
+        try:
+            fd = os.open(self._dir(commit) / "source.bundle", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            raise AuthorityError("source_bundle_missing") from None
+        try:
+            size = os.fstat(fd).st_size
+            if not 0 < size <= BUNDLE_LIMIT:
+                raise AuthorityError("source_bundle_changed")
+            data = os.read(fd, size + 1)
+        finally:
+            os.close(fd)
+        if hashlib.sha256(data).hexdigest() != src.get("bundle_sha256"):
+            raise AuthorityError("source_bundle_changed")
+        return data
 
     def package_bytes(self, commit, rec=None):
         rec = rec or self._state(commit)
@@ -678,7 +746,9 @@ class Authority:
         if tagged is not None and tagged != intent["commit"]:
             raise AuthorityError("tag_exists_for_a_different_commit")
         path = self._dir(intent["commit"]) / ("stynpilot_%s_all.deb" % intent["version"])
-        self.intent(intent["commit"], intent["version"], intent.get("review_note", ""), intent["from_min"])
+        push = intent.get("push")
+        self.intent(intent["commit"], intent["version"], intent.get("review_note", ""), intent["from_min"],
+                    push=None if push is None else {"branch": push["branch"], "expected_remote": push["expected_remote"]})
         self._inspect(path, intent["version"])
 
     # -- after approval ---------------------------------------------------------------------------------------------------

@@ -262,10 +262,16 @@ class BrokerService:
                                                                               message.get("challenge"), message.get("decision"),
                                                                               **kwargs)}
             if op == "release_prepare":
+                if message.get("branch") is not None:
+                    return {"ok": True, "result": self.executor.release_prepare(message.get("commit"), message.get("version"),
+                                                                                branch=message.get("branch"))}
                 return {"ok": True, "result": self.executor.release_prepare(message.get("commit"), message.get("version"))}
             if op == "release_status":
                 return {"ok": True, "result": self.executor.release_status(message.get("commit"))}
             if op == "release_intent":
+                if message.get("push") is not None:
+                    return {"ok": True, "result": self.executor.release_intent(
+                        message.get("commit"), message.get("version"), message.get("review_note", ""), push=message["push"])}
                 return {"ok": True, "result": self.executor.release_intent(message.get("commit"), message.get("version"),
                                                                            message.get("review_note", ""))}
             if op == "release_resume":
@@ -675,8 +681,11 @@ class BrokerClient:
     def release_resume(self, request_id):
         return self._ask({"op": "release_resume", "request_id": request_id}, 900)["result"]
 
-    def release_prepare(self, commit, version):
-        return self._ask({"op": "release_prepare", "commit": commit, "version": version}, 30)["result"]
+    def release_prepare(self, commit, version, branch=None):
+        message = {"op": "release_prepare", "commit": commit, "version": version}
+        if branch is not None:
+            message["branch"] = branch
+        return self._ask(message, 60)["result"]
 
     def restore_preview(self, archive):
         return self._ask({"op": "restore_preview", "archive": archive}, 120)["result"]
@@ -699,8 +708,11 @@ class BrokerClient:
     def release_status(self, commit):
         return self._ask({"op": "release_status", "commit": commit}, 30)["result"]
 
-    def release_intent(self, commit, version, review_note=""):
-        return self._ask({"op": "release_intent", "commit": commit, "version": version, "review_note": review_note}, 30)["result"]
+    def release_intent(self, commit, version, review_note="", push=None):
+        message = {"op": "release_intent", "commit": commit, "version": version, "review_note": review_note}
+        if push is not None:
+            message["push"] = push
+        return self._ask(message, 30)["result"]
 
     def runner_admin(self, payload, proof, challenge):
         return self._ask({"op": "runner_admin", "payload": payload, "proof": proof, "challenge": challenge}, 300)["result"]

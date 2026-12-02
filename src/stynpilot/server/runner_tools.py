@@ -1143,11 +1143,15 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                  description=("Start building a StyNpilot release from an exact 40-character commit of the project's repository, on the owner's "
                               "computer: it is built twice (the packages must be identical) and the whole test suite must pass. NOTHING is "
                               "signed or published and nothing changes on the computer. version like 0.1.0~dev17. Poll "
-                              "stynpilot_release_status; when ready, call commander_request_stynpilot_release."))
-    def prepare_release(device_id: str, commit: str, version: str) -> dict:
+                              "stynpilot_release_status; when ready, call commander_request_stynpilot_release. LOCAL-FIRST "
+                              "(Dev58): give branch (work/... or test/...) of the shared stynpilot checkout that points at "
+                              "commit, and the build uses that checkout directly; nothing needs to be on GitHub first."))
+    def prepare_release(device_id: str, commit: str, version: str, branch: str = "") -> dict:
         def work(owner):
             if type(commit) is not str or not _COMMIT.fullmatch(commit):
                 raise WorkspaceError("commit_invalid")
+            if branch:
+                return broker.release_prepare(commit, version, branch)
             return broker.release_prepare(commit, version)
         return run("commander_prepare_stynpilot_release", device_id, work, write=True)
 
@@ -1167,12 +1171,22 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                               "own key, publishes it to the project's GitHub release, upgrades StyNpilot, checks it and rolls back "
                               "automatically on failure. Everything he sees (commit, hash, test result) comes from the installer's own record; "
                               "review_note (optional, max 200 plain characters) is shown labelled as an unverified assistant note. You cannot "
-                              "approve, sign, or touch the signing key or GitHub access."))
-    def request_release(device_id: str, commit: str, version: str, review_note: str = "") -> dict:
+                              "approve, sign, or touch the signing key or GitHub access. For a LOCAL-FIRST build also give "
+                              "branch (the one it was built from) and expected_remote (that branch's current commit on GitHub, "
+                              "40 zeros if new): the same single approval then first pushes the exact commit there, "
+                              "non-forced."))
+    def request_release(device_id: str, commit: str, version: str, review_note: str = "", branch: str = "",
+                        expected_remote: str = "") -> dict:
         def work(owner):
             if type(commit) is not str or not _COMMIT.fullmatch(commit):
                 raise WorkspaceError("commit_invalid")
-            intent = broker.release_intent(commit, version, review_note)
+            if branch or expected_remote:
+                if not branch or type(expected_remote) is not str or not _COMMIT.fullmatch(expected_remote):
+                    raise WorkspaceError("release_push_binding_invalid")
+                intent = broker.release_intent(commit, version, review_note,
+                                               {"branch": branch, "expected_remote": expected_remote})
+            else:
+                intent = broker.release_intent(commit, version, review_note)
             proposer = ctx.proposer
             expires = now() + timedelta(minutes=50)
             payload = {"kind": "release", "owner": owner, "device": device_id, "intent": intent,

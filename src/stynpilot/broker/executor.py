@@ -2935,11 +2935,27 @@ class Executor:
                 path, {"version": version}, self.upgrader.installed_version())
         return self.authority
 
-    def release_prepare(self, commit, version):
-        """GREEN: start building and verifying a release from an exact commit (background). Nothing is signed or published."""
-        return self._prepare_verification(commit, version, allow_current=False)
+    def release_prepare(self, commit, version, branch=None):
+        """GREEN: start building and verifying a release from an exact commit (background). Nothing is signed or published.
+        Dev58: with ``branch`` the source is the owner's shared checkout itself (that branch must point at ``commit``),
+        so nothing has to be on GitHub before the owner's single release approval."""
+        return self._prepare_verification(commit, version, allow_current=False, branch=branch)
 
-    def _prepare_verification(self, commit, version, *, allow_current):
+    def _local_release_source(self, commit, branch):
+        from .. import repo_git
+        try:
+            repo_git.validate_push(branch, commit, "0" * 40)
+        except repo_git.WorkspaceError as error:
+            raise ExecutionDenied(error.code) from None
+        if self.jobs is None:
+            raise ExecutionDenied("runner_not_available")
+        try:
+            bundle = self.jobs.export_push(self._workspace_path(repo_git.WORKSPACE), branch, commit)
+        except (JobError, repo_git.WorkspaceError) as error:
+            raise ExecutionDenied(getattr(error, "code", None) or "release_source_export_failed") from None
+        return {"branch": branch, "bundle": bundle}
+
+    def _prepare_verification(self, commit, version, *, allow_current, branch=None):
         self._no_lab_activity()
         authority = self._need_authority()
         if self._pending_release():                       # a pending release's inputs must not change under it
@@ -2961,7 +2977,9 @@ class Executor:
                 self._builds = {sha: thread for sha, thread in self._builds.items() if thread.is_alive()}
                 if self._builds:
                     raise ExecutionDenied("another_build_is_running")
-                thread = threading.Thread(target=self._build_in_background, args=(commit, version, installed), daemon=True)
+                source = self._local_release_source(commit, branch) if branch is not None else None
+                thread = threading.Thread(target=self._build_in_background, args=(commit, version, installed, source),
+                                          daemon=True)
                 self._builds[commit] = thread
                 thread.start()
         except UpgradeRefused as refused:
@@ -2970,9 +2988,12 @@ class Executor:
             raise ExecutionDenied(refused.code) from None
         return {"state": "building"}
 
-    def _build_in_background(self, commit, version, installed):
+    def _build_in_background(self, commit, version, installed, source=None):
         try:
-            self.authority.prepare(commit, version, installed)
+            if source is None:
+                self.authority.prepare(commit, version, installed)
+            else:
+                self.authority.prepare(commit, version, installed, source=source)
         except Exception:
             pass                                               # the record (written by prepare) says what happened
 
@@ -2982,10 +3003,16 @@ class Executor:
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
 
-    def release_intent(self, commit, version, review_note=""):
-        """What the owner would be asked to approve, derived ONLY from the installer's own verified build record."""
+    def release_intent(self, commit, version, review_note="", push=None):
+        """What the owner would be asked to approve, derived ONLY from the installer's own verified build record.
+        Dev58 ``push`` = {"branch", "expected_remote"}: the same approval first pushes that exact commit (non-forced)."""
         authority = self._need_authority()
         try:
+            if push is not None:
+                from .repo_push import Transport
+                if not Transport(self.dir).ready():
+                    raise ExecutionDenied("git_push_credential_unavailable")
+                return authority.intent(commit, version, review_note, push=push)
             return authority.intent(commit, version, review_note)
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
@@ -3003,8 +3030,15 @@ class Executor:
         want = payload["intent"]
         if type(want) is not dict:
             raise ExecutionDenied("plan_invalid_or_expired")
+        push = want.get("push")
         try:
-            have = authority.intent(want.get("commit"), want.get("version"), want.get("review_note", ""))
+            if push is None:
+                have = authority.intent(want.get("commit"), want.get("version"), want.get("review_note", ""))
+            elif type(push) is not dict:
+                raise ExecutionDenied("plan_invalid_or_expired")
+            else:
+                have = authority.intent(want.get("commit"), want.get("version"), want.get("review_note", ""),
+                                        push={"branch": push.get("branch"), "expected_remote": push.get("expected_remote")})
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
         if have != want:
@@ -3030,7 +3064,7 @@ class Executor:
     # The approval is RESERVED (challenge used, run recorded) before anything external happens. From then on the release is a
     # recorded transaction: authorized -> reserved -> signed -> drafted -> uploaded -> published -> started. An interruption at any
     # step leaves the transaction on disk and the approval spent; ``release_resume`` continues only that exact operation.
-    TX_STATES = ("authorized", "reserved", "signed", "drafted", "uploaded", "published", "started")
+    TX_STATES = ("authorized", "reserved", "pushed", "signed", "drafted", "uploaded", "published", "started")
     TX_LIFETIME = 24 * 3600
 
     def _tx_path(self, rid):
@@ -3210,7 +3244,10 @@ class Executor:
             if intent["from_min"] and not self.upgrader.version_ge(installed, intent["from_min"]):
                 raise ExecutionDenied("installed_version_too_old_for_this_release")
             data = self._tx_data(tx)
-            if tx["state"] == "reserved":
+            if tx["state"] == "reserved" and intent.get("push"):
+                self._release_push(intent)
+                at("pushed")
+            if tx["state"] in ("reserved", "pushed"):
                 note = ["Release approved on the owner's phone; built from commit %s." % intent["commit"][:12],
                         "Tests: %d passed, %d failed; the package built identically twice." % (intent["tests_passed"], intent["tests_failed"])]
                 manifest = authority.manifest_for(intent, note)
@@ -3241,6 +3278,25 @@ class Executor:
         return {"ok": None, "pending": True, "started": True, "request_id": rid, "unit": unit,
                 "from_version": installed, "to_version": manifest["version"],
                 "backup_scope": "installer_records_and_a_full_copy_of_the_current_version"}
+
+    def _release_push(self, intent):
+        """Dev58: the approved, non-forced push of the exact commit from the very bundle the build used. A resumed release
+        whose push already landed sees the branch at ``commit``: pushing again with that as the expected value is a
+        no-op that proves it; anything else stops (nothing is forced)."""
+        from .. import repo_git
+        from .repo_push import Transport
+        push, commit = intent["push"], intent["commit"]
+        bundle = self.authority.source_bundle(commit)
+        if hashlib.sha256(bundle).hexdigest() != push["bundle_sha256"]:
+            raise AuthorityError("source_bundle_changed")
+        transport = Transport(self.dir)
+        try:
+            transport.publish(bundle, push["branch"], commit, push["expected_remote"])
+        except repo_git.WorkspaceError as first:
+            try:
+                transport.publish(bundle, push["branch"], commit, commit)
+            except repo_git.WorkspaceError:
+                raise ExecutionDenied("release_push_" + str(first.code if hasattr(first, "code") else first)[:40]) from None
 
     def _release_start_upgrade(self, tx, manifest, signature):
         rid = tx["rid"]

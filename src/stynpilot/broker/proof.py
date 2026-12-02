@@ -229,6 +229,13 @@ def render_summary(payload):
                  % str(i.get("key_id")),
                  "Nothing is signed or published before you approve. The signing key and the GitHub access never leave this computer.",
                  "This replaces only StyNpilot's own program files. Your settings, approvals and sign-in setup are not touched."]
+        push = i.get("push")
+        if isinstance(push, dict):
+            lines.insert(1, "Built from this computer's own StyNpilot checkout (branch %s). Approving also pushes that exact "
+                            "commit to GitHub first: a normal, non-forced push that only succeeds if the branch is still at %s "
+                            "(%s). No other branch, tag or history is changed." % (
+                                str(push.get("branch")), str(push.get("expected_remote"))[:12],
+                                "new branch" if push.get("expected_remote") == "0" * 40 else "its current commit"))
         if i.get("review_note"):
             lines.append("Reviewer note (written by an assistant, not verified by StyNpilot): %s" % str(i["review_note"]))
         lines.append("Expires %s UTC." % str(payload.get("expires_at")).replace("T", " ").rstrip("Z"))

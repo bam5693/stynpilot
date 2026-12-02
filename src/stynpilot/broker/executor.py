@@ -2948,6 +2948,35 @@ class Executor:
             except publishing.PublishRefused as error:
                 raise ExecutionDenied(error.code) from None
             return self._project_publish(request, data)
+        if call == "project_fetch":
+            # Dev62 GREEN: import or sync one branch of a project's owner-registered repository into the caller's OWN
+            # private checkout, as work/import-<destination>-<branch> (create or fast-forward only; files untouched).
+            from .. import repo_git
+            from . import publishing
+            from .repo_push import Transport
+            if (set(args) != {"client", "project", "destination", "branch", "expected"} or type(client) is not str
+                    or not lab.CLIENT.fullmatch(client)):
+                raise ExecutionDenied("runner_call_invalid")
+            data = publishing.record(self.dir, args["project"], args["destination"])
+            if data is None:
+                raise ExecutionDenied("publish_destination_not_registered")
+            try:
+                repo_git.validate_publish(args["branch"], "1" * 40, args["expected"])
+            except repo_git.WorkspaceError as error:
+                raise ExecutionDenied(error.code) from None
+            if self.jobs is None or not self.jobs.enabled():
+                raise ExecutionDenied("jobs_not_available")
+            own = self._workspace_path(repo_git.project_workspaces.private_name(args["project"], client))
+            if not self.jobs.workspace_allowed(own, client):
+                raise ExecutionDenied("workspace_not_authorized")
+            try:
+                commit, bundle = Transport(self.dir).fetch_project(data, args["branch"])
+                job = self.jobs.import_bundle(own, bundle, commit, publishing.import_branch(args["destination"],
+                                                                                        args["branch"]),
+                                         args["expected"])
+            except (JobError, repo_git.WorkspaceError) as error:
+                raise ExecutionDenied(getattr(error, "code", "git_fetch_failed")) from None
+            return {"ok": True, "workspace": os.path.basename(own), "remote_commit": commit, **job}
         if call == "workspaces":
             return {"workspaces": [{"name": name_of(w["path"]), "enrolled_at": w["enrolled_at"]}
                                    for w in jobs.workspaces() if visible(w["path"])]}

@@ -771,6 +771,20 @@ class JobRunner:
         job = self._start(real, repo_git.PROMOTE_IMPORT, argv, limits, 60, input_data=bundle)
         return {"job_id": job["job_id"], "branch": branch, "commit": commit, "bundle_sha256": digest}
 
+    @_fenced
+    def import_bundle(self, target, bundle, commit, branch, expected):
+        """Dev62: land a bundle fetched from a project's registered repository in an assistant's OWN private checkout
+        as a work/ branch (create, or fast-forward only). HEAD, the index and the files are never touched."""
+        if repo_git.generic_project(os.path.basename(target)) is None:
+            raise JobError("git_import_workspace_invalid")
+        real = self._workspace_ok(target)
+        digest = hashlib.sha256(bundle).hexdigest()
+        limits = {"seconds": 120, "memory_mb": 768, "tasks": 32, "writes": True}
+        argv = [self.python, "-IB", "-c", runner._GIT_WORKER[-1], repo_git.PROMOTE_IMPORT, branch, expected, commit,
+                digest]
+        job = self._start(real, repo_git.PROMOTE_IMPORT, argv, limits, 120, input_data=bundle)
+        return {"job_id": job["job_id"], "branch": branch, "commit": commit, "bundle_sha256": digest}
+
     def _export_bundle(self, workspace, argv, label="git_push"):
         self.require_ready()
         real = self._workspace_ok(workspace)

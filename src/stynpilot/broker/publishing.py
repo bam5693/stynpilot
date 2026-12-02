@@ -200,6 +200,13 @@ def check_publish(payload, state):
     return data
 
 
+def import_branch(destination, branch):
+    """The local work/ branch a fetched remote branch lands on, e.g. github + main -> work/import-github-main."""
+    import re as _re
+    slug = _re.sub(r"[^a-z0-9_-]+", "-", ("import-%s-%s" % (destination, branch)).lower()).strip("-")[:64].rstrip("-")
+    return "work/" + slug
+
+
 def routine_allowed(data, branch):
     return bool(data.get("routine")) and type(branch) is str and bool(ROUTINE_BRANCH.fullmatch(branch))
 

@@ -118,7 +118,11 @@ class KeepAliveTests(startup.StartupTests if startup is not None and startup.run
         import socket
         request = ("GET /.well-known/oauth-protected-resource/mcp HTTP/1.1\r\nHost: %s\r\n"
                    "Connection: keep-alive\r\n\r\n" % startup.HOST).encode()
-        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as conn:
+        try:
+            conn = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        except OSError as error:                             # a sandbox without IPv4 sockets
+            self.skipTest("no TCP sockets here: %s" % error)
+        with conn:
             conn.sendall(request)
             self.assertIn(b"200 OK", conn.recv(65536))
             time.sleep(6.5)                                  # past the old 5 s keep-alive

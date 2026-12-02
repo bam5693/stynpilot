@@ -317,6 +317,14 @@ class PublishPush(EmptyInput):
     expected: CommitId = Field(description="The branch's current commit on the remote, or 40 zeros for a new branch")
 
 
+class ProjectFetch(EmptyInput):
+    project: ProjectName
+    destination: DestinationName
+    branch: str = Field(max_length=200, description="Remote branch to import, e.g. main")
+    expected: CommitId = Field(default="0" * 40, description="Current commit of work/import-<destination>-<branch> "
+                                                             "in your private checkout, or 40 zeros the first time")
+
+
 class USBEject(EmptyInput):
     device: str = Field(pattern=r"^sd[a-z]{1,2}$", description="The drive from usb.devices, e.g. sdb")
 

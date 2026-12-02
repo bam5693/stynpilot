@@ -2192,6 +2192,17 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return _publish_request(device_id, "publish.push", publishing.PUBLISH, "%s.%s" % (project, destination),
                                 body, "publish-%s-%s" % (project, branch.replace("/", "-")[:40]))
 
+    def project_fetch(device_id, project, destination, branch, expected="0" * 40):
+        """GREEN for a member of the project: bring a branch of its registered repository into the caller's own private
+        checkout as work/import-<destination>-<branch> (import a project, or sync it later). Returns the import job."""
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            return broker.runner("project_fetch", {"client": ctx.client, "project": project,
+                                                   "destination": destination, "branch": branch,
+                                                   "expected": expected})
+        return run("project.fetch", device_id, work, write=True)
+
     # -- Dev61: monitoring, USB, games ---------------------------------------------------------------------------
     def monitor_alerts(device_id):
         def work(_):
@@ -3342,6 +3353,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         capabilities.Operation("publish.remove-destination", 1, "YELLOW", "workspace.propose",
                                capabilities.PublishDestinationRemove, remove_publish_destination),
         capabilities.Operation("publish.push", 1, "GREEN", "workspace.propose", capabilities.PublishPush, publish_push),
+        capabilities.Operation("project.fetch", 1, "GREEN", "workspace.propose", capabilities.ProjectFetch,
+                               project_fetch),
         capabilities.Operation("monitor.alerts", 1, "GREEN", "health.read", capabilities.EmptyInput, monitor_alerts),
         capabilities.Operation("monitor.check", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, monitor_check),
         capabilities.Operation("usb.devices", 1, "GREEN", "health.read", capabilities.EmptyInput, usb_list),

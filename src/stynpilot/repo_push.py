@@ -149,6 +149,50 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
             raise repo_git.WorkspaceError("git_push_outcome_unverified")
 
 
+def fetch_bundle(provider, remote, branch, token):
+    """Dev62: one branch of an owner-registered repository, as a full-history bundle (no workspace, no hooks, no
+    config, no credentials kept). Returns (commit, bundle bytes)."""
+    from .broker import publishing
+    try:
+        exact = publishing.check_url(provider, remote)
+    except publishing.PublishRefused:
+        exact = None
+    if (exact != remote or not re.fullmatch(publishing.PROVIDERS[provider][1], token)
+            or remote in (repo_git.ORIGIN, repo_git.DECKPLAY_ORIGIN, gitlab_service.ORIGIN)):
+        raise repo_git.WorkspaceError("git_fetch_binding_invalid")
+    repo_git.validate_publish(branch, "1" * 40, ZERO)
+    ref = "refs/heads/" + branch
+    with tempfile.TemporaryDirectory(prefix="stynpilot-fetch-") as scratch:
+        folder = Path(scratch)
+        repository = folder / "transport.git"
+        auth = base64.b64encode((publishing.PROVIDERS[provider][2] + ":" + token).encode("ascii")).decode("ascii")
+        auth_config = folder / "auth.conf"
+        fd = os.open(auth_config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as config:
+            config.write('[http "' + remote + '"]\n\textraHeader = Authorization: Basic ' + auth + '\n')
+        commands = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
+                    "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false", "-c", "credential.helper=",
+                    "-c", "include.path=" + str(auth_config)]
+
+        def git(*args, timeout=120):
+            return subprocess.run(commands + list(args), cwd=folder, env=repo_git._ENV, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+                                  check=True).stdout
+
+        git("init", "--bare", "--quiet", "--template=", str(repository))
+        commands.append("--git-dir=" + str(repository))
+        git("fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--", remote,
+            ref + ":" + ref, timeout=600)
+        commit = git("rev-parse", "--verify", ref + "^{commit}").strip().decode("ascii")
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise repo_git.WorkspaceError("git_fetch_outcome_unverified")
+        archive = folder / "fetch.bundle"
+        git("bundle", "create", str(archive), ref, timeout=600)
+        if not 0 < archive.stat().st_size <= repo_git.BUNDLE_LIMIT:
+            raise repo_git.WorkspaceError("git_fetch_too_large")
+        return commit, archive.read_bytes()
+
+
 def main():
     try:
         if sys.argv[1:2] == ["deckplay"]:
@@ -160,6 +204,14 @@ def main():
             token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / name).read_text("ascii").strip()
             push_bundle(sys.stdin.buffer.read(repo_git.BUNDLE_LIMIT + 1), branch, commit, expected, token,
                         remote=remote, deckplay=DeckPlayPublication(tree, parent, anchor))
+            return 0
+        if sys.argv[1:2] == ["fetch"]:
+            # Dev62: read one branch of an owner-registered repository for a project import/sync.
+            provider, remote, branch = sys.argv[2:]
+            token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "publish").read_text("ascii").strip()
+            commit, bundle = fetch_bundle(provider, remote, branch, token)
+            sys.stdout.buffer.write(commit.encode("ascii") + b"\n" + bundle)
+            sys.stdout.buffer.flush()
             return 0
         if sys.argv[1:2] == ["project"]:
             # Dev62: an owner-registered destination of another project (publishing.py), one exact push.

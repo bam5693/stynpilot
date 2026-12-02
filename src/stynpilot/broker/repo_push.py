@@ -99,6 +99,29 @@ class Transport:
             except FileNotFoundError:
                 pass
 
+    def fetch_project(self, data, branch):
+        """Dev62: one branch of a project's registered repository as (commit, full-history bundle)."""
+        from . import publishing
+        repo_git.validate_publish(branch, "1" * 40, "0" * 40)
+        if publishing.check_url(data["provider"], data["url"]) != data["url"]:
+            raise repo_git.WorkspaceError("git_fetch_binding_invalid")
+        state = self.credential.parent
+        name = "project-fetch-" + secrets.token_hex(12)
+        vault._write_atomic(state, name, data["token"].encode("ascii") + b"\n")
+        try:
+            out = self._sandboxed(bundle=b"", credential_name="publish", credential_path=state / name,
+                                  arguments=["fetch", data["provider"], data["url"], branch], capture=True,
+                                  seconds=660)
+        finally:
+            try:
+                (state / name).unlink()
+            except FileNotFoundError:
+                pass
+        head, sep, bundle = out.partition(b"\n")
+        if not sep or not re.fullmatch(rb"[0-9a-f]{40}", head) or not 0 < len(bundle) <= repo_git.BUNDLE_LIMIT:
+            raise repo_git.WorkspaceError("git_fetch_outcome_unverified")
+        return head.decode("ascii"), bundle
+
     _MIRROR_ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';"
                      "sys.path.insert(0,'/usr/lib/stynpilot/lib');"
                      "from stynpilot.repo_mirror import main;raise SystemExit(main())")
@@ -141,14 +164,18 @@ class Transport:
             return {"ok": False, "error": "mirror_outcome_unverified", "destinations": {}, "unverified": True}
         return out
 
-    def _sandboxed(self, bundle, credential_name, credential_path, arguments):
+    def _sandboxed(self, bundle, credential_name, credential_path, arguments, *, capture=False, seconds=130):
+        """``capture``/``seconds``: Dev62 fetches return their bundle on stdout and may take longer (bigger limits)."""
         unit = "stynpilot-repo-push-" + secrets.token_hex(12)
+        big = seconds > 130
         properties = (
             "DynamicUser=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes",
             "NoNewPrivileges=yes", "ProtectControlGroups=yes", "ProtectKernelTunables=yes",
             "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "UMask=0077", "KillMode=control-group",
-            "TimeoutStartSec=10s", "TimeoutStopSec=5s", "RuntimeMaxSec=130s", "MemoryMax=1G", "MemorySwapMax=0", "TasksMax=32",
-            "CPUQuota=200%", "LimitCORE=0", "LimitFSIZE=64M", "TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=128M",
+            "TimeoutStartSec=10s", "TimeoutStopSec=5s", "RuntimeMaxSec=%ds" % seconds,
+            "MemoryMax=%s" % ("2G" if big else "1G"), "MemorySwapMax=0", "TasksMax=32", "CPUQuota=200%", "LimitCORE=0",
+            "LimitFSIZE=%s" % ("1G" if big else "64M"),
+            "TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=%s" % ("2G" if big else "128M"),
             "InaccessiblePaths=-/var/lib/stynpilot-installer -/run/stynpilot",
             "LoadCredential=%s:%s" % (credential_name, credential_path),
         )
@@ -156,8 +183,9 @@ class Transport:
         command.extend("--property=" + prop for prop in properties)
         command.extend(["--", "/usr/bin/python3", "-IB", "-c", _ENTRY, *arguments])
         try:
-            result = self.run(command, input=bundle, env=_ENV, timeout=140,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            result = self.run(command, input=bundle, env=_ENV, timeout=seconds + 10,
+                              stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              check=False)
         except (OSError, subprocess.SubprocessError):
             try:
                 self.run(["/usr/bin/systemctl", "stop", unit + ".service"], env=_ENV, timeout=8,
@@ -167,3 +195,4 @@ class Transport:
             raise repo_git.WorkspaceError("git_push_outcome_unverified") from None
         if result.returncode:
             raise repo_git.WorkspaceError("git_push_refused_or_unverified")
+        return result.stdout if capture else None

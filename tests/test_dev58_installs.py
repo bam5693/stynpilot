@@ -1,9 +1,7 @@
 """Dev58: phone-approvable engine installs. A signed archive's polkit rule is recognized only in one exact shape."""
 import os
-import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 
 from stynpilot.broker import apt
 
@@ -20,19 +18,48 @@ polkit.addRule(function(action, subject) {
 PATH = "/usr/share/polkit-1/rules.d/60-libvirt.rules"
 
 
+def _tar(entries):
+    """A gzip tar built in memory (root-owned entries): no directory walking, so it also works inside the job
+    sandbox, whose syscall filter refuses some calls tar makes when it stats real folders."""
+    import gzip
+    import io
+    import tarfile
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        for name, data in entries:
+            info = tarfile.TarInfo(name)
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            if data is None:
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(info)
+            else:
+                info.size, info.mode = len(data), 0o644
+                tar.addfile(info, io.BytesIO(data))
+    return gzip.compress(raw.getvalue(), mtime=0)
+
+
 def build(files):
-    root = Path(tempfile.mkdtemp())
-    (root / "DEBIAN").mkdir()
-    (root / "DEBIAN" / "control").write_text("Package: t\nVersion: 1\nArchitecture: all\nMaintainer: t <t@t>\n"
-                                             "Description: t\n")
-    for path, data in files.items():
-        target = root / path.lstrip("/")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        os.chmod(target, 0o644)
-    out = str(root) + ".deb"
-    subprocess.run(["dpkg-deb", "--root-owner-group", "-b", str(root), out], check=True, capture_output=True)
-    return out
+    """A minimal, valid .deb (ar: debian-binary, control.tar.gz, data.tar.gz) written without dpkg-deb -b."""
+    control = _tar([("./", None), ("./control", b"Package: t\nVersion: 1\nArchitecture: all\nMaintainer: t <t@t>\n"
+                                               b"Description: t\n")])
+    entries, folders = [("./", None)], set()
+    for path in files:
+        parts = path.strip("/").split("/")[:-1]
+        for n in range(1, len(parts) + 1):
+            folders.add("./" + "/".join(parts[:n]) + "/")
+    entries += [(folder, None) for folder in sorted(folders)]
+    entries += [("." + path, data) for path, data in files.items()]
+    members = [(b"debian-binary", b"2.0\n"), (b"control.tar.gz", control), (b"data.tar.gz", _tar(entries))]
+    out = b"!<arch>\n"
+    for name, data in members:
+        out += b"%-16s%-12d%-6d%-6d%-8s%-10d`\n" % (name, 0, 0, 0, b"100644", len(data)) + data
+        if len(data) % 2:
+            out += b"\n"
+    fd, target = tempfile.mkstemp(suffix=".deb")
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(out)
+    return target
 
 
 @unittest.skipUnless(os.access("/usr/bin/dpkg-deb", os.X_OK), "dpkg-deb not installed")

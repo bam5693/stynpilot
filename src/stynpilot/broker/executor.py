@@ -612,8 +612,11 @@ class Executor:
             elevated = bool(reviewed_hooks)
             files = {"hashes": hashes, "elevated": elevated, "apt_policy": policy}
             if elevated:
+                kinds = ["package-manager hooks that can run as root in later APT transactions"
+                         if " APT hook " in " %s " % hook[2] else "the reviewed polkit rule listed above"
+                         for hook in reviewed_hooks]
                 summary += ["Approve this signed Ubuntu transaction with an enrolled passkey.",
-                            "It registers package-manager hooks that can run as root in later APT transactions.",
+                            "It registers %s." % " and ".join(sorted(set(kinds))),
                             "A rollback can remove a newly installed hook and its package. Effects from hooks and "
                             "package scripts may require separate recovery."]
             if protected and not elevated:
@@ -3406,19 +3409,18 @@ class Executor:
         path = self._workspace_path(workspace)
         if not any(row["path"] == path for row in self.jobs.workspaces()):
             raise service_profiles.ProfileError("container_workspace_not_authorized")
+        # Dev58: the installer runs with ProtectHome=yes, so it cannot (and must not) open workspace files itself; live
+        # Dev57 refused every grant with container_compose_file_missing. The owner-identity helper reads them
+        # fd-relative (regular, single-link, same file system, no links, bounded) and the digest is unchanged.
+        try:
+            compose, env = self.jobs.compose_files(path, rel)
+        except JobError as error:
+            code = str(getattr(error, "code", None) or error)
+            known = ("container_compose_file_missing", "container_file_is_a_link", "container_compose_file_unreadable",
+                     "container_target_invalid")
+            raise service_profiles.ProfileError(code if code in known else "container_compose_file_unreadable") from None
         digest = hashlib.sha256(b"stynpilot-compose-v1\0")
-        for name in (rel, os.path.join(os.path.dirname(rel), ".env")):
-            full = os.path.join(path, name)
-            if os.path.realpath(full) != os.path.normpath(full):
-                raise service_profiles.ProfileError("container_file_is_a_link")
-            try:
-                data = _read_plain(full, 262144)
-            except FileNotFoundError:
-                if name == rel:
-                    raise service_profiles.ProfileError("container_compose_file_missing") from None
-                data = b""
-            except OSError:
-                raise service_profiles.ProfileError("container_compose_file_unreadable") from None
+        for data in (compose, env or b""):
             digest.update(hashlib.sha256(data).digest())
         return digest.hexdigest()
 
@@ -4298,7 +4300,7 @@ class Executor:
             if cancelled is not None and cancelled():
                 raise ExecutionDenied("install_preview_cancelled")
             hooks = self._reviewed_hooks(pins, protected, cache)
-            notes += ["%s ships APT hook %s, which starts %s." % hook[:3] for hook in hooks]
+            notes += ["%s ships %s (%s)." % (hook[0], hook[1], hook[2]) for hook in hooks]
             return notes, protected, hashes, hooks
         finally:
             shutil.rmtree(cache, ignore_errors=True)
@@ -4314,10 +4316,23 @@ class Executor:
         for name in sorted({name for name, _, _ in protected}):
             archive, = cache.glob("%s_*.deb" % name)
             paths = [path for owner, _, path in protected if owner == name]
-            found = apt.reviewed_install_hooks(archive, paths)
-            if found is None:
-                return []
-            hooks.extend((name, path, program, digest) for path, (program, digest) in sorted(found.items()))
+            # Dev58: besides declarative APT hooks, a narrowly recognized polkit rule (one allow-listed action for one
+            # allow-listed group) is reviewable on the phone; every protected file must be one or the other.
+            rules = [path for path in paths if path.startswith("/usr/share/polkit-1/rules.d/")]
+            others = [path for path in paths if path not in rules]
+            found = {}
+            if others:
+                apt_hooks = apt.reviewed_install_hooks(archive, others)
+                if apt_hooks is None:
+                    return []
+                found.update({path: ("APT hook that starts " + program, digest)
+                              for path, (program, digest) in apt_hooks.items()})
+            if rules:
+                polkit = apt.reviewed_polkit_rules(archive, rules)
+                if polkit is None:
+                    return []
+                found.update(polkit)
+            hooks.extend((name, path, what, digest) for path, (what, digest) in sorted(found.items()))
         return hooks
 
     def _install_apt(self, rid, content, *, routine=None, routine_updates=False, reviewed_hashes=None, elevated=False,
@@ -4529,7 +4544,8 @@ class Executor:
             for item in manifest["files"].values():
                 if _sha256(root / "files" / item["copy"]) != item["sha256"]:
                     raise ExecutionDenied("backup_damaged")
-            if any(not apt._APT_HOOK_CONF.fullmatch(path) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+            if any(not (apt._APT_HOOK_CONF.fullmatch(path) or apt._POLKIT_RULE_PATH.fullmatch(path))
+                   or not re.fullmatch(r"[a-f0-9]{64}", digest)
                    for path, digest in manifest.get("created_hooks", {}).items()):
                 raise ExecutionDenied("backup_damaged")
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -4595,7 +4611,8 @@ class Executor:
         try:
             for path, expected in hooks.items():
                 target = self.file_root / path.lstrip("/")
-                if not apt._APT_HOOK_CONF.fullmatch(path) or target.parent.resolve() != target.parent:
+                if not (apt._APT_HOOK_CONF.fullmatch(path) or apt._POLKIT_RULE_PATH.fullmatch(path)) \
+                        or target.parent.resolve() != target.parent:
                     return False
                 try:
                     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)

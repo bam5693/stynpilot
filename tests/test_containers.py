@@ -73,6 +73,19 @@ class ContainerGrantFlow(unittest.TestCase):
         self.addCleanup(lambda: os.close(self.executor._alive))
         self.executor.jobs = Mock(projects_dir=str(self.projects),
                                   workspaces=Mock(return_value=[{"path": str(self.projects / "shop")}]))
+        # Dev58: the installer reads compose files only through the owner-identity helper (ProtectHome=yes);
+        # here the REAL helper operation runs in-process in place of the systemd-run hop.
+        from stynpilot import projects_helper
+        from stynpilot.broker.jobs import JobError, JobRunner
+        home = str(Path(temp.name))
+
+        def ask(op, _timeout=None, **fields):
+            try:
+                return projects_helper.OPS[op](dict(fields, op=op, home=home, projects=str(self.projects)))
+            except projects_helper.Refuse as refused:
+                raise JobError(str(refused)) from None
+        fake = SimpleNamespace(_workspace_ok=lambda path: path, _ask=ask)
+        self.executor.jobs.compose_files = lambda path, rel: JobRunner.compose_files(fake, path, rel)
         self.service = BrokerService(socket_path=self.state / "socket", executor=self.executor, allowed_uid=1)
 
     def runner(self, call, args, confirm=None):
@@ -105,6 +118,27 @@ class ContainerGrantFlow(unittest.TestCase):
         (self.projects / "shop" / ".env").write_text("TOKEN=x\n")
         self.assertEqual(self.runner("container_admit", args, confirm=lambda: AUTHORITY)["error"],
                          "container_profile_inactive_or_changed")
+
+    def test_compose_files_are_read_owner_side_with_links_refused(self):
+        """Dev58: live Dev57 refused every grant (container_compose_file_missing) because the installer cannot see
+        the owner's home. Nested folders work; links, missing files and escapes are refused with stable reasons."""
+        deploy = self.projects / "shop" / "deploy"
+        deploy.mkdir()
+        (deploy / "compose.yaml").write_text("services: {}\n")
+        self.assertTrue(self.runner("container_digest", {"target": "shop:deploy/compose.yaml"})["ok"])
+        self.assertEqual(self.runner("container_digest", {"target": "shop:missing/compose.yaml"})["error"],
+                         "container_compose_file_missing")
+        secret = Path(self.projects).parent / "secret.yaml"
+        secret.write_text("services: {}\n")
+        os.symlink(secret, self.projects / "shop" / "compose.override.yaml")
+        self.assertEqual(self.runner("container_digest", {"target": "shop:compose.override.yaml"})["error"],
+                         "container_compose_file_unreadable")
+        os.symlink(Path(self.projects).parent, self.projects / "shop" / "linked")
+        self.assertEqual(self.runner("container_digest", {"target": "shop:linked/secret.yaml"})["error"],
+                         "container_target_invalid")
+        os.symlink(deploy, self.projects / "shop" / "alias")
+        self.assertEqual(self.runner("container_digest", {"target": "shop:alias/compose.yaml"})["error"],
+                         "container_file_is_a_link")
 
 
 if __name__ == "__main__":

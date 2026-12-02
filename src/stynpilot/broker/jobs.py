@@ -353,6 +353,28 @@ class JobRunner:
             raise JobError("dependency_snapshot_invalid")
         return files, answer["npmrc"]
 
+    def compose_files(self, path, rel):
+        """Dev58: a compose file and its sibling .env as owner-read byte snapshots (the installer has ProtectHome=yes
+        and never opens workspace paths). Returns (compose bytes, .env bytes or None)."""
+        import base64
+        import hashlib
+        real = self._workspace_ok(path)
+        answer = self._ask("compose_files", 20, name=os.path.basename(real), rel=rel)
+        out = []
+        for key in ("compose", "env"):
+            entry = answer.get(key) if type(answer) is dict else None
+            if entry is None and key == "env":
+                out.append(None)
+                continue
+            try:
+                data = base64.b64decode((entry or {}).get("data", ""), validate=True)
+            except (ValueError, TypeError):
+                raise JobError("container_compose_snapshot_invalid") from None
+            if type(entry) is not dict or hashlib.sha256(data).hexdigest() != entry.get("sha256") or len(data) > 262144:
+                raise JobError("container_compose_snapshot_invalid")
+            out.append(data)
+        return out[0], out[1]
+
     def claimed_paths(self, path, names):
         """Dev43 #5: absolute paths of the board-claimed files/folders a delegated coding job may write, each checked
         owner-side (no links, plain file or folder, same file system). Root never opens the workspace itself."""

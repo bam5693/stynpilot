@@ -98,7 +98,7 @@ class SystemdHelper:
         # Preview and publication staging only READ the owner's archives; they never write the projects folder.
         writable = ((request.get("home") if operation == "prepare" else request.get("projects"))
                     if operation not in ("deckplay_snapshot_preview", "deckplay_publication_stage", "dependency_files",
-                                         "claimed_paths")
+                                         "claimed_paths", "compose_files")
                     else None)
         dispatch = request.get("dispatch") if operation == "deckplay_snapshot_checkout" else None
         unit = checkout_unit(request.get("checkout_job")).removesuffix(".service") if dispatch else "stynpilot-projects-helper-" + secrets.token_hex(8)
@@ -117,7 +117,7 @@ class SystemdHelper:
                     "-p", "CPUQuota=200%", "-p", "LimitFSIZE=64M", "-p", "KillMode=control-group", "-p", "UMask=0077"]
         if operation in ("deckplay_snapshot_preview", "deckplay_snapshot_checkout", "deckplay_publication_stage"):
             cmd += ["-p", "LimitCORE=0", "-p", "TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=256M,mode=1777"]
-        if operation == "dependency_files":         # Dev43: a read-only snapshot of two files; nothing else
+        if operation in ("dependency_files", "compose_files"):   # read-only snapshots of two files; nothing else
             cmd += ["-p", "LimitCORE=0", "-p", "MemoryMax=128M", "-p", "TasksMax=8", "-p", "PrivateDevices=yes"]
         if operation == "claimed_paths":            # Dev43 #5: stat-only checks of a few paths; nothing else
             cmd += ["-p", "LimitCORE=0", "-p", "MemoryMax=64M", "-p", "TasksMax=8", "-p", "PrivateDevices=yes"]

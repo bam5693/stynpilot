@@ -864,7 +864,56 @@ def op_claimed_paths(request):
     return {"kinds": kinds}
 
 
-OPS = {"python_lock": op_python_lock, "dependency_files": op_dependency_files, "claimed_paths": op_claimed_paths, "prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
+_COMPOSE_PART = re.compile(r"[A-Za-z0-9._-]{1,64}")
+COMPOSE_LIMIT = 262144
+
+
+def op_compose_files(request):
+    """Dev58: the owner-uid, fd-relative read of one compose file and its sibling ``.env`` inside an enrolled workspace,
+    for the installer's container grant digest. The installer runs with ProtectHome=yes and never opens workspace
+    paths; it gets these bounded byte snapshots (regular, single-link files on the workspace's file system; no links)."""
+    import base64
+    import hashlib
+    rel = request.get("rel")
+    parts = rel.split("/") if type(rel) is str else []
+    if not 1 <= len(parts) <= 5 or any(not _COMPOSE_PART.fullmatch(p) or p in (".", "..") for p in parts):
+        raise Refuse("container_target_invalid")
+    path = _workspace(request)
+    rootfd, info = _open_root(path)
+    fd = rootfd
+    try:
+        for part in parts[:-1]:
+            try:
+                nxt = os.open(part, _DIR, dir_fd=fd)
+            except FileNotFoundError:
+                raise Refuse("container_compose_file_missing") from None
+            except OSError:
+                raise Refuse("container_file_is_a_link") from None
+            if fd != rootfd:
+                os.close(fd)
+            fd = nxt
+            if os.fstat(fd).st_dev != info.st_dev:
+                raise Refuse("container_compose_file_unreadable")
+        out = {}
+        for key, name in (("compose", parts[-1]), ("env", ".env")):
+            try:
+                data = _snapshot(fd, info.st_dev, name, COMPOSE_LIMIT)
+            except Refuse as refused:
+                if str(refused) == "dependency_file_missing" or getattr(refused, "code", None) == "dependency_file_missing":
+                    if key == "compose":
+                        raise Refuse("container_compose_file_missing") from None
+                    out[key] = None                               # no .env: digested as empty, as before
+                    continue
+                raise Refuse("container_compose_file_unreadable") from None
+            out[key] = {"sha256": hashlib.sha256(data).hexdigest(), "data": base64.b64encode(data).decode("ascii")}
+        return out
+    finally:
+        if fd != rootfd:
+            os.close(fd)
+        os.close(rootfd)
+
+
+OPS = {"python_lock": op_python_lock, "dependency_files": op_dependency_files, "compose_files": op_compose_files, "claimed_paths": op_claimed_paths, "prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
        "private_enroll": op_private_enroll, "grant": op_grant, "unenroll": op_unenroll, "protected": op_protected, "import_checkout": op_import_checkout,
        "deckplay_snapshot_preview": op_deckplay_snapshot_preview, "deckplay_snapshot_checkout": op_deckplay_snapshot_checkout,
        "deckplay_checkout_cleanup": op_deckplay_checkout_cleanup, "archive_receive": op_archive_receive,

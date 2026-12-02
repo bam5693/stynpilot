@@ -527,6 +527,65 @@ def reviewed_install_hooks(archive, paths):
     return configs if set(configs) == wanted and {value[0] for value in configs.values()} <= programs else None
 
 
+# Dev58: polkit rules a reviewed catalog package may install from the signed Ubuntu archive. Only this exact shape is
+# recognized: one rule that answers YES for ONE allow-listed action to members of ONE allow-listed group, and nothing
+# else. Anything different (other actions, users, conditions, code) is not recognized and stays native-owner review.
+_POLKIT_RULE_PATH = re.compile(r"/usr/share/polkit-1/rules\.d/[0-9]{2}-[a-z0-9][a-z0-9.-]{0,60}\.rules\Z")
+REVIEWED_POLKIT_GRANTS = {("org.libvirt.unix.manage", "libvirt"):
+                          "members of the 'libvirt' group may manage the system virtual-machine service without a "
+                          "password (StyNpilot never adds anyone to that group)"}
+_POLKIT_RULE_BODY = re.compile(
+    r'polkit\.addRule\(function\(action, subject\) \{ if \(action\.id == "(?P<action>[a-z0-9.]{1,80})" && '
+    r'subject\.isInGroup\("(?P<group>[a-z_][a-z0-9_-]{0,31})"\)\) \{ return polkit\.Result\.YES; \} \}\);\Z')
+
+
+def _polkit_body(raw):
+    text = raw.decode("ascii")
+    kept = [line.split("//", 1)[0] if line.lstrip().startswith("//") else line for line in text.splitlines()]
+    body = " ".join(" ".join(kept).split())
+    for a, b in (("( ", "("), (" )", ")"), ("{ ", "{ "), (" ;", ";")):
+        body = body.replace(a, b)
+    return body
+
+
+def reviewed_polkit_rules(archive, paths):
+    """Recognize polkit rule files (``paths``) in a signed archive that only grant an allow-listed action to an
+    allow-listed group. Returns {path: (description, sha256)} or None when any file is not exactly that."""
+    wanted = set(paths)
+    if not wanted or any(not _POLKIT_RULE_PATH.fullmatch(path) for path in wanted):
+        return None
+    found, seen = {}, set()
+    with subprocess.Popen(["/usr/bin/dpkg-deb", "--fsys-tarfile", archive], env=ENV,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as entries:
+                for member in entries:
+                    path = "/" + member.name.removeprefix("./").rstrip("/")
+                    if member.isdir():
+                        continue
+                    if path in seen:
+                        return None
+                    seen.add(path)
+                    if path not in wanted:
+                        continue
+                    if not (member.isfile() and member.uid == 0 and not member.mode & 0o7022
+                            and 0 < member.size <= 4096):
+                        return None
+                    raw = entries.extractfile(member).read()
+                    match = _POLKIT_RULE_BODY.fullmatch(_polkit_body(raw))
+                    grant = (match["action"], match["group"]) if match else None
+                    if grant not in REVIEWED_POLKIT_GRANTS:
+                        return None
+                    found[path] = ("polkit rule: " + REVIEWED_POLKIT_GRANTS[grant], hashlib.sha256(raw).hexdigest())
+        except (OSError, UnicodeError, tarfile.TarError):
+            return None
+        finally:
+            proc.stdout.close()
+        if proc.wait(timeout=30):
+            return None
+    return found if set(found) == wanted else None
+
+
 def fetch_verified_archive(name, folder, *, max_bytes, run=real_run, fetch=subprocess.run, cache_dir=None):
     """Fetch one signed Ubuntu archive without invoking dpkg or using the installed package state."""
     meta = package_info([name], run).get(name, {})

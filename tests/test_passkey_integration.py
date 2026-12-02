@@ -197,6 +197,33 @@ class InstallWithPasskey(unittest.TestCase, Enrolling):
                         self.proof(payload, challenge), challenge)
             self.assertTrue(self.executor.install(payload, proof_for(self.phone, payload, challenge), challenge)["ok"])
 
+    def test_reviewed_polkit_rule_uses_exact_phone_approval(self):
+        """Dev58: a catalog engine whose signed archive ships one recognized polkit rule is approvable on the phone."""
+        from stynpilot.broker import apt
+        path = "/usr/share/polkit-1/rules.d/60-libvirt.rules"
+        self.machine.deb_files["htop"] = "-rw-r--r-- root/root 10 2026-01-01 00:00 ." + path + "\n"
+        payload, rid = self.file()
+        described = "polkit rule: " + apt.REVIEWED_POLKIT_GRANTS[("org.libvirt.unix.manage", "libvirt")]
+        with patch.object(apt, "reviewed_polkit_rules", return_value={path: (described, "b" * 64)}) as recognized:
+            view = self.flow.page(rid)
+            self.assertTrue(view["passkey_required"])
+            self.assertFalse(view["owner_action_required"])
+            text = " ".join(view.get("summary") or [])
+            challenge = self.challenge(payload)
+            self.denied("elevated_install_requires_passkey", self.executor.install, payload,
+                        self.proof(payload, challenge), challenge)
+            self.assertTrue(self.executor.install(payload, proof_for(self.phone, payload, challenge), challenge)["ok"])
+        self.assertEqual(recognized.call_args.args[1], [path])
+        self.assertIn("libvirt", text)
+
+    def test_unrecognized_polkit_rule_still_needs_native_review(self):
+        from stynpilot.broker import apt
+        path = "/usr/share/polkit-1/rules.d/49-anything.rules"
+        self.machine.deb_files["htop"] = "-rw-r--r-- root/root 10 2026-01-01 00:00 ." + path + "\n"
+        payload, rid = self.file()
+        with patch.object(apt, "reviewed_polkit_rules", return_value=None):
+            self.assertTrue(self.flow.page(rid)["owner_action_required"])
+
     def test_routine_install_uses_the_same_durable_grant_for_unknown_packages_and_dependencies(self):
         from stynpilot.broker.executor import Runs
         from stynpilot.broker.software_profiles import Profiles

@@ -819,11 +819,16 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 raise
         project = repo_git.project_workspaces.project_for(name)
         reader = ctx.client
-        if task_board is None or reader is None or not task_board.active(reader):
+        if reader is None:
             raise WorkspaceError("workspace_not_authorized")
-        mine = {row["client_id"]: row for row in task_board.enrolled()}.get(reader)
-        if mine is None or project not in mine["projects"]:
-            raise WorkspaceError("workspace_not_authorized")
+        # New project grants explicitly authorize a whole group. No second board
+        # enrollment is needed for reading; the installer rechecks the grant.
+        if project in repo_git.project_workspaces.PROJECTS:
+            if task_board is None or not task_board.active(reader):
+                raise WorkspaceError("workspace_not_authorized")
+            mine = {row["client_id"]: row for row in task_board.enrolled()}.get(reader)
+            if mine is None or project not in mine["projects"]:
+                raise WorkspaceError("workspace_not_authorized")
         if name not in broker.runner("peer_workspaces", {"client": reader}).get("workspaces", []):
             raise WorkspaceError("workspace_not_authorized")
         ctx.bound_peers.add(name)
@@ -831,13 +836,16 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
     def peer_read_names():
         # Only a currently enabled board identity in this project can ask the installer for peer job reads.
-        if task_board is None or ctx.client is None:
+        if ctx.client is None:
             return []
-        mine = next((row for row in task_board.enrolled() if row["client_id"] == ctx.client), None)
-        if mine is None or not mine["enabled"]:
-            return []
-        names = [name for name in broker.runner("peer_workspaces", {"client": ctx.client}).get("workspaces", [])
-                 if repo_git.project_workspaces.project_for(name) in mine["projects"]]
+        mine = next((row for row in task_board.enrolled() if row["client_id"] == ctx.client), None) if task_board is not None else None
+        authorized = set(mine["projects"]) if mine is not None and mine["enabled"] else set()
+        pw = repo_git.project_workspaces
+        names = []
+        for name in broker.runner("peer_workspaces", {"client": ctx.client}).get("workspaces", []):
+            project = pw.project_for(name)
+            if project is not None and (project not in pw.PROJECTS or project in authorized):
+                names.append(name)
         ctx.bound_peers.update(names)  # revalidate at response time, including revocation during job output reads
         return names
 
@@ -846,7 +854,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         # Bind own private DeckPlay data too; authorization can change during an output read.
         for row in broker.runner("workspaces", {"client": ctx.client})["workspaces"]:
             name = row["name"]
-            if repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE:
+            if repo_git.project_workspaces.project_for(name) is not None:
                 ctx.bound_workspaces.add(name)
         peers = peer_read_names()
         if peers:

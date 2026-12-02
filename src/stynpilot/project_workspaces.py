@@ -10,15 +10,20 @@ import re
 
 STYNPILOT = "stynpilot"
 DECKPLAY = "deckplay-hq"
-# Explicit registry. New projects need a reviewed source and access policy first.
+# Built-in source policies. Other project families are authorized by the installer grant book.
 PROJECTS = frozenset((STYNPILOT, DECKPLAY))
+_PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,10}\Z")
 _CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _PRIVATE = re.compile(r"([a-z0-9][a-z0-9_-]{0,10})-dev-([0-9a-f]{32})\Z")
 
 
+def valid_project(project):
+    return type(project) is str and bool(_PROJECT.fullmatch(project)) and "-dev-" not in project
+
+
 def private_name(project, client):
-    if type(project) is not str or project not in PROJECTS:
-        raise ValueError("private_project_not_registered")
+    if not valid_project(project):
+        raise ValueError("private_project_name_invalid")
     if type(client) is not str or not _CLIENT.fullmatch(client):
         raise ValueError("checkout_client_invalid")
     return project + "-dev-" + hashlib.sha256(client.encode("ascii")).hexdigest()[:32]
@@ -32,9 +37,9 @@ def reserved(name):
 
 
 def project_for(name):
-    """Return the registered project only for a canonical private name."""
+    """Parse a canonical identity, not an authorization or repository binding."""
     match = _PRIVATE.fullmatch(name) if type(name) is str else None
-    return match.group(1) if match and match.group(1) in PROJECTS else None
+    return match.group(1) if match and valid_project(match.group(1)) else None
 
 
 def owned_by(name, client):

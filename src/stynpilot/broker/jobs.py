@@ -353,7 +353,7 @@ class JobRunner:
         return [os.path.join(real, n) for n in sorted(names)]
 
     @_fenced
-    def enroll(self, path):
+    def enroll(self, path, *, empty_only=False):
         """The workspace folder is created (if missing), checked and given its access by the OWNER-side helper in one step; this
         root-side code never looks at the home folder."""
         if not self.enabled():
@@ -375,7 +375,7 @@ class JobRunner:
                     o = other["path"]
                     if path.startswith(o + "/") or o.startswith(path + "/"):
                         raise JobError("overlaps_an_enrolled_workspace")
-            done = self._ask("enroll", name=os.path.basename(path))
+            done = self._ask("private_enroll" if empty_only else "enroll", name=os.path.basename(path))
             if done["path"] != path:
                 raise JobError("workspace_path_is_or_contains_a_link")
             with self._lock:
@@ -396,8 +396,14 @@ class JobRunner:
                 # The row goes FIRST: from this instant no job can start here, then the access is taken away.
                 self._db.execute("delete from workspaces where path=?", (path,))
                 name = os.path.basename(path)
-                if repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE:
+                project = repo_git.project_workspaces.project_for(name)
+                if project == repo_git.DECKPLAY_WORKSPACE:
                     (self.dir / ("private-" + name + ".json")).unlink(missing_ok=True)
+                    vault._fsync_dir(self.dir)
+                elif project is not None and project not in repo_git.project_workspaces.PROJECTS:
+                    # Explicit removal of enrollment invalidates the old completion record.
+                    # The actual project files remain untouched.
+                    (self.dir / ("generic-private-" + name + ".json")).unlink(missing_ok=True)
                     vault._fsync_dir(self.dir)
             try:
                 self._ask("unenroll", name=os.path.basename(path))
@@ -467,10 +473,81 @@ class JobRunner:
         except (OSError, ValueError, KeyError, TypeError, vault.VaultError, JobError):
             return False
 
-    def workspace_allowed(self, path, client):
+    def project_grants(self):
+        from .project_grants import Book
+        return Book(self.dir)
+
+    def generic_private_owner(self, path):
+        pw = repo_git.project_workspaces
         name = os.path.basename(path)
-        if repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE:
-            return repo_git.project_workspaces.owned_by(name, client) and self.deckplay_private_ready(path)
+        project = pw.project_for(name)
+        if project is None or project in pw.PROJECTS:
+            return None
+        owner = self.project_grants().owner(name)
+        if owner is None:
+            return None
+        try:
+            marker = json.loads(vault._read_private(self.dir / ("generic-private-" + name + ".json"), 4096))
+            if marker != {"project": project, "client": owner, "workspace": name}:
+                return None
+            with self._lock:
+                if not self._db.execute("select 1 from workspaces where path=?", (path,)).fetchone():
+                    return None
+            return owner
+        except (OSError, ValueError, TypeError, vault.VaultError):
+            return None
+
+    def set_project_grant(self, project, clients, revision):
+        """Apply one owner-approved group authorization. Never import or overwrite existing work."""
+        from .project_grants import GrantError, validate
+        pw = repo_git.project_workspaces
+        book = self.project_grants()
+        try:
+            validate(project, clients)
+            current = book.read(project)
+            if current["revision"] != revision:
+                raise GrantError("project_grant_changed")
+            if not self.projects_dir:
+                raise JobError("projects_folder_not_configured")
+            with self._ws_lock:
+                for removed in set(current["clients"]) - set(clients):
+                    path = os.path.join(self.projects_dir, pw.private_name(project, removed))
+                    self._exclusion(path, "workspace-access", {"writable": True})
+                for client in clients:
+                    name = pw.private_name(project, client)
+                    path = os.path.join(self.projects_dir, name)
+                    marker_path = self.dir / ("generic-private-" + name + ".json")
+                    expected = {"project": project, "client": client, "workspace": name}
+                    try:
+                        marker = json.loads(vault._read_private(marker_path, 4096))
+                    except FileNotFoundError:
+                        marker = None
+                    except (OSError, ValueError, vault.VaultError):
+                        raise JobError("project_grant_untrusted") from None
+                    with self._lock:
+                        enrolled = bool(self._db.execute("select 1 from workspaces where path=?", (path,)).fetchone())
+                    if marker is not None and marker != expected:
+                        raise JobError("project_grant_untrusted")
+                    if marker == expected and enrolled:
+                        continue
+                    if enrolled:
+                        self._exclusion(path, "workspace-access", {"writable": True})
+                        self._ask("private_enroll", name=name)
+                    else:
+                        self.enroll(path, empty_only=True)
+                    vault._write_atomic(self.dir, marker_path.name, json.dumps(expected).encode())
+                return book.replace(project, clients, revision)
+        except GrantError as error:
+            raise JobError(error.code) from None
+
+    def workspace_allowed(self, path, client):
+        pw = repo_git.project_workspaces
+        name = os.path.basename(path)
+        project = pw.project_for(name)
+        if project == repo_git.DECKPLAY_WORKSPACE:
+            return pw.owned_by(name, client) and self.deckplay_private_ready(path)
+        if project is not None and project not in pw.PROJECTS:
+            return client is not None and self.generic_private_owner(path) == client
         if repo_git.reserved_checkout(name):
             return repo_git.checkout_allowed(name, client)
         return name != repo_git.DECKPLAY_WORKSPACE or client in (self.workspace_authority()["clients"] or [])

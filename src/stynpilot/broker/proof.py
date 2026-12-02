@@ -467,6 +467,13 @@ def render_summary(payload):
                     "The scanner is heuristic; verify the source is suitable for AI access. No download, push or deployment. "
                     "An occupied workspace is refused.",
                     "Private access persists a systemd startup guard that requires StyNpilot Dev34 or newer.", expires]
+        if payload.get("action") == "project_access":
+            return ["Authorize independent workspaces for project " + payload["name"] + ".",
+                    "Authorized assistants: " + (", ".join(payload["workspace_clients"]) or "None (revoke access)") + ".",
+                    "Each authorized assistant may edit, build and test in its own folder and review other authorized copies.",
+                    "New folders start empty. Existing files are never copied, overwritten or deleted.",
+                    "Access changes are bound to the current grant revision. Private workspaces require Dev56 or newer.",
+                    "No external repository, credentials, publishing or deployment are authorized by this request.", expires]
         if payload.get("action") == "workspace_access":
             return ["Replace the DeckPlay HQ workspace client grants.",
                     "New access list: " + (", ".join(payload["workspace_clients"]) or "No AI clients") + ".",

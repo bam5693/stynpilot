@@ -504,6 +504,11 @@ class DeckPlayPromoteInput(EmptyInput):
     review_task_id: str = Field(pattern=r"^[a-f0-9]{16}$")
 
 
+class ProjectWorkspaceAccessInput(EmptyInput):
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,10}$")
+    client_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]] = Field(max_length=8)
+
+
 class DeckPlayWorkspaceAccessInput(EmptyInput):
     name: Literal["deckplay-hq"]
     client_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]] = Field(max_length=8)

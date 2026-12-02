@@ -352,7 +352,7 @@ def _open_root(path):
     return fd, os.fstat(fd)
 
 
-def _sweep(request, create):
+def _sweep(request, create, empty_only=False):
     run_users, owner_user = _users(request)
     path = _workspace(request, create=create)
     fd, info = _open_root(path)
@@ -360,6 +360,8 @@ def _sweep(request, create):
     left_alone = []
     apply = _granter(run_users, owner_user, left_alone)
     try:
+        if empty_only and os.listdir(fd):
+            raise Refuse("private_workspace_not_empty")
         apply([], [fd])
         _walk(fd, info.st_dev, apply, count)
     finally:
@@ -370,6 +372,13 @@ def _sweep(request, create):
 
 def op_enroll(request):
     return _sweep(request, create=True)
+
+
+def op_private_enroll(request):
+    project = repo_git.project_workspaces.project_for(request.get("name"))
+    if project is None or project in repo_git.project_workspaces.PROJECTS:
+        raise Refuse("project_name_invalid")
+    return _sweep(request, create=True, empty_only=True)
 
 
 def op_grant(request):
@@ -856,7 +865,7 @@ def op_claimed_paths(request):
 
 
 OPS = {"python_lock": op_python_lock, "dependency_files": op_dependency_files, "claimed_paths": op_claimed_paths, "prepare": op_prepare, "check": op_check, "home_names": op_home_names, "disk": op_disk, "enroll": op_enroll,
-       "grant": op_grant, "unenroll": op_unenroll, "protected": op_protected, "import_checkout": op_import_checkout,
+       "private_enroll": op_private_enroll, "grant": op_grant, "unenroll": op_unenroll, "protected": op_protected, "import_checkout": op_import_checkout,
        "deckplay_snapshot_preview": op_deckplay_snapshot_preview, "deckplay_snapshot_checkout": op_deckplay_snapshot_checkout,
        "deckplay_checkout_cleanup": op_deckplay_checkout_cleanup, "archive_receive": op_archive_receive,
        "archive_client_active": op_archive_client_active,

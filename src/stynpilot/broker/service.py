@@ -159,7 +159,7 @@ class BrokerService:
         approving = isinstance(payload, dict) and (
             (msg.get("op") == "backup_admin" and payload.get("action") == "restore_root")
             or (msg.get("op") == "runner_admin" and payload.get("action") in
-                ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access", "apt_recovery",
+                ("settle_inference", "lab_enroll", "repo_push", "deckplay_checkout", "workspace_access", "project_access", "apt_recovery",
                  *REPOSITORY_ACTIONS, *SERVICE_ACCOUNT_ACTIONS, REPOSITORY_SHARE, "batch", "deckplay_publish", "local_ai_contain", "local_ai_contain_rollback", "local_ai_runtime", "power_change", "repository_mirror_sync", "board_enroll", "tool_install", "foreign_install", "foreign_recovery"))
             or (msg.get("op") == "repository_credential_install" and payload.get("action") in SECRET_ACTIONS))
         exclusive = approving or (msg.get("op") == "runner" and msg.get("call") in

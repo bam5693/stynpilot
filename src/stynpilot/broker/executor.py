@@ -747,7 +747,7 @@ class Executor:
                 raise ExecutionDenied("git_push_requires_passkey")
             if payload.get("action") == "deckplay_checkout":
                 raise ExecutionDenied("deckplay_checkout_requires_passkey")
-            if payload.get("action") == "workspace_access":
+            if payload.get("action") in ("workspace_access", "project_access"):
                 raise ExecutionDenied("workspace_access_requires_passkey")
             if payload.get("action") in repository_auth.ACTIONS | gitlab_service.ACTIONS | {repository_auth.SHARE}:
                 raise ExecutionDenied("repository_access_requires_passkey")
@@ -1109,10 +1109,10 @@ class Executor:
             fields |= {"client", "repository"}
         if action == "deckplay_checkout":
             fields |= {"client", "plan", "plan_sha256", "workspace_clients", "workspace_revision"}
-        if action == "workspace_access":
+        if action in ("workspace_access", "project_access"):
             fields |= {"client", "workspace_clients", "workspace_revision"}
         if (set(payload) != fields or payload.get("kind") != "runner"
-                or action not in ("setup", "enroll", "unenroll", "settle_inference", "lab_enroll", "repo_push", "repo_credential", "deckplay_checkout", "workspace_access")
+                or action not in ("setup", "enroll", "unenroll", "settle_inference", "lab_enroll", "repo_push", "repo_credential", "deckplay_checkout", "workspace_access", "project_access")
                 or payload.get("owner") != self.owner or payload.get("device") != self.device):
             raise ExecutionDenied("runner_request_invalid")
         name = payload.get("name")
@@ -1157,6 +1157,16 @@ class Executor:
             expected_clients = [client] if private else self._checkout_clients(client, authority)
             if payload["workspace_clients"] != expected_clients:
                 raise ExecutionDenied("workspace_access_changed")
+        if action == "project_access":
+            from .project_grants import GrantError, validate
+            if self.passkeys is None or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"]):
+                raise ExecutionDenied("workspace_access_invalid")
+            try:
+                validate(name, payload["workspace_clients"])
+                if self.jobs.project_grants().read(name)["revision"] != payload["workspace_revision"]:
+                    raise GrantError("project_grant_changed")
+            except GrantError as error:
+                raise ExecutionDenied(error.code) from None
         if action == "workspace_access":
             allowed = payload["workspace_clients"]
             if (name != "deckplay-hq" or self.passkeys is None or not isinstance(payload["client"], str)
@@ -1862,6 +1872,15 @@ class Executor:
                                            payload["manifest_sha256"], payload["days"], payload_hash(payload)[0])
         if action == "lab_enroll":
             return self.lab.enroll(payload["client"])
+        if action == "project_access":
+            from .private_floor import FloorError
+            if payload["workspace_clients"]:
+                try:
+                    self._install_private_floor(project=True)
+                except FloorError as error:
+                    raise JobError(error.code) from None
+            result = self.jobs.set_project_grant(payload["name"], payload["workspace_clients"], payload["workspace_revision"])
+            return {"ok": True, "action": action, **result}
         if action == "workspace_access":
             self.jobs.set_workspace_clients(self._workspace_path("deckplay-hq"), payload["workspace_clients"],
                                             payload["workspace_revision"])
@@ -2443,9 +2462,12 @@ class Executor:
             from .. import repo_git
             name = name_of(path)
             if repo_git.reserved_checkout(name):
-                if repo_git.project_workspaces.project_for(name) == repo_git.DECKPLAY_WORKSPACE:
+                project = repo_git.project_workspaces.project_for(name)
+                if project == repo_git.DECKPLAY_WORKSPACE:
                     return (self._private_floor_ready() and self._private_floor_ready(project=True)
                             and jobs.workspace_allowed(path, client))
+                if project is not None and project not in repo_git.project_workspaces.PROJECTS:
+                    return self._private_floor_ready(project=True) and jobs.workspace_allowed(path, client)
                 return jobs.workspace_allowed(path, client)
             return (name != "deckplay-hq"
                     or (jobs.workspace_allowed(path, client) and self._private_floor_ready()))
@@ -2460,6 +2482,9 @@ class Executor:
                 return (client in (jobs.workspace_authority()["clients"] or [])
                         and self._private_floor_ready() and self._private_floor_ready(project=True)
                         and jobs.deckplay_private_ready(path))
+            if project not in repo_git.project_workspaces.PROJECTS:
+                return (self._private_floor_ready(project=True) and jobs.project_grants().permits(project, client)
+                        and jobs.generic_private_owner(path) is not None)
             if project != repo_git.WORKSPACE:
                 return False
             if self.lab is None or type(client) is not str or not lab.CLIENT.fullmatch(client):
@@ -2494,6 +2519,14 @@ class Executor:
                 return (self.npm_plans.status if call == "deps_fetch_status" else self.npm_plans.cancel)(
                     args["job_id"], client)
             except npm_plans.PlanRefused as error:
+                raise ExecutionDenied(error.code) from None
+        if call == "project_access_revision":
+            from .project_grants import GrantError
+            if set(args) != {"project"} or self.passkeys is None:
+                raise ExecutionDenied("workspace_access_invalid")
+            try:
+                return {"workspace_revision": jobs.project_grants().read(args["project"])["revision"]}
+            except GrantError as error:
                 raise ExecutionDenied(error.code) from None
         if call == "workspace_access_revision":
             if set(args) != {"workspace"} or args["workspace"] != "deckplay-hq" or self.passkeys is None:

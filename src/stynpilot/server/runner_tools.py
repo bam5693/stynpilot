@@ -2291,7 +2291,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             header, client = bearer(), ctx.client
             try:
                 workspace, _rel = containers.split_target(target)
-                containers.engine_env(os.getuid())
+                containers.engine_env(os.getuid(), start=True)
             except containers.ContainerError as error:
                 raise RequestError(error.code)
             if workspace not in (broker.runner("status").get("workspaces") or []):
@@ -2319,9 +2319,11 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
 
         def work(_):
             try:
-                env, engine = containers.engine_env(os.getuid())
+                env, engine = containers.engine_env(os.getuid(), start=True)
             except containers.ContainerError as error:
-                return {"engine": None, "blocked": error.code, "cli": os.access(containers.DOCKER, os.X_OK)}
+                return {"engine": None, "blocked": error.code, "cli": os.access(containers.DOCKER, os.X_OK),
+                        "podman_installed": os.access(containers.PODMAN, os.X_OK),
+                        "next": "ask the owner to install catalog entry rootless-podman"}
             code, text = containers._run([containers.DOCKER, "version", "--format", "{{.Server.Version}}"], env)
             return {"engine": engine, "server_version": text.strip()[:40] if code == 0 else None,
                     "cli": True, "compose": containers._run([containers.DOCKER, "compose", "version", "--short"],

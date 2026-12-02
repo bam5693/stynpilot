@@ -89,6 +89,22 @@ _ENTRIES = {
         "packages": ("sqlite3",),
         "note": "Inspect local SQLite test databases.",
     },
+    # Dev57 computer control: the reviewed engine installs behind vm.* and containers.* (AI-named installs of these
+    # stay refused by impact.py). Both run as the OWNER only: no system daemon, no group that equals root.
+    "vm-manager": {
+        "kind": "apt",
+        "title": "Virtual machine manager for your own account (libvirt user session with QEMU/KVM)",
+        "packages": ("libvirt-daemon", "libvirt-daemon-driver-qemu", "libvirt-clients"),
+        "note": "Your own virtual machines (qemu:///session) for vm.list / vm.operate within a passkey grant. Installed "
+                "without recommended extras: no system libvirt service, no libvirt group, no default network bridge.",
+    },
+    "rootless-podman": {
+        "kind": "apt",
+        "title": "Rootless Podman container engine (Docker-compatible, runs as you)",
+        "packages": ("podman", "uidmap", "passt"),
+        "note": "Containers for project compose files (containers.operate within a passkey grant) through your own "
+                "rootless Podman socket. The system Docker daemon and its root-equivalent docker group are not used.",
+    },
 }
 CATALOG = MappingProxyType(_ENTRIES)
 

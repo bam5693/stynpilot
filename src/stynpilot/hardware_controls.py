@@ -103,6 +103,16 @@ def validate(control, settings):
     return {"percent": settings["percent"]}
 
 
+def _rgb_failure(text):
+    """A stable reason for a failed OpenRGB run, from its own output (never echoed back)."""
+    lowered = (text or "").lower()
+    if "permission denied" in lowered or "access denied" in lowered or "failed to open" in lowered:
+        return "rgb_device_permission_denied"
+    if "no devices" in lowered or "0 devices" in lowered or "device not found" in lowered:
+        return "rgb_no_supported_devices"
+    return "rgb_change_failed"
+
+
 def apply_owner(control, settings, uid, *, run=None):
     """Owner-session controls. ``settings`` must come from ``validate``."""
     run = run or run_fixed
@@ -142,10 +152,17 @@ def apply_owner(control, settings, uid, *, run=None):
     if control == "rgb.color":
         if not os.access("/usr/bin/openrgb", os.X_OK):
             raise HardwareError("openrgb_not_installed")
-        code, _ = run(["/usr/bin/openrgb", "--noautoconnect", "--mode", "static", "--color", settings["color"]],
-                      env=env, timeout=60)
+        # Dev57: OpenRGB runs in its own short-lived unit of the owner's user manager, not inside the owner service.
+        # The owner service is sandboxed (read-only home, no netlink), so OpenRGB could neither write its settings
+        # folder nor open the USB lighting controller there and failed live with rgb_change_failed. Same user, same
+        # fixed argument list, bounded run time; nothing else changes.
+        unit = "stynpilot-rgb-%s.service" % os.urandom(4).hex()
+        code, text = run(["/usr/bin/systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet",
+                          "--unit=" + unit, "--property=RuntimeMaxSec=60", "--",
+                          "/usr/bin/openrgb", "--noautoconnect", "--mode", "static", "--color", settings["color"]],
+                         env=env, timeout=90)
         if code != 0:
-            raise HardwareError("rgb_change_failed")
+            raise HardwareError(_rgb_failure(text))
         return {"color": "#" + settings["color"]}
     raise HardwareError("hardware_control_invalid")
 

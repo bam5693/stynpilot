@@ -129,5 +129,6 @@ def inventory(*, sys_root="/sys", proc_root="/proc", tools=CONTROL_TOOLS):
             "displays": displays(sys_root), "power_supplies": power(sys_root),
             "control_tools": {name: os.path.isfile(path) and os.access(path, os.X_OK) for name, path in tools.items()},
             "controls_delegated": False,
-            "note": ("Read-only. RGB/radiator lighting, fan curves, Bluetooth pairing, audio and display changes are not "
-                     "delegated in this build; they need a reviewed adapter with safe ranges and verification.")}
+            "note": ("Read-only. Volume/mute, Bluetooth on/off and connecting already-paired devices, OpenRGB colour and "
+                     "built-in backlight brightness change through hardware.set within a hardware.request-profile "
+                     "grant. Fan curves, pump speeds and new Bluetooth pairings are not delegated.")}

@@ -50,11 +50,28 @@ def project_name(target):
     return re.sub(r"[^a-z0-9_-]+", "-", ("sp-" + workspace + "-" + os.path.dirname(rel)).lower()).strip("-")[:60]
 
 
-def engine_env(uid):
+PODMAN = "/usr/bin/podman"
+
+
+def _start_rootless_podman(env, run=None):
+    """Dev57: after the reviewed ``rootless-podman`` install, start the owner's own Podman API socket (a user unit of
+    the owner's user manager; no privilege, nothing system-wide). Best effort: the socket check below decides."""
+    try:
+        (run or subprocess.run)(["/usr/bin/systemctl", "--user", "start", "podman.socket"], cwd="/", env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def engine_env(uid, *, start=False, run=None):
     runtime = "/run/user/%d" % uid
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "XDG_RUNTIME_DIR": runtime, "HOME": os.path.expanduser("~"),
            "DOCKER_CLI_HINTS": "false"}
-    for sock in (runtime + "/docker.sock", runtime + "/podman/podman.sock"):
+    sockets = (runtime + "/docker.sock", runtime + "/podman/podman.sock")
+    if start and not any(os.path.exists(sock) for sock in sockets) and os.access(PODMAN, os.X_OK):
+        _start_rootless_podman(env, run)
+    for sock in sockets:
         if os.path.exists(sock):
             env["DOCKER_HOST"] = "unix://" + sock
             return env, "rootless"
@@ -134,7 +151,7 @@ def operate(target, project_dir, operation, uid, *, run=None):
     from . import redact
     if operation not in OPERATIONS:
         raise ContainerError("container_operation_invalid")
-    env, engine = engine_env(uid)
+    env, engine = engine_env(uid, start=True)
     if operation in CHANGING:
         problems = validate(resolved(target, project_dir, uid, run=run), os.path.dirname(
             os.path.join(project_dir, split_target(target)[1])))

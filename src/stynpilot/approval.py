@@ -558,6 +558,14 @@ class ApprovalFlow:
         if payload is None:
             raise ApprovalError("unknown_request")
         receipt = self.store.status(request_id, owner=payload.get("owner"), device=payload.get("device"))
+        if payload.get("kind") == "release" and receipt["state"] == "running":
+            # Dev62: a release the installer has finished (e.g. cancelled or expired after its approval was spent) must
+            # not keep saying "running" on the phone. Only a FINISHED installer record settles it; anything else waits.
+            kind, record = self._root_record(request_id)
+            if (kind == "record" and (record or {}).get("state") in ("done", "failed")
+                    and isinstance((record or {}).get("result"), dict) and "ok" in record["result"]):
+                self.store.transition(request_id, "running", self._state_for(record["result"]), result=dict(record["result"]))
+                return self.store.status(request_id, owner=payload.get("owner"), device=payload.get("device"))
         if payload.get("action") == "restore_root" and receipt["state"] in ("running", "approved", "needs_owner_intervention"):
             _, record = self._root_record(request_id)
             if record and self.store.settle_restore(request_id, record):

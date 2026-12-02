@@ -438,6 +438,25 @@ class RunnerToolTests(unittest.TestCase):
                          "deckplay_publication_provenance_unavailable")
         self.assertFalse(invoke(args, "readonly")["ok"])
 
+    def test_only_the_assistant_that_filed_a_release_can_cancel_it(self):
+        from unittest.mock import Mock
+        from stynpilot.server.clients import Proposer
+        proposer = Proposer("chatgpt-connector", "chatgpt", "chatgpt", OWNER)
+        receipt, _ = self.store.submit(kind="release", software="stynpilot-release-0-1-0-dev62", device=DEVICE,
+                                       owner=OWNER, proposer=proposer,
+                                       payload={"kind": "release", "owner": OWNER, "device": DEVICE, "intent": {},
+                                                "expires_at": "2026-11-22T18:00:00Z"},
+                                       summary=["fixture"], expires=self.now[0].timestamp() + 600)
+        rid = receipt["request_id"]
+        self.broker.release_abandon = Mock(return_value={"ok": True, "request_id": rid})
+        refused = self.call("commander_abandon_stynpilot_release", self.d(request_id=rid), "claude")
+        self.assertEqual(refused["error"], "release_not_yours_to_cancel")
+        self.assertEqual(self.call("commander_abandon_stynpilot_release", self.d(request_id="e" * 64))["error"],
+                         "unknown_request")
+        self.broker.release_abandon.assert_not_called()
+        self.assertTrue(self.call("commander_abandon_stynpilot_release", self.d(request_id=rid))["ok"])
+        self.broker.release_abandon.assert_called_once_with(rid)
+
     def test_catalog_install_requests_can_be_grouped_into_one_owner_approval(self):
         from stynpilot.server.clients import Proposer
         proposer = Proposer("chatgpt-connector", "chatgpt", "chatgpt", OWNER)

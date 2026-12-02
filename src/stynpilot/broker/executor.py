@@ -3362,10 +3362,12 @@ class Executor:
     # Before "published" nothing of the release is public (a GitHub draft at most) and nothing was installed.
     ABANDONABLE = ("authorized", "reserved", "pushed", "signed", "drafted", "uploaded")
 
-    def release_abandon(self, rid):
-        """Dev62: give up a stalled release NOW instead of waiting for the 24-hour expiry. It only stops: nothing is signed,
-        published, installed or undone, and the spent approval is not reused. Needs no approval (it can never make a change
-        happen); a published or started release cannot be abandoned (finish it with release_resume)."""
+    def release_abandon(self, rid, by="assistant"):
+        """Dev62: give up a stalled release NOW instead of waiting for the 24-hour expiry. It only stops: nothing is
+        installed or undone and the spent approval is never reused. Needs no approval (it can never make a change happen).
+        A release that may already be public cannot be abandoned: once a GitHub release may exist (signed and later) the
+        real GitHub state is checked under the lock first, and any doubt refuses (review: make_public can succeed and the
+        reply be lost before 'published' is recorded). A source push that already happened is reported, not hidden."""
         tx = self._tx_load(rid)
         if tx is None or self.runs.status(rid)["state"] != "running":
             raise ExecutionDenied("nothing_to_abandon")
@@ -3376,11 +3378,33 @@ class Executor:
                 tx = self._tx_load(rid)                          # again, under the lock
                 if tx is None or tx["state"] not in self.ABANDONABLE or self.runs.status(rid)["state"] != "running":
                     raise ExecutionDenied("nothing_to_abandon")
+                remote = "no_github_release_was_created"
+                if tx["state"] in ("signed", "drafted", "uploaded"):
+                    authority = self._need_authority()
+                    try:
+                        private = authority.still_private(tx["manifest"])
+                    except Exception:                            # noqa: BLE001 - unknown is never "private"
+                        raise ExecutionDenied("release_github_state_unknown_try_again_or_resume") from None
+                    if not private:
+                        raise ExecutionDenied("release_is_already_public_resume_it_to_finish")
+                    remote = "github_release_is_still_a_private_draft"
+                pushed = None
+                push = tx["intent"].get("push")
+                if push and tx["state"] != "authorized":
+                    # 'reserved' may have pushed and stopped before recording it: say "maybe", never "no".
+                    pushed = {"branch": push["branch"], "commit": tx["intent"]["commit"],
+                              "status": "possibly_pushed" if tx["state"] == "reserved" else "pushed"}
+                tx.update(abandoned_at=int(self.clock_now()), abandoned_by=by, remote_check=remote)
                 self._tx_abandon(tx, "abandoned_on_request")
         except statelock.Busy:
             raise ExecutionDenied("a_backup_or_restore_is_running_try_again") from None
-        return {"ok": True, "request_id": rid, "abandoned_after": tx.get("last", "?"),
-                "note": "Nothing was published or installed by this release. A new release needs a new approval."}
+        out = {"ok": True, "request_id": rid, "abandoned_after": tx.get("last", "?"), "release_published": False,
+               "installed": False, "remote_check": remote, "approval_spent": True,
+               "note": "The release was not published or installed. A new release needs a new approval."}
+        if pushed:
+            out["source_push"] = dict(pushed, note="The source branch was (or may have been) pushed to GitHub before "
+                                                    "the stop; a push is never undone.")
+        return out
 
     def release(self, payload, proof_token, challenge):
         """ONE approval. Order: validate everything that can be validated; check the owner's proof and that the challenge is fresh,

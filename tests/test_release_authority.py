@@ -890,6 +890,43 @@ class OneApprovalTests(tu.UpgradeTests):
             with self.assertRaises(ExecutionDenied):
                 self.executor.release_abandon(bad)
 
+    def _stalled_at(self, state, **extra):
+        self.interrupted()
+        tx = self.executor._tx_load(self.rid)
+        tx.update(state=state, last=state, **extra)
+        self.executor._tx_save(tx)
+        return tx
+
+    def test_a_publish_whose_reply_was_lost_is_never_abandoned(self):
+        tx = self._stalled_at("uploaded")
+        rel = self.http.releases[tx["release_id"]]
+        rel["draft"] = False                                     # GitHub made it public; the reply never came back
+        self.http.tags[rel["tag_name"]] = rel["target_commitish"]
+        self.assertIn("release_is_already_public", self.expect_denied(self.executor.release_abandon, self.rid))
+        self.assertEqual(self.executor.runs.status(self.rid)["state"], "running")
+
+    def test_an_unknown_github_state_refuses_and_a_private_draft_is_abandoned(self):
+        tx = self._stalled_at("uploaded")
+        real = self.executor.authority.still_private
+        self.executor.authority.still_private = lambda manifest: (_ for _ in ()).throw(OSError("offline"))
+        self.assertIn("github_state_unknown", self.expect_denied(self.executor.release_abandon, self.rid))
+        self.executor.authority.still_private = real
+        done = self.executor.release_abandon(self.rid)
+        self.assertEqual(done["remote_check"], "github_release_is_still_a_private_draft")
+        self.assertFalse(done["release_published"])
+        self.assertNotIn("source_push", done)
+        self.assertTrue(self.http.releases[tx["release_id"]]["draft"])
+
+    def test_a_source_push_is_reported_not_hidden(self):
+        self.interrupted()
+        tx = self.executor._tx_load(self.rid)
+        tx["intent"] = dict(tx["intent"], push={"branch": "work/x", "expected_remote": "0" * 40, "bundle_sha256": "a" * 64})
+        tx.update(state="reserved", last="reserved")
+        self.executor._tx_save(tx)
+        done = self.executor.release_abandon(self.rid)
+        self.assertEqual(done["source_push"]["status"], "possibly_pushed")
+        self.assertEqual(done["remote_check"], "no_github_release_was_created")
+
     def test_a_published_release_cannot_be_abandoned(self):
         payload, challenge, proof = self.go()
         self.executor.release(payload, proof, challenge)

@@ -43,7 +43,8 @@ _SAFE_RESULT = ("ok", "stopped", "installed", "rollback_id", "restored", "restor
                 "generations_kept", "owner_side_authorized", "finished_later",
                 "source_commit", "source_tree", "plan_sha256", "snapshot_commit",
                 "service_account", "configured", "expires", "previous_provider_revocation",
-                "steps", "completed", "total", "manifest_sha256", "resumable", "superseded_by")
+                "steps", "completed", "total", "manifest_sha256", "resumable", "superseded_by",
+                "approval_spent", "release_state", "abandoned_because")
 KINDS = ("install", "rollback", "upgrade", "runner", "passkey", "release", "backup")
 MAX_PENDING_PER_CLIENT = 5
 _REQUEST_ID = re.compile(r"[a-f0-9]{64}\Z")
@@ -282,6 +283,17 @@ class RequestStore:
                 and json.loads(row["payload"]).get("action") in _CLIENT_SCOPED):
             raise RequestError("unknown_request")
         return self._receipt(row)
+
+    def filed_by(self, request_id_value, *, owner, device):
+        """Dev62: (kind, client) of one request of this owner and device, for actions only its filer may take."""
+        if type(request_id_value) is not str or not _REQUEST_ID.fullmatch(request_id_value):
+            raise RequestError("unknown_request")
+        with self._tx() as db:
+            row = db.execute("SELECT kind, client, owner, device FROM requests WHERE request_id=?",
+                             (request_id_value,)).fetchone()
+        if row is None or row["owner"] != owner or row["device"] != device:
+            raise RequestError("unknown_request")
+        return row["kind"], row["client"]
 
     def transition(self, request_id_value, from_state, to_state, *, result=None):
         """Owner-side compare-and-set. True if the move happened; False if the request was not in

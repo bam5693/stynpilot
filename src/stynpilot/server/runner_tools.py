@@ -1219,6 +1219,11 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         def work(owner):
             if type(request_id) is not str or not re.fullmatch(r"[0-9a-f]{64}", request_id):
                 raise WorkspaceError("request_id_invalid")
+            # Only the assistant that filed this release may stop it (the owner can always ask that assistant, or let
+            # it expire); another assistant can never cancel an unrelated transaction.
+            kind, client = store.filed_by(request_id, owner=owner, device=device_id)
+            if kind != "release" or ctx.proposer is None or client != ctx.proposer.client:
+                raise WorkspaceError("release_not_yours_to_cancel")
             return broker.release_abandon(request_id)
         return run("commander_abandon_stynpilot_release", device_id, work, write=True)
 

@@ -833,6 +833,14 @@ class Authority:
             "body": "Built from commit %s and signed after owner approval.\n%s" % (commit, self._marker(rid))})
         return self._json(status, body, ok=(201,))["id"]
 
+    def still_private(self, manifest):
+        """Dev62: is the release for this manifest's tag provably NOT public? True only when GitHub answers that the tag
+        does not exist and every release for it is still a draft. Any doubt (network, odd reply) raises: callers fail closed."""
+        tag = manifest["tag"]
+        if self.tag_commit(tag) is not None:
+            return False
+        return all(r.get("draft") is True for r in self._releases(tag))
+
     def _assets(self, release_id):
         status, body = self._api("GET", "%s/releases/%d" % (self._base(), release_id))
         info = self._json(status, body)

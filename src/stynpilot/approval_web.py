@@ -496,6 +496,13 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
         if result.get("rolled_back"):
             extra += ("<p>The new version did not pass its checks, so StyNpilot put the previous version back "
                       "automatically.</p>")
+        if result.get("abandoned_because") or str(result.get("release_state", "")).startswith("abandoned_after_"):
+            extra += ("<p>This release was cancelled after the approval was used (stopped at: <code>%s</code>). It was "
+                      "not installed. A new release needs a new approval.</p>"
+                      % html.escape(str(result.get("release_state", ""))[len("abandoned_after_"):][:40]))
+        if state == "running" and record.get("kind") == "release":
+            extra += ("<p>If this stays here, ask the assistant that requested it to cancel the release. Cancelling "
+                      "never publishes or installs anything; it is refused if the release may already be public.</p>")
         if state in ("approved", "running"):
             extra += ("<p>An upgrade restarts StyNpilot for about a minute. If this page stops loading, wait a "
                       "minute and reload it.</p>")

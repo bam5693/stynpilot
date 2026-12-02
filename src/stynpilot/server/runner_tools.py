@@ -2448,11 +2448,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             if not os.access(vms.VIRSH, os.X_OK):
                 raise RequestError("vm_manager_not_installed")
             try:
-                return {"uri": vms.URI, "domains": vms.listing(os.getuid())}
+                return {"uri": vms.URI, "domains": vms.listing(os.getuid()), "prerequisites": vms.prerequisites()}
             except vms.VMError as error:
                 if error.detail:                      # libvirt's own reason (bounded, home folder hidden)
                     _LOG.warning("vm.list: %s (%s)", error.code, error.detail)
-                    return {"uri": vms.URI, "domains": None, "error": error.code, "detail": error.detail}
+                    return {"uri": vms.URI, "domains": None, "error": error.code, "detail": error.detail,
+                            "prerequisites": vms.prerequisites()}
                 raise RequestError(error.code)
         return run("vm.list", device_id, work, write=False)
 

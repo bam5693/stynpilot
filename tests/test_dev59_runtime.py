@@ -127,10 +127,47 @@ class VMRuntimeTests(unittest.TestCase):
         self.assertEqual(self.vms.listing(1000, run=self.run_), [])
         starts = [c for c in self.calls if c[0] == "/usr/bin/systemd-run"]
         self.assertEqual(starts, [["/usr/bin/systemd-run", "--user", "--quiet", "--collect",
-                                   "--unit=" + self.vms.SESSION_UNIT, "--property=Restart=on-failure", "--",
+                                   "--unit=" + self.vms.SESSION_UNIT, "--property=Restart=on-failure",
+                                   "--property=KillMode=process", "--",
                                    self.vms.DAEMONS[0]]])
         self.vms.listing(1000, run=self.run_)
         self.assertEqual(len([c for c in self.calls if c[0] == "/usr/bin/systemd-run"]), 1)
+
+    def test_a_leftover_socket_with_no_daemon_behind_it_is_not_ready(self):
+        import socket
+        import tempfile
+        from stynpilot import vms
+        with tempfile.TemporaryDirectory() as folder:
+            stale = os.path.join(folder, "libvirt-sock")
+            dead = socket.socket(socket.AF_UNIX)
+            dead.bind(stale)
+            dead.close()                                   # file stays, nobody listens: connection refused
+            live_path = os.path.join(folder, "virtqemud-sock")
+            live = socket.socket(socket.AF_UNIX)
+            live.bind(live_path)
+            live.listen(1)
+            self.addCleanup(live.close)
+            self.assertTrue(os.path.exists(stale))
+            self.assertFalse(vms._live(stale))
+            self.assertTrue(vms._live(live_path))
+            self.assertFalse(vms._live(os.path.join(folder, "missing")))
+
+    def test_the_daemon_matching_the_client_socket_is_started(self):
+        with patch.object(self.vms, "_client_socket", return_value=("/run/user/1000/libvirt/libvirt-sock",
+                                                                     self.vms.DAEMONS[1])), \
+                patch.object(self.vms.os, "access", side_effect=lambda path, mode: True):
+            self.assertEqual(self.vms._pick_daemon(1000), self.vms.DAEMONS[1])
+        with patch.object(self.vms, "_client_socket", return_value=(None, None)), \
+                patch.object(self.vms.os, "access", side_effect=lambda path, mode: path == self.vms.DAEMONS[0]):
+            self.assertEqual(self.vms._pick_daemon(1000), self.vms.DAEMONS[0])
+
+    def test_a_daemon_that_never_answers_reports_its_unit_state(self):
+        from types import SimpleNamespace
+        run = lambda argv, **kw: SimpleNamespace(returncode=0, stderr=b"",
+                                                 stdout=b"ActiveState=failed\nResult=exit-code\n")
+        with self.assertRaises(self.vms.VMError) as caught:
+            self.vms.ensure_session(1000, run=run, wait=0.5, sleep=lambda s: None)
+        self.assertIn("ActiveState=failed Result=exit-code", caught.exception.detail)
 
     def test_a_failing_list_reports_libvirt_s_reason_without_the_home_folder(self):
         from types import SimpleNamespace

@@ -56,9 +56,62 @@ def _env(uid):
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=%s/bus" % runtime}
 
 
-def _socket_ready(uid):
+SOCKETS = (("virtqemud-sock", "/usr/sbin/virtqemud"), ("libvirt-sock", "/usr/sbin/libvirtd"))
+
+
+def _live(path):
+    """A socket file is only usable when something answers on it: a daemon that died (for example one virsh auto-started
+    inside the sandboxed owner service) leaves its socket behind, and connecting to it is refused."""
+    import socket
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(2)
+    try:
+        probe.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def _client_socket(uid):
+    """The socket the libvirt client will use for qemu:///session: like libvirt's own 'auto' mode, the per-driver
+    virtqemud socket if its file exists, otherwise the legacy libvirtd one; None when neither exists."""
     runtime = "/run/user/%d/libvirt/" % uid
-    return any(os.path.exists(runtime + name) for name in ("virtqemud-sock", "libvirt-sock"))
+    for name, daemon in SOCKETS:
+        if os.path.exists(runtime + name):
+            return runtime + name, daemon
+    return None, None
+
+
+def _socket_ready(uid):
+    path, _ = _client_socket(uid)
+    return bool(path) and _live(path)
+
+
+def _pick_daemon(uid):
+    """Start the daemon that serves the socket the client will pick (it replaces a stale socket file itself when it
+    binds); with no socket yet, prefer the legacy libvirtd, whose socket the client also finds."""
+    _, wanted = _client_socket(uid)
+    for path in (wanted, DAEMONS[1], DAEMONS[0]):
+        if path and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def prerequisites():
+    return {"qemu_img": os.access(QEMU_IMG, os.X_OK), "kvm": os.access("/dev/kvm", os.R_OK | os.W_OK),
+            "daemons": [path for path in DAEMONS if os.access(path, os.X_OK)]}
+
+
+def _unit_state(uid, run):
+    try:
+        result = (run or subprocess.run)(["/usr/bin/systemctl", "--user", "show", "--property=ActiveState,Result",
+                                          SESSION_UNIT], cwd="/", env=_env(uid), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        return " ".join((result.stdout or b"").decode("utf-8", "replace").split())[:120]
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def ensure_session(uid, *, run=None, wait=10.0, sleep=None):
@@ -69,14 +122,16 @@ def ensure_session(uid, *, run=None, wait=10.0, sleep=None):
     import time
     if _socket_ready(uid):
         return
-    daemon = next((path for path in DAEMONS if os.access(path, os.X_OK)), None)
+    daemon = _pick_daemon(uid)
     if daemon is None:
         raise VMError("vm_manager_not_installed")
     runner = run or subprocess.run
     try:
+        # KillMode=process: if the unit is ever stopped or restarted, running guests (qemu, same cgroup) survive and
+        # the next daemon reconnects to them.
         runner(["/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + SESSION_UNIT,
-                "--property=Restart=on-failure", "--", daemon], cwd="/", env=_env(uid), stdin=subprocess.DEVNULL,
-               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+                "--property=Restart=on-failure", "--property=KillMode=process", "--", daemon], cwd="/", env=_env(uid),
+               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         raise VMError("vm_manager_unavailable", "could not start the session service") from None
     pause = sleep or time.sleep
@@ -84,7 +139,8 @@ def ensure_session(uid, *, run=None, wait=10.0, sleep=None):
         if _socket_ready(uid):
             return
         pause(0.25)
-    raise VMError("vm_manager_unavailable", "the session service did not open its socket")
+    raise VMError("vm_manager_unavailable", "%s did not answer on its socket (unit %s: %s)"
+                  % (os.path.basename(daemon), SESSION_UNIT, _unit_state(uid, run) or "unknown"))
 
 
 def virsh(uid, *argv, run=None, timeout=120, detail=False):

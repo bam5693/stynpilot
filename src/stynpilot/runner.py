@@ -180,6 +180,8 @@ RECIPES = {r.id: r for r in (
            _GIT_WORKER + (repo_git.SWITCH,), max_extra=3, seconds=60),
     Recipe(repo_git.FAST_FORWARD, "Fast-forward a StyNpilot work branch to a local commit",
            _GIT_WORKER + (repo_git.FAST_FORWARD,), max_extra=3, seconds=60),
+    Recipe(repo_git.INIT, "Start the local-only Git repository of an empty owner-granted project folder",
+           _GIT_WORKER + (repo_git.INIT,), max_extra=1, seconds=60),
     Recipe(repo_git.SHOW, "Read an exact local Git file version",
            _GIT_WORKER + (repo_git.SHOW,), max_extra=2, seconds=60, writes=False),
     Recipe(repo_git.MERGE_PREVIEW, "Preview a three-way file merge without changing the checkout",

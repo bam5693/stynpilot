@@ -2567,6 +2567,29 @@ class Executor:
                 raise ExecutionDenied("managed_activity_busy")
             return jobs.promote(source, target, args["source_branch"], args["commit"], args["basis"],
                                 args["branch"], args["expected"])
+        if call == "project_pull":
+            # Dev56: copy one exact commit from a TEAMMATE's private folder of an owner-granted generic project into
+            # the caller's OWN private folder of that project, as a work/ or test/ branch (create or fast-forward
+            # only). Reading a teammate's folder is already allowed; this only lands it in the reader's own space.
+            # The teammate's folder is never written, and the caller's HEAD, index and files are never touched.
+            from .. import repo_git
+            required = {"client", "source", "source_branch", "commit", "basis", "branch", "expected"}
+            if set(args) != required or type(client) is not str or not lab.CLIENT.fullmatch(client):
+                raise ExecutionDenied("git_promote_workspace_invalid")
+            project = repo_git.generic_project(args["source"]) if type(args["source"]) is str else None
+            if project is None:
+                raise ExecutionDenied("git_promote_workspace_invalid")
+            own = repo_git.project_workspaces.private_name(project, client)
+            if args["source"] == own:
+                raise ExecutionDenied("git_promote_workspace_invalid")
+            source, target = self._workspace_path(args["source"]), self._workspace_path(own)
+            if not visible(target) or not peer_visible(source):
+                raise ExecutionDenied("workspace_not_authorized")
+            self._no_other_change()
+            if managed_activity.held(self.dir):
+                raise ExecutionDenied("managed_activity_busy")
+            return jobs.promote(source, target, args["source_branch"], args["commit"], args["basis"],
+                                args["branch"], args["expected"])
         if call == "runner_slots":
             # Dev54: every running job (any client), for the owner's live view. Names only: no argv, output or paths.
             from .jobs import JobRunner

@@ -43,7 +43,7 @@ RUNNER_WRITE_TOOLS = frozenset({"commander_prepare_stynpilot_release", "commande
                                 "commander_resume_stynpilot_release",
                                 "commander_request_passkey_enrollment", "commander_request_passkey_revocation",
                                 "commander_request_runner_setup", "commander_request_workspace_authorization",
-                                "commander_request_workspace_removal", "workspace_write", "workspace_edit", "workspace_edit_batch", "workspace_move",
+                                "commander_request_workspace_removal", "commander_request_project_access", "workspace_pull_project", "workspace_write", "workspace_edit", "workspace_edit_batch", "workspace_move",
                                 "workspace_delete", "job_run", "job_cancel", "runner_selftest",
                                 "job_queue_submit", "job_queue_advance", "job_queue_cancel",
                                 "commander_backup_now", "commander_backup_drill", "commander_request_backup_retention",

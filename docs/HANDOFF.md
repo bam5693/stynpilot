@@ -1,5 +1,15 @@
 # StyNpilot development handoff
 
+## Dev56 project workspaces (ChatGPT + Claude, branch `work/dev56-project-workspaces`, package `0.1.0~dev56`)
+
+Details: [DEV56_PROJECT_WORKSPACES.md](DEV56_PROJECT_WORKSPACES.md). In this candidate:
+- Private DeckPlay checkouts, project-scoped peer reading and reviewed DeckPlay promotion (ChatGPT).
+- Owner-granted generic projects: one passkey approval per project grants a group of assistants their own empty
+  folders; grant, revoke and regrant are bound to a grant revision; files are never deleted (ChatGPT book and folders,
+  Claude request route and approval routing).
+- Generic projects get local-only Git (`git-work-init`) and teammate-to-teammate exact-commit copies
+  (`workspace_pull_project`), GREEN after the grant (Claude).
+
 ## Dev55 shared work (Claude branch `claude/dev55`, base Dev54 r2, package `0.1.0~dev55`)
 
 Details: [DEV55_SHARED_WORK.md](DEV55_SHARED_WORK.md). In this candidate:

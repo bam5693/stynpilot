@@ -30,7 +30,9 @@ class ProjectIdentityTests(unittest.TestCase):
         self.assertEqual(pw.project_for(name), "future")
         self.assertTrue(pw.owned_by(name, "chatgpt-connector"))
         self.assertFalse(repo_git.checkout_allowed(name, "chatgpt-connector"))
-        self.assertIsNone(repo_git.local_origin(name))
+        # Dev56 (Claude): a generic project gets a local-only Git marker, never a URL or a built-in origin.
+        self.assertEqual(repo_git.local_origin(name), "stynpilot-local:future")
+        self.assertNotIn(repo_git.local_origin(name), repo_git.LOCAL_ORIGINS.values())
         for invalid in ("../future", "a-dev-b", "", "a" * 12):
             with self.assertRaisesRegex(ValueError, "private_project_name_invalid"):
                 pw.private_name(invalid, "chatgpt-connector")

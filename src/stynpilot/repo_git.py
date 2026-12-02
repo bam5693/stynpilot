@@ -43,14 +43,29 @@ def checkout_allowed(name, client):
             and name == checkout_name(client))
 
 
+# Dev56: private folders of owner-granted generic projects get a LOCAL-ONLY Git repository. The origin is a marker,
+# never a URL: there is no remote, every recipe runs with protocol.allow=never, and no export or push accepts it.
+LOCAL_ONLY_PREFIX = "stynpilot-local:"
+
+
+def generic_project(name):
+    """The owner-granted generic project of a canonical private folder name, else None (built-in projects excluded)."""
+    project = project_workspaces.project_for(name)
+    return project if project is not None and project not in project_workspaces.PROJECTS else None
+
+
 def local_origin(name):
     project = project_workspaces.project_for(name)
+    if project is not None and project not in project_workspaces.PROJECTS:
+        return LOCAL_ONLY_PREFIX + project
     return LOCAL_ORIGINS.get(project if project is not None else name)
 BRANCH, COMMIT = "git-work-branch", "git-work-commit"
 SWITCH, FAST_FORWARD = "git-work-switch", "git-work-fast-forward"
 SHOW, MERGE_PREVIEW = "git-show-base", "git-merge-preview"
+# Dev56: start the local-only repository of an empty generic project folder (one empty first commit on ``branch``).
+INIT = "git-work-init"
 READ_RECIPES = frozenset((SHOW, MERGE_PREVIEW))
-RECIPES = frozenset((BRANCH, COMMIT, SWITCH, FAST_FORWARD)) | READ_RECIPES
+RECIPES = frozenset((BRANCH, COMMIT, SWITCH, FAST_FORWARD, INIT)) | READ_RECIPES
 FETCH, EXPORT = "git-verified-fetch", "git-approved-export"
 # Dev55: promote one reviewed commit from an assistant's private checkout into the shared checkout. The export bundles
 # only basis..commit (the basis must already exist in the shared repository); the import adds the objects and creates
@@ -94,6 +109,12 @@ def read_bundle(commit, digest, stream):
 
 
 def validate(recipe, args, workspace):
+    if recipe == INIT:
+        if generic_project(Path(workspace).name) is None:
+            raise WorkspaceError("git_workspace_not_bound")
+        if len(args) != 1 or not _REF.fullmatch(args[0]):
+            raise WorkspaceError("git_request_invalid")
+        return
     if recipe in READ_RECIPES:
         if local_origin(Path(workspace).name) is None:
             raise WorkspaceError("git_workspace_not_bound")
@@ -147,6 +168,29 @@ def _reference_guard(expected, ref, *, fast_forward):
     )
 
 
+def _init_local(folder, branch):
+    """Dev56: create the local-only repository of an EMPTY generic project folder: ``git init`` on ``branch``, the
+    local-only origin marker, and one empty first commit so every later recipe has an exact HEAD to bind to."""
+    if os.path.lexists(folder / ".git"):
+        raise WorkspaceError("git_checkout_exists")
+    if any(True for _ in os.scandir(folder)):
+        raise WorkspaceError("git_init_requires_empty_folder")
+    base = ["/usr/bin/git", "--no-pager", "-c", "safe.directory=" + str(folder), "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-c", "commit.gpgSign=false",
+            "-c", "init.templateDir=", "-c", "user.name=StyNpilot workspace", "-c", "user.email=workspace@stynpilot.invalid"]
+
+    def git(*argv):
+        result = subprocess.run(base + list(argv), cwd=folder, env=_ENV, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=False)
+        if result.returncode != 0:
+            raise WorkspaceError("git_operation_refused")
+        return result.stdout
+    git("init", "-q", "-b", branch, ".")
+    git("config", "--local", "remote.origin.url", local_origin(folder.name))
+    git("commit", "-q", "--allow-empty", "-m", "Start " + generic_project(folder.name) + " workspace")
+    return git("rev-parse", "HEAD").strip().decode("ascii")
+
+
 def run(recipe, args, folder):
     if recipe in (FETCH, EXPORT):
         # Network fetch stays StyNpilot-only. An approved export (a bundle of one exact local branch, no network) may
@@ -155,15 +199,21 @@ def run(recipe, args, folder):
         if Path(folder).name not in allowed or len(args) != 2:
             raise WorkspaceError("git_workspace_not_bound")
     elif recipe == PROMOTE_EXPORT:
-        if project_workspaces.project_for(Path(folder).name) not in (WORKSPACE, DECKPLAY_WORKSPACE) or len(args) != 3:
+        if project_workspaces.project_for(Path(folder).name) is None or len(args) != 3:
             raise WorkspaceError("git_workspace_not_bound")
         validate_push(args[0], args[1], args[2])
-        if args[2] == "0" * 40:
+        # Built-in projects always send basis..commit onto history the shared checkout has. A generic project has no
+        # shared checkout: a teammate starting from nothing may receive the whole history (basis = 40 zeros).
+        if args[2] == "0" * 40 and generic_project(Path(folder).name) is None:
             raise WorkspaceError("git_promote_basis_required")
     elif recipe == PROMOTE_IMPORT:
-        if Path(folder).name not in (WORKSPACE, DECKPLAY_WORKSPACE) or len(args) != 4:
+        if (Path(folder).name not in (WORKSPACE, DECKPLAY_WORKSPACE) and generic_project(Path(folder).name) is None
+                or len(args) != 4):
             raise WorkspaceError("git_workspace_not_bound")
         validate_push(args[0], args[2], args[1])
+    elif recipe == INIT:
+        validate(recipe, args, folder)
+        return _init_local(Path(folder), args[0])
     else:
         validate(recipe, args, folder)
     branch, expected = args[:2]
@@ -285,10 +335,11 @@ def run(recipe, args, folder):
         ref = "refs/heads/" + branch
         if git("show-ref", "--verify", "--hash", ref).strip().decode("ascii") != commit:
             raise WorkspaceError("git_promote_commit_mismatch")
-        try:
-            git("merge-base", "--is-ancestor", basis, commit)
-        except WorkspaceError:
-            raise WorkspaceError("git_promote_basis_not_ancestor") from None
+        if basis != "0" * 40:
+            try:
+                git("merge-base", "--is-ancestor", basis, commit)
+            except WorkspaceError:
+                raise WorkspaceError("git_promote_basis_not_ancestor") from None
         with tempfile.TemporaryDirectory(prefix="stynpilot-git-promote-") as scratch:
             archive = Path(scratch) / "promote.bundle"
             # DeckPlay snapshots may have different root commit IDs even when their
@@ -298,6 +349,8 @@ def run(recipe, args, folder):
                 if git("rev-list", "--max-parents=0", commit).splitlines() != [basis.encode("ascii")]:
                     raise WorkspaceError("git_promote_snapshot_root_required")
                 git("bundle", "create", str(archive), ref)
+            elif basis == "0" * 40:                          # generic project, whole history (checked above)
+                git("bundle", "create", str(archive), ref, complete_history=True)
             else:
                 git("bundle", "create", str(archive), ref, "^" + basis)
             if git("bundle", "list-heads", str(archive)).splitlines() != [f"{commit} {ref}".encode("ascii")]:

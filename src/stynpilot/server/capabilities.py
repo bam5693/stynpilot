@@ -509,6 +509,15 @@ class ProjectWorkspaceAccessInput(EmptyInput):
     client_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]] = Field(max_length=8)
 
 
+class ProjectPullInput(EmptyInput):
+    source_workspace: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,10}-dev-[0-9a-f]{32}$")
+    source_branch: str = Field(min_length=1, max_length=200)
+    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    branch: str = Field(min_length=1, max_length=200)
+    expected: str = Field(pattern=r"^[0-9a-f]{40}$")
+    basis: str = Field(default="0" * 40, pattern=r"^[0-9a-f]{40}$")
+
+
 class DeckPlayWorkspaceAccessInput(EmptyInput):
     name: Literal["deckplay-hq"]
     client_ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]] = Field(max_length=8)

@@ -719,7 +719,11 @@ class JobRunner:
         work/ or test/ branch (create, or fast-forward only). Only basis..commit travels; HEAD, the index and the
         working tree of the shared checkout are never touched. Returns the import job."""
         project = repo_git.project_workspaces.project_for(os.path.basename(source))
-        if project is None or os.path.basename(target) != project:
+        # Built-in projects: private checkout -> that project's shared checkout. Dev56 generic projects (no shared
+        # checkout): one assistant's private folder -> ANOTHER assistant's private folder of the same project.
+        generic = repo_git.generic_project(os.path.basename(target))
+        if project is None or not (os.path.basename(target) == project
+                                   or (generic == project and os.path.basename(target) != os.path.basename(source))):
             raise JobError("git_promote_workspace_invalid")
         argv = [self.python, "-IB", "-c", runner._GIT_WORKER[-1], repo_git.PROMOTE_EXPORT, source_branch, commit, basis]
         bundle = self._export_bundle(source, argv, label="git_promote")

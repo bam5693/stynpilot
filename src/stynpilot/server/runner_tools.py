@@ -977,6 +977,55 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return run("commander_request_workspace_authorization", device_id, own_checkout, write=True)
         return request("commander_request_workspace_authorization", device_id, "enroll", name)
 
+    @server.tool(name="commander_request_project_access", title="Ask the owner to grant a project to a group of assistants",
+                 annotations=FILES_A_REQUEST,
+                 description=("Ask the owner for ONE passkey approval that grants project <name> (a new project family: "
+                              "lowercase letters, digits, - and _, up to 11 characters; not stynpilot or deckplay-hq) to the "
+                              "listed enrolled assistants. Each gets its own empty private folder <name>-dev-<id>; after that "
+                              "every routine step is GREEN without asking again: edit, build and test in your own folder, start "
+                              "its local-only Git repository (git-work-init), commit, read teammates' folders, and copy a "
+                              "teammate's exact commit into your own folder (workspace_pull_project). The full list replaces the "
+                              "current one: leave an assistant out to revoke it (its files stay), an empty list revokes all. "
+                              "No network, credentials, publishing or deployment are granted. You cannot approve."))
+    def request_project_access(device_id: str, name: str, client_ids: list[str]) -> dict:
+        def work(owner):
+            from .. import project_workspaces as pw
+            if (not pw.valid_project(name) or name in pw.PROJECTS or type(client_ids) is not list
+                    or len(set(client_ids)) != len(client_ids) or len(client_ids) > 8
+                    or any(not clients.active(c) for c in client_ids)):
+                raise WorkspaceError("workspace_access_invalid")
+            revision = broker.runner("project_access_revision", {"project": name})["workspace_revision"]
+            expires = now() + timedelta(minutes=20)
+            payload = {"kind": "runner", "action": "project_access", "name": name,
+                       "owner": owner, "device": device_id, "client": ctx.client,
+                       "workspace_revision": revision,
+                       "workspace_clients": sorted(client_ids), "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            row, _ = store.submit(kind="runner", software="project-workspace-access-" + name, device=device_id,
+                                  owner=owner, proposer=ctx.proposer, payload=payload,
+                                  summary=render_summary(payload), expires=expires.timestamp())
+            return receipt(row)
+        return run("commander_request_project_access", device_id, work, write=True)
+
+    @server.tool(name="workspace_pull_project", title="Copy a teammate's exact commit into your own project folder",
+                 annotations=WORKS,
+                 description=("For an owner-granted project: copy ONE exact commit of a teammate's private folder "
+                              "(source_workspace, its branch source_branch whose tip is commit) into YOUR OWN private folder of "
+                              "the same project as branch <branch> (work/ or test/): create it (expected = 40 zeros) or "
+                              "fast-forward it (expected = its current commit). basis = a commit you already have (only the "
+                              "difference travels), or 40 zeros to receive the whole history (e.g. to start from a teammate's "
+                              "work). Your HEAD and files are not touched (switch to the branch afterwards); the teammate's "
+                              "folder is never written. Returns a job_id."))
+    def workspace_pull_project(device_id: str, source_workspace: str, source_branch: str, commit: str, branch: str,
+                               expected: str, basis: str = "0" * 40) -> dict:
+        def work(owner):
+            if repo_git.generic_project(source_workspace) is None:
+                raise WorkspaceError("git_promote_workspace_invalid")
+            readable(source_workspace)          # the teammate's folder must be readable by you right now
+            return broker.runner("project_pull", {"client": ctx.proposer.client, "source": source_workspace,
+                                                  "source_branch": source_branch, "commit": commit, "basis": basis,
+                                                  "branch": branch, "expected": expected})
+        return run("workspace_pull_project", device_id, work, write=True)
+
     @server.tool(name="commander_request_workspace_removal", title="Ask the owner to remove a project authorization", annotations=FILES_A_REQUEST,
                  description="Ask the owner to remove the authorization of StyNpilot-Projects/<name>. Files are not deleted.")
     def request_workspace_removal(device_id: str, name: str) -> dict:
@@ -2770,6 +2819,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.DeckPlayPromoteInput, workspace_promote_deckplay),
         capabilities.Operation("workspace.request-deckplay-access", 1, "YELLOW", "workspace.propose",
                                capabilities.DeckPlayWorkspaceAccessInput, request_workspace_authorization),
+        capabilities.Operation("workspace.request-project-access", 1, "YELLOW", "workspace.propose",
+                               capabilities.ProjectWorkspaceAccessInput, request_project_access),
+        capabilities.Operation("workspace.pull-project", 1, "GREEN", "workspace.propose",
+                               capabilities.ProjectPullInput, workspace_pull_project),
         capabilities.Operation("dev-lab.evidence", 1, "GREEN", "workspace.propose",
                                capabilities.LabEvidenceInput, dev_lab_job_output),
         capabilities.Operation("dev-lab.request-enrollment", 1, "YELLOW", "workspace.propose",

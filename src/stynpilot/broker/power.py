@@ -45,7 +45,7 @@ FENCED_CALLS = frozenset({
     "user_service_targets", "worker_tools_status", "local_ai_runtime_status", "inference_claim_status",
     "inference_fence_identity", "inference_finish", "coding_job_state", "deps_fetch_status", "deps_fetch_cancel",
     "lab_cancel", "archive_capture_cancel", "lab_guest_status", "gitlab_service_status", "local_ai_process_evidence",
-    "repository_archive_shares", "workspace_access_revision", "system_service_profile", "system_service_targets",
+    "repository_archive_shares", "workspace_access_revision", "project_access_revision", "system_service_profile", "system_service_targets",
     "desktop_app_profile", "desktop_app_targets", "desktop_app_record", "hardware_profile", "hardware_record",
     "flatpak_profile", "flatpak_record", "adapter_profile", "adapter_record",
     "container_profile", "container_record", "container_digest", "vm_profile", "vm_record",

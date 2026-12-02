@@ -44,8 +44,8 @@ FILES_A_REQUEST = ToolAnnotations(readOnlyHint=False, destructiveHint=False, ide
 WORKS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 
 
-def _error(code):
-    return {"ok": False, "error": code}
+def _error(code, **extra):
+    return {"ok": False, "error": code, **extra}
 
 
 def register(server, *, router, clients, store, bearer, broker, projects_dir, approval_url=None, clock=None, limiter=None,
@@ -2351,7 +2351,11 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 containers.engine_env(os.getuid(), start=True)
             except containers.ContainerError as error:
                 raise RequestError(error.code)
-            if workspace not in (broker.runner("status").get("workspaces") or []):
+            # Dev59: ask the installer for THIS caller's workspaces. The bare "status" list is computed without a client,
+            # so it never contains private checkouts or owner-granted project folders, and live Dev58 refused every
+            # container in them with container_workspace_not_authorized.
+            if workspace not in [w["name"] for w in
+                                 broker.runner("workspaces", {"client": client}).get("workspaces", [])]:
                 raise RequestError("container_workspace_not_authorized")
             admitted = broker.hardware_call("container_admit", client, {"target": target, "operation": operation},
                                             confirm=lambda: software_authority(header, device_id, client))
@@ -2446,6 +2450,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             try:
                 return {"uri": vms.URI, "domains": vms.listing(os.getuid())}
             except vms.VMError as error:
+                if error.detail:                      # libvirt's own reason (bounded, home folder hidden)
+                    _LOG.warning("vm.list: %s (%s)", error.code, error.detail)
+                    return {"uri": vms.URI, "domains": None, "error": error.code, "detail": error.detail}
                 raise RequestError(error.code)
         return run("vm.list", device_id, work, write=False)
 

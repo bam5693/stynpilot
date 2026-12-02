@@ -2,7 +2,9 @@
 
 Everything runs as the owner, never as root: session VMs cannot reach more than the owner already can. Targets are
 domain names; operations: start, shutdown (ACPI), reboot, force-off, snapshot (create a named snapshot),
-revert (to a named snapshot), status. Before start/revert the domain definition is checked and refused when it
+revert (to a named snapshot), status; Dev59: create / delete a small DISPOSABLE test machine (name ``sp-...``,
+StyNpilot's fixed template, its own disk in the owner's home, no network, no display), and delete only removes
+machines StyNpilot created. Before start/revert the domain definition is checked and refused when it
 passes host hardware through (``hostdev``, host USB/PCI, ``<qemu:commandline>``/``<qemu:capabilities>`` raw
 options), uses a disk or filesystem source outside the owner's home or /var/lib/libvirt/images, or exposes the
 graphical console beyond loopback. ``vm.list`` (GREEN read) lists session domains with state.
@@ -18,16 +20,30 @@ import xml.etree.ElementTree as ET
 
 DOMAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\Z")
 SNAPSHOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\Z")
-OPERATIONS = ("start", "shutdown", "reboot", "force-off", "snapshot", "revert", "status")
+OPERATIONS = ("start", "shutdown", "reboot", "force-off", "snapshot", "revert", "status", "create", "delete")
 VIRSH = "/usr/bin/virsh"
+QEMU_IMG = "/usr/bin/qemu-img"
+DAEMONS = ("/usr/sbin/virtqemud", "/usr/sbin/libvirtd")
+SESSION_UNIT = "stynpilot-libvirt-session.service"
 URI = "qemu:///session"
 MAX_OUTPUT = 262144
+TEST_PREFIX = "sp-"
+MARKER = "https://stynpilot.invalid/vm/test/1"
+DISK_MB = 64
+MEMORY_MB = 256
 
 
 class VMError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, detail=None):
         super().__init__(code)
         self.code = code
+        self.detail = detail
+
+
+def _clean(text, home):
+    """A short, non-identifying diagnostic: the tail of a libvirt message, with the home folder hidden."""
+    text = " ".join((text or "").split())[-240:]
+    return text.replace(os.path.realpath(home), "~").replace(home, "~") if home else text
 
 
 def digest(name):
@@ -40,20 +56,56 @@ def _env(uid):
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=%s/bus" % runtime}
 
 
-def virsh(uid, *argv, run=None, timeout=120):
+def _socket_ready(uid):
+    runtime = "/run/user/%d/libvirt/" % uid
+    return any(os.path.exists(runtime + name) for name in ("virtqemud-sock", "libvirt-sock"))
+
+
+def ensure_session(uid, *, run=None, wait=10.0, sleep=None):
+    """Dev59: the libvirt session daemon in its own unit of the owner's user manager. ``virsh`` would otherwise try to
+    auto-start it inside the sandboxed owner service (read-only home: it cannot create its state there, and it would
+    die with the calling process), which live Dev58 reported as vm_manager_unavailable. Running machines belong to
+    that daemon, so it is a persistent user unit, never a child of a request."""
+    import time
+    if _socket_ready(uid):
+        return
+    daemon = next((path for path in DAEMONS if os.access(path, os.X_OK)), None)
+    if daemon is None:
+        raise VMError("vm_manager_not_installed")
+    runner = run or subprocess.run
+    try:
+        runner(["/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + SESSION_UNIT,
+                "--property=Restart=on-failure", "--", daemon], cwd="/", env=_env(uid), stdin=subprocess.DEVNULL,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        raise VMError("vm_manager_unavailable", "could not start the session service") from None
+    pause = sleep or time.sleep
+    for _ in range(int(wait / 0.25)):
+        if _socket_ready(uid):
+            return
+        pause(0.25)
+    raise VMError("vm_manager_unavailable", "the session service did not open its socket")
+
+
+def virsh(uid, *argv, run=None, timeout=120, detail=False):
     try:
         result = (run or subprocess.run)([VIRSH, "-q", "-c", URI, *argv], cwd="/", env=_env(uid),
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError):
         raise VMError("vm_manager_unavailable") from None
-    return result.returncode, (result.stdout or b"")[:MAX_OUTPUT].decode("utf-8", "replace")
+    out = (result.stdout or b"")[:MAX_OUTPUT].decode("utf-8", "replace")
+    if detail:
+        return result.returncode, out, _clean((getattr(result, "stderr", None) or b"")[-4096:].decode("utf-8", "replace"),
+                                              os.path.expanduser("~"))
+    return result.returncode, out
 
 
 def listing(uid, *, run=None):
-    code, text = virsh(uid, "list", "--all", "--name", run=run)
+    ensure_session(uid, run=run)
+    code, text, why = virsh(uid, "list", "--all", "--name", run=run, detail=True)
     if code != 0:
-        raise VMError("vm_manager_unavailable")
+        raise VMError("vm_manager_unavailable", why)
     rows = []
     for name in text.split():
         if DOMAIN.fullmatch(name):
@@ -89,22 +141,103 @@ def check_definition(xml_text, home):
     return sorted(problems)
 
 
+def _test_disk(home, name):
+    # Inside the owner service's own writable state folder (the service may write nowhere else in the home).
+    return os.path.join(home, ".local", "state", "stynpilot", "vms", name + ".qcow2")
+
+
+def test_definition(name, disk, kvm):
+    """StyNpilot's fixed template for a disposable test machine: one small disk in the owner's home, no network
+    interface, no graphical console (serial only), no host devices."""
+    from xml.sax.saxutils import escape
+    return ("<domain type='%s'><name>%s</name>"
+            "<metadata><stynpilot:test xmlns:stynpilot='%s'/></metadata>"
+            "<memory unit='MiB'>%d</memory><vcpu>1</vcpu>"
+            "<os><type arch='x86_64' machine='q35'>hvm</type><boot dev='hd'/></os>"
+            "<devices><disk type='file' device='disk'><driver name='qemu' type='qcow2'/>"
+            "<source file='%s'/><target dev='vda' bus='virtio'/></disk>"
+            "<serial type='pty'/><console type='pty'/></devices></domain>"
+            % ("kvm" if kvm else "qemu", escape(name), MARKER, MEMORY_MB, escape(disk)))
+
+
+def _is_test_machine(uid, name, run):
+    code, xml_text = virsh(uid, "dumpxml", "--inactive", name, run=run)
+    if code != 0:
+        raise VMError("vm_not_found")
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return False
+    return any(child.tag == "{%s}test" % MARKER for meta in root.iter("metadata") for child in meta)
+
+
+def _create(uid, name, home, run):
+    if not name.startswith(TEST_PREFIX):
+        raise VMError("vm_test_name_must_start_with_sp")
+    if not os.access(QEMU_IMG, os.X_OK):
+        raise VMError("vm_disk_tool_missing")
+    if virsh(uid, "domstate", name, run=run)[0] == 0:
+        raise VMError("vm_already_exists")
+    disk = _test_disk(home, name)
+    if os.path.lexists(disk):
+        raise VMError("vm_test_disk_exists")
+    os.makedirs(os.path.dirname(disk), mode=0o700, exist_ok=True)
+    runner = run or subprocess.run
+    made = runner([QEMU_IMG, "create", "-q", "-f", "qcow2", disk, "%dM" % DISK_MB], cwd="/", env=_env(uid),
+                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
+    if made.returncode != 0:
+        raise VMError("vm_test_disk_failed")
+    import tempfile
+    kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+    with tempfile.NamedTemporaryFile("w", prefix="stynpilot-vm-", suffix=".xml", delete=False) as handle:
+        handle.write(test_definition(name, disk, kvm))
+        path = handle.name
+    try:
+        code, _, why = virsh(uid, "define", path, run=run, detail=True)
+    finally:
+        os.unlink(path)
+    if code != 0:
+        os.unlink(disk)
+        raise VMError("vm_define_failed", why)
+    return {"ok": True, "created": name, "disk_mb": DISK_MB, "memory_mb": MEMORY_MB, "accelerated": kvm}
+
+
+def _delete(uid, name, home, run):
+    if not name.startswith(TEST_PREFIX) or not _is_test_machine(uid, name, run):
+        raise VMError("vm_delete_only_stynpilot_test_machines")
+    if virsh(uid, "domstate", name, run=run)[1].strip() not in ("shut off", ""):
+        virsh(uid, "destroy", name, run=run)
+    code, _, why = virsh(uid, "undefine", "--snapshots-metadata", name, run=run, detail=True)
+    if code != 0:
+        raise VMError("vm_delete_failed", why)
+    disk = _test_disk(home, name)
+    if os.path.isfile(disk) and not os.path.islink(disk):
+        os.unlink(disk)
+    return {"ok": True, "deleted": name}
+
+
 def operate(uid, name, operation, snapshot=None, *, home=None, run=None):
     if not DOMAIN.fullmatch(name or "") or operation not in OPERATIONS:
         raise VMError("vm_request_invalid")
     if operation in ("snapshot", "revert") and not SNAPSHOT.fullmatch(snapshot or ""):
         raise VMError("vm_snapshot_name_invalid")
+    ensure_session(uid, run=run)
+    home = home or os.path.expanduser("~")
+    if operation == "create":
+        return _create(uid, name, home, run)
+    if operation == "delete":
+        return _delete(uid, name, home, run)
     if operation in ("start", "revert"):
         code, xml_text = virsh(uid, "dumpxml", "--inactive", name, run=run)
         if code != 0:
             raise VMError("vm_not_found")
-        problems = check_definition(xml_text, home or os.path.expanduser("~"))
+        problems = check_definition(xml_text, home)
         if problems:
             return {"ok": False, "refused": problems}
     argv = {"start": ["start", name], "shutdown": ["shutdown", name], "reboot": ["reboot", name],
             "force-off": ["destroy", name], "status": ["domstate", "--reason", name],
             "snapshot": ["snapshot-create-as", name, snapshot, "--atomic"],
             "revert": ["snapshot-revert", name, snapshot]}[operation]
-    code, text = virsh(uid, *argv, run=run, timeout=600)
+    code, text, why = virsh(uid, *argv, run=run, timeout=600, detail=True)
     return {"ok": code == 0, "exit_code": code, "state": virsh(uid, "domstate", name, run=run)[1].strip()[:64],
-            "detail": text.strip()[-400:] if operation == "status" else None}
+            "detail": text.strip()[-400:] if operation == "status" else (why or None) if code else None}

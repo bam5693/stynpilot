@@ -360,13 +360,13 @@ class VMProfileRequest(EmptyInput):
     client: str = Field(default="", pattern=r"^(?:[A-Za-z0-9._:-]{1,128})?$")
     names: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")]] = Field(
         default_factory=list, max_length=12, description="libvirt session domain names (vm.list)")
-    operations: list[Literal["start", "shutdown", "reboot", "force-off", "snapshot", "revert", "status"]] = Field(
-        default_factory=list, max_length=7)
+    operations: list[Literal["start", "shutdown", "reboot", "force-off", "snapshot", "revert", "status", "create",
+                             "delete"]] = Field(default_factory=list, max_length=9)
 
 
 class VMOperate(EmptyInput):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
-    operation: Literal["start", "shutdown", "reboot", "force-off", "snapshot", "revert", "status"]
+    operation: Literal["start", "shutdown", "reboot", "force-off", "snapshot", "revert", "status", "create", "delete"]
     snapshot: str = Field(default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,62})?$")
 
 

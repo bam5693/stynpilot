@@ -88,7 +88,10 @@ GRANT_WORDING = {
                     "limit), a stopped fan, a read error, an installer restart or when time is up."),
     "vm_profile": ("virtual machines of your user account (libvirt session)",
                    "They run as your user. Starting is refused for machines that pass host hardware through, use disks "
-                   "outside your home or the libvirt images folder, or show their screen beyond this computer."),
+                   "outside your home or the libvirt images folder, or show their screen beyond this computer. "
+                   "'create' makes only a small disposable test machine named sp-... from StyNpilot's fixed template "
+                   "(256 MB memory, 64 MB disk in your home, no network, no screen); 'delete' removes only machines "
+                   "StyNpilot created that way."),
     "wol_profile": ("Wake-on-LAN targets",
                     "Waking sends a standard magic packet on the local network; enabling Wake-on-LAN on this "
                     "computer's network card changes only that card's wake setting."),

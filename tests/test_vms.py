@@ -26,6 +26,10 @@ class VMTests(unittest.TestCase):
                                            "/home/owner"))
 
     def test_operations_use_the_user_session(self):
+        from unittest.mock import patch
+        ready = patch.object(vms, "_socket_ready", return_value=True)       # Dev59: session service already up
+        ready.start()
+        self.addCleanup(ready.stop)
         calls = []
 
         def run(argv, **kw):

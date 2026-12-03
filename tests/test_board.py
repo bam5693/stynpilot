@@ -762,9 +762,34 @@ class Dev48NoteTests(unittest.TestCase):
             self.board.note_put("claude-client", "app", "a", "1")
             self.board.note_put("claude-client", "app", "b", "2")
             self.board.note_put("claude-client", "app", "a", "updated")      # updating an existing key is fine
-            with self.assertRaises(Denied) as full:
-                self.board.note_put("claude-client", "app", "c", "3")
-            self.assertEqual(full.exception.code, "too_many_notes")
+            self.board.note_put("claude-client", "app", "c", "3")
+            recent = self.board.notes("chatgpt-client", "app")
+            self.assertEqual(len(recent["notes"]), 2)
+            self.assertEqual(recent["archived_count"], 1)
+            archived = self.board.notes("chatgpt-client", "app", archive_offset=0)
+            key = archived["notes"][0]["key"]
+            self.assertTrue(self.board.notes("chatgpt-client", "app", key)["archived"])
+            self.assertIsNone(archived["next_archive_offset"])
+            self.board.note_put("claude-client", "app", key, "restored")
+            self.assertFalse(self.board.notes("chatgpt-client", "app", key)["archived"])
+            self.assertEqual(self.board.notes("chatgpt-client", "app")["archived_count"], 1)
+
+    def test_archive_survives_restart_and_keeps_project_scope(self):
+        from stynpilot import board as board_mod
+        with patch.object(board_mod, "MAX_NOTES", 2):
+            self.board.note_put("claude-client", "app", "handoff", "current work")
+            self.board.note_put("claude-client", "app", "old", "old evidence")
+            self.board.note_put("claude-client", "app", "new", "new evidence")
+            again = Board(self.tmp / "b.sqlite3")
+            old = again.notes("chatgpt-client", "app", "old")
+            self.assertEqual((old["text"], old["author"], old["archived"]), ("old evidence", "claude", True))
+            self.assertFalse(again.notes("chatgpt-client", "app", "handoff")["archived"])
+            with self.assertRaises(Denied):
+                again.notes("chatgpt-client", "other", archive_offset=0)
+            with patch.object(board_mod, "MAX_ARCHIVED_NOTES", 1):
+                with self.assertRaisesRegex(Denied, "note_archive_capacity_reached"):
+                    again.note_put("claude-client", "app", "overflow", "no deletion")
+            self.assertEqual(again.notes("chatgpt-client", "app", "old")["text"], "old evidence")
 
 
 class Dev48RoutingTests(unittest.TestCase):

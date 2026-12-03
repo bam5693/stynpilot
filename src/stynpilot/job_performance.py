@@ -12,7 +12,8 @@ INTERVAL_SECONDS = 5.0
 CHECKPOINT_SECONDS = 30.0
 JOB_METRICS = (
     "cpu_busy_cores", "cpu_usage_usec", "memory_bytes", "memory_peak_bytes",
-    "swap_bytes", "io_reported_read_bytes_per_sec", "io_reported_write_bytes_per_sec",
+    "swap_bytes", "io_reported_read_bytes", "io_reported_write_bytes",
+    "io_reported_read_bytes_per_sec", "io_reported_write_bytes_per_sec",
 )
 
 
@@ -63,40 +64,85 @@ class JobTelemetry:
         self.started = clock()
         self.finished = None
         self.lock = threading.Lock()
-        self.stop_event = threading.Event()
+        self.stop_event = threading.Event()  # frozen: no more report mutations
+        self.finish_requested = threading.Event()
         self.thread = None
+        self.sampler_joined = None
+        self.first_host_elapsed = self.last_host_elapsed = None
+        self.first_job_elapsed = self.last_job_elapsed = None
+        self.job_samples_with_data = 0
+        self.saw_populated = False
+        self.terminal_sample_attempted = False
+        self.terminal_sample_has_data = False
+        self.empty_cgroup_snapshot = False
         self.errors = 0
         self.checkpoint = checkpoint
         self.next_checkpoint = self.started
         self.checkpoint_failures = 0
         self.last_checkpoint_elapsed = None
 
-    def sample(self):
-        results, errors = [], 0
-        for sampler in (self.host, self.job):
+    def sample(self, *, terminal=False):
+        if self.stop_event.is_set():
+            return
+        errors = 0
+        def collect(sampler):
+            nonlocal errors
             try:
                 values = sampler.sample()
                 if not isinstance(values, dict):
                     raise ValueError("invalid sample")
+                return values
             except Exception:
-                values, errors = {}, errors + 1
-            results.append(values)
+                errors += 1
+                return {}
+        # Read job first. Never add host observations for a known absent,
+        # empty or not-yet-observed cgroup, or for a shutdown attempt.
+        elapsed = max(0, self.clock() - self.started)
+        values = collect(self.job)
+        populated = getattr(self.job, "populated", True)
+        host = collect(self.host) if populated is True and not terminal else None
+        has_data = any(type(values.get(key)) in (int, float)
+                       and math.isfinite(values[key]) and 0 <= values[key] <= (1 << 64) - 1
+                       for key in JOB_METRICS)
         with self.lock:
             if self.stop_event.is_set():
                 return
-            self.host_summary.add(results[0])
-            self.job_summary.add(results[1])
+            self.saw_populated |= populated is True
+            if host is not None:
+                self.host_summary.add(host)
+                if self.first_host_elapsed is None:
+                    self.first_host_elapsed = elapsed
+                self.last_host_elapsed = elapsed
+            self.job_summary.add(values)
+            if has_data:
+                self.job_samples_with_data += 1
+                if self.first_job_elapsed is None:
+                    self.first_job_elapsed = elapsed
+                self.last_job_elapsed = elapsed
+            if populated is False and has_data:
+                self.empty_cgroup_snapshot = True
+            if terminal:
+                self.terminal_sample_attempted = True
+                self.terminal_sample_has_data = has_data
             self.errors += errors
 
     def _loop(self):
-        while not self.stop_event.is_set():
+        while not self.finish_requested.is_set() and not self.stop_event.is_set():
             self.sample()
             self.maybe_checkpoint()
-            self.stop_event.wait(self.interval)
+            # No late host averages after an observed unit has vanished.
+            if getattr(self.job, "closed", False):
+                return
+            if self.saw_populated and getattr(self.job, "populated", None) is False:
+                return
+            self.finish_requested.wait(self.interval)
+        if self.finish_requested.is_set() and not self.stop_event.is_set():
+            self.sample(terminal=True)
 
     def maybe_checkpoint(self):
         now = self.clock()
-        if self.checkpoint is None or self.stop_event.is_set() or now < self.next_checkpoint:
+        if (self.checkpoint is None or self.stop_event.is_set()
+                or self.finish_requested.is_set() or now < self.next_checkpoint):
             return
         self.next_checkpoint = now + CHECKPOINT_SECONDS
         report = self.report()
@@ -106,10 +152,12 @@ class JobTelemetry:
             self.checkpoint(report)
         except Exception:
             with self.lock:
-                self.checkpoint_failures += 1
+                if not self.stop_event.is_set():
+                    self.checkpoint_failures += 1
         else:
             with self.lock:
-                self.last_checkpoint_elapsed = report["elapsed_seconds"]
+                if not self.stop_event.is_set():
+                    self.last_checkpoint_elapsed = report["elapsed_seconds"]
 
     def start(self):
         self.thread = threading.Thread(target=self._loop, daemon=True,
@@ -117,20 +165,38 @@ class JobTelemetry:
         self.thread.start()
 
     def finish(self):
-        # Do not delay the runner if a kernel counter read is unexpectedly slow.
-        self.stop_event.set()
+        # Request one final job-only sample on the existing worker. Never
+        # launch competing reads on the same sampler or wait indefinitely.
         with self.lock:
-            if self.finished is None:
-                self.finished = self.clock()
+            if self.finished is not None:
+                return
+            ended = self.clock()
+        self.finish_requested.set()
         if self.thread is not None:
             self.thread.join(timeout=0.05)
+        with self.lock:
+            self.stop_event.set()
+            if self.finished is None:
+                self.finished = ended
+                self.sampler_joined = self.thread is None or not self.thread.is_alive()
 
     def report(self):
         with self.lock:
             return {"schema": 1, "sample_interval_seconds": self.interval,
                     "elapsed_seconds": max(0, (self.finished if self.finished is not None
                                                else self.clock()) - self.started),
-                    "sampling_finished": self.finished is not None,
+                    "sampling_finished": self.finished is not None and self.sampler_joined is True,
+                    "collection_frozen": self.finished is not None,
+                    "elapsed_kind": "sampler_lifecycle_not_workload_runtime",
+                    "coverage_complete": False,  # no authoritative full-lifetime accounting yet
+                    "coverage": {"first_host_sample_seconds": self.first_host_elapsed,
+                                 "last_host_sample_seconds": self.last_host_elapsed,
+                                 "first_job_sample_seconds": self.first_job_elapsed,
+                                 "last_job_sample_seconds": self.last_job_elapsed,
+                                 "job_samples_with_data": self.job_samples_with_data,
+                                 "terminal_sample_attempted": self.terminal_sample_attempted,
+                                 "terminal_sample_has_data": self.terminal_sample_has_data,
+                                 "empty_cgroup_snapshot": self.empty_cgroup_snapshot},
                     "sample_errors": self.errors,
                     "checkpoint_failures": self.checkpoint_failures,
                     "last_checkpoint_elapsed_seconds": self.last_checkpoint_elapsed,

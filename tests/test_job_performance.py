@@ -67,6 +67,70 @@ class PerformanceTests(unittest.TestCase):
         self.assertFalse(t.thread.is_alive())
         self.assertTrue(t.report()["sampling_finished"])
 
+    def test_terminal_attempt_and_coverage_for_short_job(self):
+        ready = threading.Event()
+        class Job:
+            populated = True
+            closed = False
+            def __init__(self):
+                self.calls = 0
+            def sample(self):
+                self.calls += 1
+                if self.calls == 1:
+                    ready.set()
+                    return {"cpu_usage_usec": 1}
+                self.populated = False
+                return {"cpu_usage_usec": 900}
+        t = JobTelemetry("a" * 32, host=Source({"memory_used_percent": 20}), job=Job())
+        t.start()
+        self.assertTrue(ready.wait(2))
+        t.finish()
+        t.thread.join(2)
+        report = t.report()
+        self.assertTrue(report["sampling_finished"])
+        self.assertFalse(report["coverage_complete"])
+        self.assertTrue(report["coverage"]["terminal_sample_attempted"])
+        self.assertTrue(report["coverage"]["terminal_sample_has_data"])
+        self.assertEqual(report["job"]["metrics"]["cpu_usage_usec"]["last"], 900)
+        self.assertEqual(report["host"]["samples"], 1)
+
+    def test_no_host_samples_after_empty_cgroup(self):
+        class Job:
+            populated = False
+            closed = False
+            def sample(self):
+                return {"cpu_usage_usec": 900}
+        t = JobTelemetry("a" * 32, host=Source({"memory_used_percent": 20}), job=Job())
+        t.sample()
+        t.finish()
+        report = t.report()
+        self.assertEqual(report["host"]["samples"], 0)
+        self.assertEqual(report["coverage"]["job_samples_with_data"], 1)
+        self.assertTrue(report["coverage"]["empty_cgroup_snapshot"])
+        self.assertFalse(report["coverage_complete"])
+
+    def test_blocked_sample_is_not_reported_as_finished(self):
+        entered, release = threading.Event(), threading.Event()
+        class Job:
+            def sample(self):
+                entered.set()
+                release.wait(2)
+                return {"cpu_usage_usec": 1}
+        t = JobTelemetry("a" * 32, host=Source({}), job=Job())
+        t.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            t.finish()
+            frozen = t.report()
+            self.assertTrue(frozen["collection_frozen"])
+            self.assertFalse(frozen["sampling_finished"])
+            self.assertFalse(frozen["coverage_complete"])
+            self.assertEqual(frozen["coverage"]["job_samples_with_data"], 0)
+        finally:
+            release.set()
+            t.thread.join(2)
+        self.assertEqual(t.report(), frozen)
+
     def test_checkpoint_cadence_and_failure_isolation(self):
         now = [10]
         reports = []

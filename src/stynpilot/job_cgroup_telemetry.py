@@ -86,6 +86,7 @@ class JobSampler:
         self.identity = None
         self.previous = None
         self.closed = False
+        self.populated = None
 
     def sample(self):
         if self.closed:
@@ -102,14 +103,20 @@ class JobSampler:
                 os.close(root_fd)
         except OSError:
             self.closed = self.identity is not None
+            self.populated = False if self.closed else None
             return {}
         try:
             info = os.fstat(fd)
             identity = (info.st_dev, info.st_ino)
             if self.identity is not None and identity != self.identity:
                 self.closed = True
+                self.populated = None
                 return {}
             self.identity = identity
+            self.populated = None
+            for line in _read(fd, "cgroup.events").splitlines():
+                if line in ("populated 0", "populated 1"):
+                    self.populated = line.endswith("1")
             now = self.clock()
             cpu, io = _cpu(fd), _io(fd)
             result = {}
@@ -121,6 +128,9 @@ class JobSampler:
                     result[name] = n
             if cpu is not None:
                 result["cpu_usage_usec"] = cpu
+            if io:
+                result["io_reported_read_bytes"] = sum(r for r, w in io.values())
+                result["io_reported_write_bytes"] = sum(w for r, w in io.values())
             previous, self.previous = self.previous, (now, cpu, io)
             if previous is not None:
                 then, old_cpu, old_io = previous

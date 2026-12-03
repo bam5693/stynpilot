@@ -89,6 +89,8 @@ class Upgrader:
         self.worker_source = Path(o.get("worker_source", Path(__file__).resolve().parent.parent / "upgrade_worker.py"))
         self.python = o.get("python", "/usr/bin/python3")
         self.endpoint_check = o.get("endpoint_check", upgrade_worker.endpoint_answers)
+        self.installer_answers = o.get("installer_answers", upgrade_worker.socket_answers)
+        self.installer_config = Path(o.get("installer_config", "/etc/stynpilot/installer.json"))
         self.disk_reserve = int(o.get("disk_reserve", DISK_RESERVE))   # tests in a small private /tmp lower it; the machine never does
         self.jobs = executor.dir / "upgrades"
         self.jobs.mkdir(exist_ok=True, mode=0o700)
@@ -369,6 +371,26 @@ class Upgrader:
         argv = ["systemctl"] + (["--user", "--machine=%s@.host" % self._owner_user()] if scope == "user" else [])
         return self._run(argv + ["is-active", unit], 30)[1].strip() == "active"
 
+    def _installer_configured(self):
+        """Set up on this computer (its settings exist, or its unit is enabled). A package installed but never set up
+        (the intentional state right after 'apt install') is NOT configured and is not restarted."""
+        if self.installer_config.is_file():
+            return True
+        return self._run(["systemctl", "is-enabled", "stynpilot-installer.service"], 30)[1].strip() == "enabled"
+
+    def _baseline_installer(self, uid, gid):
+        """Dev65 (live lab L2): the worker proves the NEW installer healthy only when it restarts it, and it restarts
+        it only when it was running before. So a configured installer that is not running and answering BEFORE the
+        upgrade would let a broken package through unchecked. Fail closed instead: refuse, change nothing."""
+        if not self.restart:
+            return False, False
+        if not self._installer_configured():
+            return self._is_active("system", "stynpilot-installer.service"), False
+        if not (self._is_active("system", "stynpilot-installer.service")
+                and self.installer_answers(self.socket_path, uid, gid)):
+            raise UpgradeRefused("installer_not_healthy_before_upgrade")
+        return True, True
+
     def prepare(self, rid, content, installed):
         """Download, inspect, save the rollback copy, write job.json. Nothing on the machine changes. Returns job dir."""
         manifest = content["manifest"]
@@ -380,6 +402,9 @@ class Upgrader:
             raise UpgradeRefused("already_decided_or_used")
         job.mkdir(mode=0o700)
         try:
+            user = self._owner_user()
+            restart_installer, installer_configured = self._baseline_installer(pwd.getpwnam(user).pw_uid,
+                                                                               pwd.getpwnam(user).pw_gid)
             new_deb, old_deb = job / "new.deb", job / "previous.deb"
             self.download(manifest, new_deb)
             self.inspect(new_deb, manifest, installed)
@@ -388,8 +413,6 @@ class Upgrader:
                 raise UpgradeRefused("rollback_copy_is_not_the_installed_version")
             config_files = self.config_files if self.config_files is not None else self._default_config_files()
             hashes = {f: hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in config_files}
-            user = self._owner_user()
-            restart_installer = self.restart and self._is_active("system", "stynpilot-installer.service")
             restart_owner = self.restart and self._is_active("user", "stynpilot-owner.service")
             doctor = None
             if self.doctor and self.restart:
@@ -406,6 +429,7 @@ class Upgrader:
                     "owner_unit": "stynpilot-owner.service", "owner_user": user, "owner_uid": pwd.getpwnam(user).pw_uid,
                     "owner_gid": pwd.getpwnam(user).pw_gid, "socket_path": self.socket_path,
                     "restart_installer": bool(restart_installer), "restart_owner": bool(restart_owner),
+                    "installer_configured": bool(installer_configured),
                     "config_hashes": hashes, "doctor_command": doctor, "baseline_doctor_code": baseline,
                     "endpoint": endpoint, "baseline_endpoint_ok": baseline_endpoint_ok,
                     "dpkg_extra": self.dpkg_extra, "query_extra": self.query_extra,

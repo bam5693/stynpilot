@@ -10,7 +10,12 @@ What is real: dpkg, systemd, the packaged installer service and its socket, the 
 Forgejo by the signed origin + repository id, package inspection, rollback copy, job.json) and the upgrade worker
 (upgrade_worker.Worker: install, restart, health, automatic roll_back) launched as its own systemd unit.
 
-What is synthetic (and why): the owner's phone approval. The drill calls the Upgrader directly with a
+What is synthetic (and why): the identity provider and the owner's phone approval. The installer refuses to start
+without its identity provider's signing keys (strict OIDC discovery + JWKS over VERIFIED HTTPS, unchanged). The guest
+has no network, so the drill runs a guest-only provider at https://idp.lab.invalid/ (127.0.0.1 via /etc/hosts) with
+a certificate from a throwaway CA created in this guest and trusted only in this guest's system store. Nothing in the
+package is bypassed or switched to a test mode; the CA and keys never leave the disposable machine. The owner's phone
+approval is also synthetic: The drill calls the Upgrader directly with a
 guest-only signing key and a synthetic owner/device; it does NOT prove live passkey/Auth0 acceptance. The three
 versions are the same verified build re-versioned (~lab1, ~lab2, ~lab3); lab3 is deliberately unhealthy (its
 installer unit sleeps instead of serving). So this proves the upgrade and rollback MACHINERY on real packages, not an
@@ -39,6 +44,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))   # the can
 
 MARKER = "STYNPILOT_RELEASE_ROLLBACK_OK"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
+IDP_HOST = "idp.lab.invalid"
+ISSUER = "https://%s/" % IDP_HOST
 UNIT = "stynpilot-installer.service"
 SOCKET = "/run/stynpilot/installer.sock"
 PORT = 3000
@@ -113,6 +120,112 @@ def config_digest():
         if p.is_file():
             out[str(p)] = hashlib.sha256(p.read_bytes()).hexdigest()
     return out
+
+
+# -- a guest-only identity provider over real, verified TLS -------------------------------------------------------------
+def _b64(number):
+    import base64
+    raw = number.to_bytes((number.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def lab_tls():
+    """A throwaway CA and a server certificate for IDP_HOST: (ca_pem, chain_pem, key_pem). Valid one day."""
+    import datetime as dt
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    now = dt.datetime.now(dt.timezone.utc)
+    ca_key, leaf_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "StyNpilot disposable lab CA")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
+          .serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(minutes=5))
+          .not_valid_after(now + dt.timedelta(days=1))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+          .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+          .sign(ca_key, hashes.SHA256()))
+    leaf = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, IDP_HOST)]))
+            .issuer_name(ca_name).public_key(leaf_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(IDP_HOST)]), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    ca_pem = ca.public_bytes(serialization.Encoding.PEM)
+    return (ca_pem, leaf.public_bytes(serialization.Encoding.PEM) + ca_pem,
+            leaf_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                   serialization.NoEncryption()))
+
+
+def lab_documents():
+    """Discovery + JWKS exactly as the installer's strict discovery code requires them."""
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    signing = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_numbers()
+    jwks = {"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "lab-1", "n": _b64(signing.n),
+                      "e": _b64(signing.e)}]}
+    discovery = {"issuer": ISSUER, "authorization_endpoint": ISSUER + "authorize",
+                 "token_endpoint": ISSUER + "oauth/token", "jwks_uri": ISSUER + ".well-known/jwks.json",
+                 "revocation_endpoint": ISSUER + "oauth/revoke", "response_types_supported": ["code"],
+                 "code_challenge_methods_supported": ["S256"],
+                 "grant_types_supported": ["authorization_code", "refresh_token"],
+                 "scopes_supported": ["openid", "offline_access"]}
+    return {"/.well-known/openid-configuration": discovery, "/.well-known/jwks.json": jwks}
+
+
+def serve_documents(documents, chain_file, key_file, port):
+    import ssl
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    served = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):                               # noqa: N802 - http.server API
+            document = documents.get(self.path)
+            served.append(self.path)
+            body = json.dumps(document if document is not None else {}).encode()
+            self.send_response(200 if document is not None else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(chain_file, key_file)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, name="lab-idp", daemon=True).start()
+    return server, served
+
+
+def identity_provider(work):
+    """Serve discovery + JWKS for ISSUER on 127.0.0.1:443 with a certificate the guest (only) trusts. Returns facts."""
+    ca_pem, chain_pem, key_pem = lab_tls()
+    folder = work / "idp"
+    folder.mkdir(mode=0o700)
+    (folder / "chain.pem").write_bytes(chain_pem)
+    (folder / "key.pem").write_bytes(key_pem)
+    # Trust: this guest's system store only (the same store the installer's default TLS context reads).
+    Path("/usr/local/share/ca-certificates/stynpilot-disposable-lab.crt").write_bytes(ca_pem)
+    sh(["update-ca-certificates"], 120, check=True)
+    with open("/etc/hosts", "a") as hosts:
+        hosts.write("127.0.0.1 %s\n" % IDP_HOST)
+    documents = lab_documents()
+    server, served = serve_documents(documents, folder / "chain.pem", folder / "key.pem", 443)
+    jwks = documents["/.well-known/jwks.json"]
+    # The installer's own discovery code, with its own default (system-store) TLS context, must accept it.
+    from stynpilot.service import fetch_jwks
+    if fetch_jwks(ISSUER) != jwks:
+        raise DrillFailed("lab_identity_provider_not_accepted")
+    return {"issuer": ISSUER, "served": served, "server": server}
 
 
 # -- a throwaway Forgejo (as an unprivileged user) ----------------------------------------------------------------------
@@ -204,6 +317,10 @@ def upgrade(upgrader, installer, manifest, signature, deadline=900):
     content, _key, installed = upgrader.check(payload)
     rid = secrets.token_hex(32)
     job = upgrader.prepare(rid, content, installed)
+    facts = json.loads((Path(job) / "job.json").read_text())
+    if facts.get("restart_installer") is not True:
+        # The worker would not restart (and so not health-check) the installer: the drill would prove nothing.
+        raise DrillFailed("job_would_not_restart_and_check_the_installer")
     upgrader.start(rid, job)
     stop = time.monotonic() + deadline
     while time.monotonic() < stop:
@@ -229,7 +346,8 @@ def main(argv=None):
     report, checks = {"limitations": [
         "synthetic owner approval (no live passkey/Auth0)",
         "same verified build re-versioned ~lab1/~lab2/~lab3: proves upgrade/rollback machinery, not code migration",
-        "owner service not configured in the guest: health covers the installer, its socket, settings and doctor"]}, {}
+        "owner service not configured in the guest: health covers the installer, its socket, settings and doctor",
+        "identity provider is a guest-only fixture over verified TLS (throwaway CA trusted only in this guest)"]}, {}
     owner = pwd.getpwnam(args.owner)
     base = sh(["dpkg-deb", "-f", args.deb, "Version"], check=True)[1].strip()
     v1, v2, v3 = base + "~lab1", base + "~lab2", base + "~lab3"
@@ -241,7 +359,8 @@ def main(argv=None):
     sh(["dpkg", "-i", str(lab1)], 600, check=True)
     checks["lab1_installed"] = installed_version() == v1
     proposed = Path(owner.pw_dir) / "installer-proposal.json"
-    proposed.write_text(json.dumps({"issuer": "https://idp.lab.invalid/", "approval_client_id": "lab-approval",
+    idp = identity_provider(work)
+    proposed.write_text(json.dumps({"issuer": ISSUER, "approval_client_id": "lab-approval",
                                     "owner": "lab-owner", "device": "lab-device", "owner_uid": owner.pw_uid,
                                     "state_dir": "/var/lib/stynpilot-installer",
                                     "socket_path": SOCKET}))
@@ -250,8 +369,13 @@ def main(argv=None):
     setup_wizard.root_setup(str(proposed), invoking_uid=owner.pw_uid)
     sh(["systemctl", "enable", "--now", UNIT], 120, check=True)
     checks["lab1_installer_healthy"] = installer_healthy(owner.pw_uid, owner.pw_gid)
+    checks["installer_fetched_keys_from_lab_idp"] = "/.well-known/jwks.json" in idp["served"][2:]
     if not checks["lab1_installer_healthy"]:
-        report["journal"] = sh(["journalctl", "-u", UNIT, "-n", "40", "--no-pager"], 30)[1][-3000:]
+        # Without a healthy baseline the upgrade checks below would prove nothing: stop here (Dev65).
+        report["journal"] = sh(["journalctl", "-u", UNIT, "-n", "60", "--no-pager"], 30)[1][-4000:]
+        report["checks"] = checks
+        print(json.dumps(report, indent=1, sort_keys=True, default=str))
+        raise DrillFailed("installer_not_healthy_before_upgrade")
     settings = config_digest()
 
     # 2. a throwaway local Forgejo and two signed LOCAL releases

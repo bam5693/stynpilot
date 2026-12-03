@@ -237,6 +237,8 @@ class Worker:
                 return "%s_package_missing" % key
         if self.installed_version() != self.job["from_version"]:
             return "installed_version_is_not_the_planned_starting_version"
+        if self.job.get("installer_configured") is True and self.job.get("restart_installer") is not True:
+            return "configured_installer_would_not_be_health_checked"     # Dev65: never install unchecked
         return None
 
     def roll_back(self, reason):

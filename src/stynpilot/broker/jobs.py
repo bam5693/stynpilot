@@ -218,6 +218,7 @@ class JobRunner:
         self.max_running = min(int(max_running), len(self.pool))
         self._resource_admission = max_running > 2 and bool(
             getattr(backend or SystemdBackend(), "enforces_limits", False))
+        self._pressure_admission = bool(getattr(backend or SystemdBackend(), "enforces_limits", False))
         self._user_of, self._info = {}, {}
         self._pressure_gate = runner_capacity.PressureGate()
         owner = pwd.getpwuid(owner_uid)
@@ -1145,9 +1146,16 @@ class JobRunner:
                     raise JobError("job_id_in_use")
                 if len(self._live) >= self.max_running:
                     raise JobError("too_many_jobs_running")
-                if need_enrolled and self._resource_admission:
+                pressure_reason = None
+                if need_enrolled and self._pressure_admission:
+                    # Dev66: sustained host memory/I-O pressure (PSI, with hysteresis) defers every confined job, not
+                    # only when more than two may run at once. It only ever refuses; it never raises a limit.
                     facts = resource_gate.snapshot()
                     pressure_reason = self._pressure_gate.check(facts, update=True)
+                    if pressure_reason and not self._resource_admission:
+                        raise JobError(pressure_reason)
+                if need_enrolled and self._resource_admission:
+                    facts = resource_gate.snapshot()
                     reason = runner_capacity.admission(
                         facts, [info.get("memory_mb", 0) for info in self._info.values()],
                         limits["memory_mb"], slots=self.max_running) or pressure_reason

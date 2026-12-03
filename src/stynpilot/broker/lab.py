@@ -276,6 +276,14 @@ class LabJobs:
         if (available is None or available < ((MIN_MEMORY if guest else 3 << 30))
                 or disk.f_bavail * disk.f_frsize < ((22 << 30) if guest else (512 << 20)) or disk.f_favail < 1024):
             raise LabError("lab_insufficient_headroom")
+        if isinstance(self.backend, SystemdLab):
+            # Dev66: a VM run is the heaviest workload; it waits out sustained host memory/I-O pressure too.
+            from .. import resource_gate, runner_capacity
+            if getattr(self, "_pressure_gate", None) is None:
+                self._pressure_gate = runner_capacity.PressureGate()
+            reason = self._pressure_gate.check(resource_gate.snapshot(), update=True)
+            if reason:
+                raise LabError("lab_" + reason)
         started = self.clock()
         source = self.authority.lab_artifact(commit, artifact_sha256)
         if not 0 < len(source) <= dev_lab_source.MAX_ARCHIVE:

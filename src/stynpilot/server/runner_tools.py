@@ -120,7 +120,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             except Exception as error:                 # noqa: BLE001
                 guest = {"launch_ready": False, "error": getattr(error, "code", "lab_guest_status_unavailable")}
             result["installer_guest_lab"] = guest
-            result["guest_scenarios_ready"] = (["guest_claimed_paths", "guest_forgejo_drill", "guest_release_rollback"]
+            result["guest_scenarios_ready"] = (["guest_claimed_paths", "guest_forgejo_drill", "guest_release_rollback",
+                                                "guest_job_performance"]
                                                if guest.get("launch_ready") is True else [])
             return result
         return run("dev_lab_status", device_id, work, write=False)

@@ -49,7 +49,8 @@ MARKER = dev_lab_policy.SCENARIOS[SCENARIO][2]
 # download source) inside the offline guest, as an unprivileged guest user (Forgejo refuses to run as root).
 FORGEJO_SCENARIO = "guest_forgejo_drill"
 RELEASE_SCENARIO = "guest_release_rollback"
-GUEST_SCENARIOS = frozenset({SCENARIO, FORGEJO_SCENARIO, RELEASE_SCENARIO})
+PERFORMANCE_SCENARIO = "guest_job_performance"      # Dev66 (broker.lab_performance)
+GUEST_SCENARIOS = frozenset({SCENARIO, FORGEJO_SCENARIO, RELEASE_SCENARIO, PERFORMANCE_SCENARIO})
 MAX_DEPENDENCIES = 160                       # packages of the guest-side dependency closure
 MAX_DEPENDENCY_BYTES = 160 << 20
 MAX_PACKAGE = 64 << 20
@@ -577,6 +578,10 @@ def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=sub
         return _release_media(source, commit, digest, folder, package=package, iso_tool=iso_tool, run=run,
                               fetch_archive=fetch_archive, cache_dir=cache_dir, read_forgejo=read_forgejo,
                               closure=closure)
+    if scenario == PERFORMANCE_SCENARIO:
+        from . import lab_performance
+        return lab_performance.media(source, commit, digest, folder, iso_tool=iso_tool, run=run,
+                                     fetch_archive=fetch_archive, cache_dir=cache_dir)
     if scenario == FORGEJO_SCENARIO:
         return _forgejo_media(source, commit, digest, folder, iso_tool=iso_tool, run=run, fetch_archive=fetch_archive,
                               cache_dir=cache_dir, read_forgejo=read_forgejo)

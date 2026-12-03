@@ -11,6 +11,9 @@ from .job_cgroup_telemetry import JobSampler
 INTERVAL_SECONDS = 5.0
 CHECKPOINT_SECONDS = 30.0
 STARTUP_SECONDS, STARTUP_INTERVAL = 10.0, 0.5     # Dev66: dense sampling during a job's first seconds
+# Dev66 (review finding 3, scope narrowed explicitly): StyNpilot's own confined units only. The owner's general libvirt
+# VMs are not sampled; a lab VM's unit totals are host-side QEMU cost, not guest-internal memory or disk use.
+SCOPE = "stynpilot_runner_and_lab_units_only"
 JOB_METRICS = (
     "cpu_busy_cores", "cpu_usage_usec", "memory_bytes", "memory_peak_bytes",
     "swap_bytes", "io_reported_read_bytes", "io_reported_write_bytes",
@@ -222,7 +225,7 @@ class JobTelemetry:
             totals = self._totals()
             complete = totals is not None
             totals = totals if complete else self._lower_bound()
-            return {"schema": 2, "sample_interval_seconds": self.interval,
+            return {"schema": 2, "scope": SCOPE, "sample_interval_seconds": self.interval,
                     "elapsed_seconds": max(0, (self.finished if self.finished is not None
                                                else self.clock()) - self.started),
                     "sampling_finished": self.finished is not None and self.sampler_joined is True,

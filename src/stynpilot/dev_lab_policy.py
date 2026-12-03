@@ -33,6 +33,9 @@ SCENARIOS = MappingProxyType({
     # Dev64 L2: the candidate's verified package installed for real, upgraded from a signed release on a guest-local
     # Forgejo, health-checked, then a deliberately unhealthy release rolled back by the real upgrade worker.
     "guest_release_rollback": ("guest", "release-rollback", "STYNPILOT_RELEASE_ROLLBACK_OK"),
+    # Dev66: real systemd job units in the guest: whole-lifetime accounting, light/cancelled/concurrent jobs and the
+    # sampler's monitoring overhead (tests/test_dev66_performance_real.py).
+    "guest_job_performance": ("guest", "job-performance", "STYNPILOT_JOB_PERFORMANCE_OK"),
 })
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CACHE_FILES = MappingProxyType({

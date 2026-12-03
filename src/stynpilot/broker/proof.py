@@ -237,6 +237,10 @@ def render_summary(payload):
             lines[3] = lines[3].replace("the StyNpilot project's GitHub releases",
                                         "THIS computer's own Forgejo (the StyNpilot repository you registered), not GitHub")
             lines[4] = lines[4].replace("the GitHub access", "the Forgejo access")
+            bound = i.get("local") if isinstance(i.get("local"), dict) else {}
+            lines.insert(4, "Exact repository: %s (Forgejo repository id %s). If it is replaced or re-registered as a "
+                            "different repository before or during the release, nothing more is done."
+                            % (str(bound.get("url")), str(bound.get("repository_id"))))
         push = i.get("push")
         if isinstance(push, dict):
             lines.insert(1, "Built from this computer's own StyNpilot checkout (branch %s). Approving also pushes that exact "

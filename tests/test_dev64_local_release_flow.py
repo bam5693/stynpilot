@@ -75,6 +75,61 @@ class LocalForgejoReleaseTests(t58.OneApprovalLocalTests if tra else unittest.Te
         with self.assertRaisesRegex(Exception, "plan_invalid_or_expired"):
             self.executor.challenge(payload, "approve")
 
+    def test_the_phone_shows_the_exact_bound_repository(self):
+        payload = self.release_payload()
+        self.assertEqual(payload["intent"]["local"], {"origin": "forgejo-local:coty/stynpilot", "url": URL,
+                                                      "repository_id": 7})
+        text = "\n".join(self.executor.challenge(payload, "approve")["summary"])
+        self.assertIn("Exact repository: %s (Forgejo repository id 7)" % URL, text)
+
+    def reregister(self, url):
+        publishing.save(self.executor.dir, {"client": "claude", "project": "stynpilot", "destination": "local",
+                                            "provider": "forgejo-local", "url": url, "routine": False, "days": 30}, TOKEN)
+        self.forgejo.full_name = url.rsplit("/", 2)[1] + "/" + url.rsplit("/", 1)[1][:-4]
+
+    def test_another_repository_before_approval_is_refused_and_nothing_spent(self):
+        payload, challenge, proof = self.go()
+        self.reregister("http://127.0.0.1:3000/coty/other.git")
+        with self.local_push([]), self.assertRaisesRegex(Exception, "local_destination_changed_since_the_request"):
+            self.executor.release(payload, proof, challenge)
+        self.assertEqual(self.executor.runs.status(self.rid)["state"], "not_started")
+        self.assertEqual(self.pushed, [])
+
+    def test_another_repository_mid_release_stops_resumable_until_the_approved_one_is_back(self):
+        payload, challenge, proof = self.go()
+
+        def push_then_swap(transport, bundle, data, branch, commit, expected):
+            self.pushed.append(data["url"])
+            self.forgejo.repo_id = 8                                    # replaced by a different repository
+        with patch.object(repo_push.Transport, "publish_project", push_then_swap):
+            with self.assertRaisesRegex(Exception, "stopped_after_pushed_resumable_yes_local_repository_changed"):
+                self.executor.release(payload, proof, challenge)
+        self.assertEqual(self.forgejo.releases, {})                     # nothing signed or published elsewhere
+        self.reregister("http://127.0.0.1:3000/coty/other.git")
+        with self.local_push([]), self.assertRaisesRegex(Exception, "local_destination_changed_since_approval"):
+            self.executor.release_resume(self.rid)
+        self.assertEqual(self.forgejo.releases, {})
+        self.reregister(URL)
+        self.forgejo.repo_id = 7                                        # the approved repository again: it finishes
+        with self.local_push([]):
+            self.executor.release_resume(self.rid)
+        self.assertEqual(self.executor._tx_load(self.rid)["state"], "started")
+
+    def test_abandon_wording_is_local(self):
+        payload, challenge, proof = self.go()
+        self.forgejo.down = False
+
+        def then_down(*a, **k):
+            self.forgejo.down = True
+        with patch.object(repo_push.Transport, "publish_project", then_down):
+            with self.assertRaises(Exception):
+                self.executor.release(payload, proof, challenge)
+        self.forgejo.down = False
+        done = self.executor.release_abandon(self.rid)
+        self.assertEqual(done["remote_check"], "local_release_is_still_a_private_draft"
+                         if self.forgejo.releases else "no_local_release_was_created")
+        self.assertIn("this computer's Forgejo", done["source_push"]["note"])
+
     def test_unregistered_local_destination_is_refused_before_approval(self):
         publishing.remove(self.executor.dir, {"project": "stynpilot", "destination": "local"})
         with self.assertRaisesRegex(Exception, "not_registered"):
@@ -96,7 +151,7 @@ class LocalForgejoReleaseTests(t58.OneApprovalLocalTests if tra else unittest.Te
         def then_down(*a, **k):
             self.forgejo.down = True
         with patch.object(repo_push.Transport, "publish_project", then_down):
-            with self.assertRaisesRegex(Exception, "approval_spent_stopped_after_signed_resumable_yes"):
+            with self.assertRaisesRegex(Exception, "approval_spent_stopped_after_pushed_resumable_yes"):
                 self.executor.release(payload, proof, challenge)
         self.assertEqual(self.forgejo.releases, {})
         self.forgejo.down = False

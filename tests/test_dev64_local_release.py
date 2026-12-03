@@ -22,6 +22,7 @@ class FakeForgejo:
 
     def __init__(self):
         self.private, self.push, self.full_name = True, True, "%s/%s" % (OWNER, REPO)
+        self.repo_id = 7
         self.commits = {COMMIT}
         self.tags = {}                       # tag -> commit
         self.releases = {}                   # id -> dict
@@ -45,7 +46,8 @@ class FakeForgejo:
         rest = path[len(base):]
         js = lambda obj, status=200: (status, json.dumps(obj).encode())
         if rest == "":
-            return js({"full_name": self.full_name, "private": self.private, "permissions": {"push": self.push}})
+            return js({"id": self.repo_id, "full_name": self.full_name, "private": self.private,
+                       "permissions": {"push": self.push}})
         m = re.fullmatch(r"/git/commits/([0-9a-f]{40})\?.*", rest)
         if m:
             return js({"sha": m.group(1)}) if m.group(1) in self.commits else (404, b"{}")
@@ -195,6 +197,46 @@ class PublishTests(Base):
             self.pub.still_private(self.manifest)
         with self.assertRaises(AuthorityError):
             self.pub.draft(self.manifest, COMMIT, RID)
+
+    def test_exact_marker_duplicates_and_origin(self):
+        rid = self.pub.draft(self.manifest, COMMIT, RID)
+        info = self.forgejo.releases[rid]
+        info["body"] = "built\nnot-stynpilot-release-transaction:%s" % RID               # a substring is not the marker
+        with self.assertRaisesRegex(AuthorityError, "not_owned_by_this_transaction"):
+            self.pub.draft(self.manifest, COMMIT, RID)
+        info["body"] = "built\nstynpilot-release-transaction:%s" % RID
+        with self.assertRaisesRegex(AuthorityError, "not_owned_by_this_transaction"):     # signed for another repository
+            self.pub.draft(dict(self.manifest, origin="forgejo-local:coty/other"), COMMIT, RID)
+        self.pub.upload_and_verify(rid, self.manifest, self.signature, self.data, COMMIT, RID)
+        info["assets"].append(dict(info["assets"][0], id=900))
+        with self.assertRaisesRegex(AuthorityError, "duplicate_asset_names"):
+            self.pub.upload_and_verify(rid, self.manifest, self.signature, self.data, COMMIT, RID)
+
+    def test_binding_to_the_exact_repository(self):
+        binding = release_local.current_binding(self.state, http=self.forgejo)
+        self.assertEqual(binding, {"origin": "forgejo-local:coty/stynpilot", "url": URL, "repository_id": 7})
+        release_local.LocalPublisher(self.authority, self.state, http=self.forgejo, binding=binding)
+        publishing.save(self.state, {"client": "claude", "project": "stynpilot", "destination": "local",   # renewed token,
+                                     "provider": "forgejo-local", "url": URL, "routine": False, "days": 30}, "d" * 40)  # same repo
+        self.forgejo_token(lambda: release_local.LocalPublisher(self.authority, self.state, http=self.forgejo,
+                                                                binding=binding))
+        self.forgejo.repo_id = 8                                                       # same name, different repository
+        with self.assertRaisesRegex(AuthorityError, "local_repository_changed_since_approval"):
+            self.forgejo_token(lambda: release_local.LocalPublisher(self.authority, self.state, http=self.forgejo,
+                                                                    binding=binding))
+        publishing.save(self.state, {"client": "claude", "project": "stynpilot", "destination": "local",
+                                     "provider": "forgejo-local", "url": "http://127.0.0.1:3000/coty/other.git",
+                                     "routine": False, "days": 30}, TOKEN)
+        with self.assertRaisesRegex(AuthorityError, "local_destination_changed_since_approval"):
+            release_local.LocalPublisher(self.authority, self.state, http=self.forgejo, binding=binding)
+
+    def forgejo_token(self, make):
+        global TOKEN
+        old, TOKEN = TOKEN, "d" * 40                                                   # the fake now accepts the renewed token
+        try:
+            return make()
+        finally:
+            TOKEN = old
 
     def test_registration_is_required(self):
         publishing.remove(self.state, {"project": "stynpilot", "destination": "local"})

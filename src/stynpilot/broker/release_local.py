@@ -17,7 +17,11 @@ manifest or a server reply:
   An existing tag for another commit, a release this transaction did not make, or more than one release for the tag
   stops it (nothing is overwritten);
 * the signed manifest carries ``origin`` = forgejo-local:<owner>/<repo>; the installer downloads only from the
-  registered repository named by that SIGNED origin, then checks size and SHA-256 against the signed manifest.
+  registered repository named by that SIGNED origin, then checks size and SHA-256 against the signed manifest;
+* Dev64-C review-4: the approved intent BINDS the exact repository (origin, URL and Forgejo's own repository id). Every
+  later step (the challenge, the source push, publishing, resume, abandon) re-reads the registration and the live
+  repository and stops if either is not that same repository. Re-registering the SAME repository (e.g. a renewed
+  token) keeps working; any other repository never silently takes over an approval.
 
 Why not the network-confined sandbox used for git (repo_push.loopback_gate)? Those calls run Git, which has many
 ways to reach other hosts; these are single urllib requests from root to one fixed loopback address with proxies
@@ -87,14 +91,37 @@ def _q(text):
     return urllib.parse.quote(text, safe="")
 
 
+BINDING_KEYS = frozenset({"origin", "url", "repository_id"})
+
+
+def current_binding(state, *, http=None):
+    """What an approval binds to: the registered repository's origin and exact URL plus Forgejo's own id for it, read
+    live (it must also be private and pushable now). Shown to the owner on the phone."""
+    pub = LocalPublisher(None, state, http=http)
+    return {"origin": pub.origin, "url": pub.url, "repository_id": pub.repository()["id"]}
+
+
 class LocalPublisher:
     """The publication half of release_authority.Authority, for this computer's Forgejo. Building, signing keys, intents
     and inspection stay with ``authority``."""
 
-    def __init__(self, authority, state, *, http=None):
+    def __init__(self, authority, state, *, http=None, binding=None):
+        """``binding``: the repository an approved intent is bound to (see ``current_binding``). With it, the current
+        registration AND the live repository must still be exactly that one, or nothing is done."""
         self.authority, self.state = authority, state
         self.http = http if http is not None else loopback_http
         self.owner, self.repo, self._token = registration(state)
+        self.binding = binding
+        if binding is not None:
+            if (type(binding) is not dict or set(binding) != BINDING_KEYS or binding["url"] != self.url
+                    or binding["origin"] != self.origin):
+                raise AuthorityError("local_destination_changed_since_approval")
+            if self.repository()["id"] != binding["repository_id"]:
+                raise AuthorityError("local_repository_changed_since_approval")
+
+    @property
+    def url(self):
+        return "%s/%s/%s.git" % (ORIGIN, self.owner, self.repo)
 
     @property
     def origin(self):
@@ -116,17 +143,29 @@ class LocalPublisher:
             raise AuthorityError("local_forgejo_reply_unreadable") from None
 
     # -- checks before the approval is spent -------------------------------------------------------------------------
-    def check_token(self):
+    def repository(self):
+        """The live repository: exactly the registered name, private, pushable. Returns its info or raises."""
         status, body = self._api("GET", "")
         if status != 200:
-            return {"ok": False, "why": "local_forgejo_status_%d" % status}
+            raise AuthorityError("local_forgejo_status_%d" % status)
         info = self._json(status, body)
         if str(info.get("full_name", "")).lower() != ("%s/%s" % (self.owner, self.repo)).lower():
-            return {"ok": False, "why": "local_repository_identity_differs"}
+            raise AuthorityError("local_repository_identity_differs")
         if info.get("private") is not True:
-            return {"ok": False, "why": "local_repository_not_private"}
+            raise AuthorityError("local_repository_not_private")
         if not (info.get("permissions") or {}).get("push"):
-            return {"ok": False, "why": "push_permission"}
+            raise AuthorityError("push_permission")
+        if type(info.get("id")) is not int or info["id"] <= 0:
+            raise AuthorityError("local_forgejo_reply_invalid")
+        return info
+
+    def check_token(self):
+        try:
+            info = self.repository()
+        except AuthorityError as error:
+            return {"ok": False, "why": error.code}
+        if self.binding is not None and info["id"] != self.binding["repository_id"]:
+            return {"ok": False, "why": "local_repository_changed_since_approval"}
         return {"ok": True, "why": "push_permission"}
 
     def commit_present(self, commit):
@@ -188,8 +227,9 @@ class LocalPublisher:
 
     def _owned(self, info, manifest, commit, rid):
         marker = "stynpilot-release-transaction:%s" % rid
-        if (marker not in (info.get("body") or "") or info.get("tag_name") != manifest["tag"]
-                or info.get("target_commitish") != commit):
+        body = info.get("body") if type(info.get("body")) is str else ""
+        if (marker not in body.splitlines() or info.get("tag_name") != manifest["tag"]        # the exact line, not a substring
+                or info.get("target_commitish") != commit or manifest.get("origin") != self.origin):
             raise AuthorityError("existing_release_not_owned_by_this_transaction")
 
     def draft(self, manifest, commit, rid):
@@ -234,6 +274,9 @@ class LocalPublisher:
     def _assets(self, release_id):
         info = self._json(*self._api("GET", "/releases/%d" % int(release_id)))
         assets = info.get("assets") or []
+        names = [a.get("name") for a in assets]
+        if len(names) != len(set(names)):
+            raise AuthorityError("release_has_duplicate_asset_names")      # never guess which one to keep or delete
         return info, {a.get("name"): a for a in assets}
 
     def _asset_bytes(self, asset):

@@ -3271,7 +3271,7 @@ class Executor:
         local = host == release_local.HOST
         try:
             if local:
-                release_local.registration(self.dir)               # registered, unexpired, exact local repository
+                binding = release_local.current_binding(self.dir)   # Dev64-C review-4: the exact repository, bound
             elif push is not None:
                 from .repo_push import Transport
                 if not Transport(self.dir).ready():
@@ -3281,15 +3281,15 @@ class Executor:
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
         if local:
-            out["host"] = release_local.HOST
+            out.update(host=release_local.HOST, local=binding)
         return out
 
     def _publisher(self, intent):
         """Dev64-C: where an approved release is published. GitHub (the authority itself) unless the intent says local."""
         from . import release_local
         if intent.get("host") == release_local.HOST:
-            try:
-                return release_local.LocalPublisher(self._need_authority(), self.dir)
+            try:                                  # bound: the registration AND the live repository must still be the approved one
+                return release_local.LocalPublisher(self._need_authority(), self.dir, binding=intent.get("local"))
             except AuthorityError as refused:
                 raise ExecutionDenied(refused.code) from None
         return self._need_authority()
@@ -3309,7 +3309,7 @@ class Executor:
             raise ExecutionDenied("plan_invalid_or_expired")
         push = want.get("push")
         from . import release_local
-        if "host" in want and want["host"] != release_local.HOST:
+        if ("host" in want or "local" in want) and (want.get("host") != release_local.HOST or "local" not in want):
             raise ExecutionDenied("plan_invalid_or_expired")
         try:
             if push is None:
@@ -3322,7 +3322,16 @@ class Executor:
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
         if "host" in want:
-            have["host"] = want["host"]
+            try:                                              # the CURRENT registration and live repository, before anything is spent
+                owner, repo, _ = release_local.registration(self.dir)
+                if (type(want["local"]) is not dict or want["local"].get("url")
+                        != "%s/%s/%s.git" % (release_local.ORIGIN, owner, repo)):
+                    raise ExecutionDenied("local_destination_changed_since_the_request")
+                have.update(host=release_local.HOST, local=release_local.current_binding(self.dir))
+            except AuthorityError as refused:
+                raise ExecutionDenied(refused.code) from None
+            if have["local"] != want["local"]:
+                raise ExecutionDenied("local_destination_changed_since_the_request")
         if have != want:
             raise ExecutionDenied("release_intent_does_not_match_the_verified_build")
         try:
@@ -3467,15 +3476,16 @@ class Executor:
                 tx = self._tx_load(rid)                          # again, under the lock
                 if tx is None or tx["state"] not in self.ABANDONABLE or self.runs.status(rid)["state"] != "running":
                     raise ExecutionDenied("nothing_to_abandon")
-                remote = "no_github_release_was_created"
+                where = "local" if tx["intent"].get("host") == "forgejo-local" else "github"     # Dev64-C wording
+                remote = "no_%s_release_was_created" % where
                 if tx["state"] in ("signed", "drafted", "uploaded"):
                     try:
                         private = self._publisher(tx["intent"]).still_private(tx["manifest"], tx.get("release_id"))
                     except Exception:                            # noqa: BLE001 - unknown is never "private"
-                        raise ExecutionDenied("release_github_state_unknown_try_again_or_resume") from None
+                        raise ExecutionDenied("release_%s_state_unknown_try_again_or_resume" % where) from None
                     if not private:
                         raise ExecutionDenied("release_is_already_public_resume_it_to_finish")
-                    remote = "github_release_is_still_a_private_draft"
+                    remote = "%s_release_is_still_a_private_draft" % where
                 pushed = None
                 push = tx["intent"].get("push")
                 if push and tx["state"] != "authorized":
@@ -3490,8 +3500,9 @@ class Executor:
                "installed": False, "remote_check": remote, "approval_spent": True,
                "note": "The release was not published or installed. A new release needs a new approval."}
         if pushed:
-            out["source_push"] = dict(pushed, note="The source branch was (or may have been) pushed to GitHub before "
-                                                    "the stop; a push is never undone.")
+            out["source_push"] = dict(pushed, note="The source branch was (or may have been) pushed to %s before "
+                                                    "the stop; a push is never undone." % (
+                                                        "this computer's Forgejo" if where == "local" else "GitHub"))
         return out
 
     def release(self, payload, proof_token, challenge):
@@ -3634,6 +3645,9 @@ class Executor:
                 data = publishing.require_current(publishing.record(self.dir, "stynpilot", release_local.DESTINATION))
             except publishing.PublishRefused as refused:
                 raise AuthorityError("local_release_" + refused.code) from None
+            self._publisher(intent)                       # the bound repository, live, before the push
+            if data["url"] != (intent.get("local") or {}).get("url"):
+                raise AuthorityError("local_destination_changed_since_approval")
 
             def send(bundle, branch, commit, expected):
                 transport.publish_project(bundle, data, branch, commit, expected)

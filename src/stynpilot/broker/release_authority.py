@@ -742,6 +742,25 @@ class Authority:
         finally:
             os.close(lock)
 
+    def lab_package(self, commit, digest):
+        """Dev64 L2: (version, bytes) of the verified, reproducible, tested package of the SAME build whose lab source
+        archive the caller named. Read-only; for the disposable guest_release_rollback scenario."""
+        if (type(commit) is not str or not _HEX40.fullmatch(commit) or type(digest) is not str
+                or not dev_lab_source.SHA256.fullmatch(digest) or self.repository != release.REPOSITORY):
+            raise AuthorityError("lab_source_binding_invalid")
+        lock = self._take_lock()
+        try:
+            rec = self._state(commit)
+            if (not rec or rec.get("state") != "ready" or rec.get("commit") != commit or rec.get("tests_failed") != 0
+                    or rec.get("reproducible") is not True or rec.get("lab_source_sha256") != digest):
+                raise AuthorityError("lab_source_not_verified")
+            data = self.package_bytes(commit, rec)
+            if len(data) != rec["size"] or hashlib.sha256(data).hexdigest() != rec["sha256"]:
+                raise AuthorityError("verified_package_was_altered")
+            return rec["version"], data
+        finally:
+            os.close(lock)
+
     def checkout_bundle(self, commit, digest):
         if (type(commit) is not str or not _HEX40.fullmatch(commit) or type(digest) is not str
                 or not dev_lab_source.SHA256.fullmatch(digest) or self.repository != release.REPOSITORY):

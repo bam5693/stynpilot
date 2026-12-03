@@ -48,7 +48,11 @@ MARKER = dev_lab_policy.SCENARIOS[SCENARIO][2]
 # Dev64: the Forgejo drill runs THIS computer's installed Forgejo binary (exactly the version the owner uses; no new
 # download source) inside the offline guest, as an unprivileged guest user (Forgejo refuses to run as root).
 FORGEJO_SCENARIO = "guest_forgejo_drill"
-GUEST_SCENARIOS = frozenset({SCENARIO, FORGEJO_SCENARIO})
+RELEASE_SCENARIO = "guest_release_rollback"
+GUEST_SCENARIOS = frozenset({SCENARIO, FORGEJO_SCENARIO, RELEASE_SCENARIO})
+MAX_DEPENDENCIES = 160                       # packages of the guest-side dependency closure
+MAX_DEPENDENCY_BYTES = 160 << 20
+MAX_PACKAGE = 64 << 20
 FORGEJO_BINARY = Path("/usr/local/bin/forgejo")
 FORGEJO_MAX = 256 << 20
 DRILL_PACKAGES = ("python3-cryptography", "python3-cffi-backend")   # installed only if the image lacks them
@@ -400,9 +404,179 @@ def _forgejo_media(source, commit, digest, folder, *, iso_tool, run, fetch_archi
     return _write_isos(work, folder, iso_tool, run)
 
 
+RELEASE_USER_DATA = """#cloud-config
+bootcmd:
+  - [systemctl, stop, --no-block, systemd-networkd-wait-online.service]
+runcmd:
+  - |
+    set -u
+    trap 'systemctl poweroff --no-block' EXIT
+    test "$(cat /sys/class/dmi/id/product_name)" = STYNPILOT-DISPOSABLE || exit 1
+    test "$(ls /sys/class/net)" = lo || exit 1
+    systemctl mask --runtime --now serial-getty@ttyS0.service || exit 1
+    mkdir -p /mnt/stynpilot-lab /srv/drill/candidate /srv/drill/media
+    mount -o ro,nosuid,nodev,noexec /dev/sr1 /mnt/stynpilot-lab || exit 1
+    cd /mnt/stynpilot-lab
+    test "$(cat commit)" = {commit} || exit 1
+    test "$(sed -n '1p' sha256sums)" = '{digest}  source.tar' || exit 1
+    test "$(sed -n '2p' sha256sums)" = '{forgejo_digest}  forgejo' || exit 1
+    test "$(sed -n '3p' sha256sums)" = '{package_digest}  stynpilot.deb' || exit 1
+    sha256sum --strict -c sha256sums >/dev/ttyS0 || exit 1
+    echo "STYNPILOT_GUEST_CANDIDATE {commit} PACKAGE {version} FORGEJO {forgejo_digest}" >/dev/ttyS0
+    cp -r deps stynpilot.deb /srv/drill/media/ || exit 1
+    # A local, file-only package source made of the verified archives (each listed above in sha256sums, each checked
+    # on the host against the signed Ubuntu index). Nothing else is used: no network sources, no other lists.
+    echo "deb [trusted=yes] file:/srv/drill/media/deps ./" >/srv/drill/media/lab.list
+    LAB="-o Dir::Etc::sourcelist=/srv/drill/media/lab.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0"
+    apt-get $LAB -q update >/dev/ttyS0 2>&1 || exit 1
+    apt-get $LAB -q -y --no-install-recommends -o Dpkg::Options::=--force-confold install $(cat deps/roots) \\
+      >/dev/ttyS0 2>&1 || {{ echo "STYNPILOT_GUEST_DEPENDENCIES_UNSATISFIED" >/dev/ttyS0; exit 1; }}
+    for tool in git runuser python3 dpkg-deb systemd-run; do
+      command -v "$tool" >/dev/null || {{ echo "STYNPILOT_GUEST_MISSING $tool" >/dev/ttyS0; exit 1; }}
+    done
+    useradd --system --create-home --home-dir /srv/drill/home drill || exit 1
+    useradd --create-home --uid 1500 --shell /bin/bash labowner || exit 1
+    install -o root -g root -m 0755 forgejo /usr/local/bin/forgejo || exit 1
+    tar -C /srv/drill/candidate -xf source.tar || exit 1
+    check_status=0
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 \\
+      python3 -I /srv/drill/candidate/tools/dev/release_rollback_drill.py --deb /srv/drill/media/stynpilot.deb \\
+      --forgejo /usr/local/bin/forgejo --forgejo-user drill --owner labowner --work /srv/drill/work \\
+      >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
+    cat /root/stynpilot-guest-check.log >/dev/ttyS0 || exit 1
+    test "$check_status" -eq 0 && grep -q '^{marker}$' /root/stynpilot-guest-check.log || check_status=1
+    exit "$check_status"
+"""
+
+
+def _first_alternatives(depends):
+    names = []
+    for group in depends.split(","):
+        first = group.split("|")[0].strip().split(" ")[0].split(":")[0]
+        if first:
+            names.append(first)
+    return names
+
+
+def dependency_closure(roots, run=apt.real_run):
+    """Every package the guest may need for ``roots`` (Depends/Pre-Depends, recursively, from the signed indexes),
+    minus Essential and required/important packages that every Ubuntu image already has. Bounded."""
+    roots = sorted(set(roots))
+    if not roots or not all(apt._PKG.fullmatch(n) for n in roots):
+        raise GuestError("lab_guest_package_invalid")
+    code, out = run(["apt-cache", "depends", "--recurse", "--no-recommends", "--no-suggests", "--no-conflicts",
+                     "--no-breaks", "--no-replaces", "--no-enhances", "--", *roots])
+    if code != 0:
+        raise GuestError("lab_guest_package_dependencies_unresolved")
+    names = []
+    for line in out.splitlines():
+        if not line or line[0] in " \t<":
+            continue
+        name = line.strip().split(":")[0]
+        if apt._PKG.fullmatch(name) and name not in names:
+            names.append(name)
+    info = apt.package_info(names, run) if names else {}
+    if not info:
+        raise GuestError("lab_guest_package_dependencies_unresolved")
+    # A root that is only a virtual name (provided by another package) has no stanza of its own; whatever the guest
+    # still lacks after this is reported by the guest's own offline apt run (STYNPILOT_GUEST_DEPENDENCIES_UNSATISFIED).
+    keep = sorted(n for n in names if n in info and not info[n]["essential"]
+                  and info[n]["priority"] not in ("required", "important"))
+    if len(keep) > MAX_DEPENDENCIES:
+        raise GuestError("lab_guest_package_dependencies_too_large")
+    return keep
+
+
+def _package_facts(data, run, folder):
+    """(Version, Depends) of the verified package, read with dpkg-deb from a private copy."""
+    if not 0 < len(data) <= MAX_PACKAGE:
+        raise GuestError("lab_guest_package_invalid")
+    path = folder / "candidate.deb"
+    path.write_bytes(data)
+    try:
+        facts = []
+        for field in ("Package", "Version", "Depends"):
+            done = run(["/usr/bin/dpkg-deb", "-f", str(path), field], env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                       timeout=60, check=True, capture_output=True, text=True)
+            facts.append(done.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        raise GuestError("lab_guest_package_invalid") from None
+    finally:
+        path.unlink()
+    if facts[0] != "stynpilot" or not apt._VER.fullmatch(facts[1]):
+        raise GuestError("lab_guest_package_invalid")
+    return facts[1], facts[2]
+
+
+def _release_media(source, commit, digest, folder, *, package, iso_tool, run, fetch_archive, cache_dir, read_forgejo,
+                   closure):
+    dev_lab_policy.scenario_request(commit, RELEASE_SCENARIO)
+    if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise GuestError("lab_source_digest_required")
+    if hashlib.sha256(source).hexdigest() != digest:
+        raise GuestError("lab_source_digest_mismatch")
+    if type(package) is not tuple or len(package) != 2 or type(package[1]) is not bytes:
+        raise GuestError("lab_guest_package_invalid")
+    built_version, data = package
+    work = folder / "media"
+    shutil.rmtree(work, ignore_errors=True)
+    (work / "seed").mkdir(parents=True, mode=0o700)
+    (work / "payload" / "deps").mkdir(parents=True, mode=0o700)
+    version, depends = _package_facts(data, run, work)
+    if version != built_version.replace(".dev", "~dev") and version != built_version:
+        raise GuestError("lab_guest_package_invalid")
+    forgejo = read_forgejo()
+    package_digest, forgejo_digest = hashlib.sha256(data).hexdigest(), hashlib.sha256(forgejo).hexdigest()
+    sums = ["%s  source.tar" % digest, "%s  forgejo" % forgejo_digest, "%s  stynpilot.deb" % package_digest]
+    roots = _first_alternatives(depends)
+    total, index = 0, []
+    try:
+        prereq = work / "downloads"
+        prereq.mkdir(mode=0o700)
+        options = {} if cache_dir is None else {"cache_dir": cache_dir}
+        for name in closure(roots):
+            blob = fetch_archive(name, prereq, max_bytes=32 << 20, **options)
+            total += len(blob)
+            if total > MAX_DEPENDENCY_BYTES:
+                raise GuestError("lab_guest_package_dependencies_too_large")
+            path = work / "payload" / "deps" / (name + ".deb")
+            path.write_bytes(blob)
+            blob_digest = hashlib.sha256(blob).hexdigest()
+            sums.append("%s  deps/%s.deb" % (blob_digest, name))
+            control = run(["/usr/bin/dpkg-deb", "-f", str(path)], env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                          timeout=60, check=True, capture_output=True, text=True).stdout.strip()
+            if not control.startswith("Package: ") or "\n\n" in control:
+                raise GuestError("lab_guest_drill_prerequisites_unverified")
+            index.append("%s\nFilename: ./%s.deb\nSize: %d\nSHA256: %s\n" % (control, name, len(blob), blob_digest))
+    except GuestError:
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise GuestError("lab_guest_drill_prerequisites_unverified") from None
+    shutil.rmtree(prereq, ignore_errors=True)
+    (work / "payload" / "deps" / "Packages").write_text("\n".join(index))
+    (work / "payload" / "deps" / "roots").write_text(" ".join(roots) + "\n")
+    sums.append("%s  deps/Packages" % hashlib.sha256((work / "payload" / "deps" / "Packages").read_bytes()).hexdigest())
+    sums.append("%s  deps/roots" % hashlib.sha256((work / "payload" / "deps" / "roots").read_bytes()).hexdigest())
+    (work / "payload" / "source.tar").write_bytes(source)
+    (work / "payload" / "forgejo").write_bytes(forgejo)
+    (work / "payload" / "stynpilot.deb").write_bytes(data)
+    (work / "payload" / "sha256sums").write_text("\n".join(sums) + "\n")
+    (work / "payload" / "commit").write_text(commit + "\n")
+    (work / "seed" / "meta-data").write_text("instance-id: stynpilot-%s\nlocal-hostname: stynpilot-guest\n" % commit[:12])
+    (work / "seed" / "user-data").write_text(RELEASE_USER_DATA.format(
+        commit=commit, digest=digest, forgejo_digest=forgejo_digest, package_digest=package_digest, version=version,
+        marker=dev_lab_policy.SCENARIOS[RELEASE_SCENARIO][2]))
+    return _write_isos(work, folder, iso_tool, run)
+
+
 def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=subprocess.run,
-          fetch_archive=apt.fetch_verified_archive, cache_dir=None, scenario=SCENARIO, read_forgejo=forgejo_binary):
+          fetch_archive=apt.fetch_verified_archive, cache_dir=None, scenario=SCENARIO, read_forgejo=forgejo_binary,
+          package=None, closure=dependency_closure):
     """Root builds the two read-only ISOs from fixed text and the already digest-verified source archive."""
+    if scenario == RELEASE_SCENARIO:
+        return _release_media(source, commit, digest, folder, package=package, iso_tool=iso_tool, run=run,
+                              fetch_archive=fetch_archive, cache_dir=cache_dir, read_forgejo=read_forgejo,
+                              closure=closure)
     if scenario == FORGEJO_SCENARIO:
         return _forgejo_media(source, commit, digest, folder, iso_tool=iso_tool, run=run, fetch_archive=fetch_archive,
                               cache_dir=cache_dir, read_forgejo=read_forgejo)

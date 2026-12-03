@@ -276,6 +276,9 @@ class LabJobs:
         source = self.authority.lab_artifact(commit, artifact_sha256)
         if not 0 < len(source) <= dev_lab_source.MAX_ARCHIVE:
             raise LabError("lab_source_archive_invalid")
+        from .lab_guest import RELEASE_SCENARIO
+        # Dev64 L2: the verified package of the same build (read before anything is staged, like the source).
+        package = self.authority.lab_package(commit, artifact_sha256) if scenario == RELEASE_SCENARIO else None
         source_fingerprint = None
         if guest:
             try:
@@ -309,7 +312,7 @@ class LabJobs:
                 from . import lab_guest
                 stage = "media"
                 lab_guest.media(source, commit, artifact_sha256, folder,
-                                cache_dir=self.root / "verified-prereqs", scenario=scenario)
+                                cache_dir=self.root / "verified-prereqs", scenario=scenario, package=package)
                 stage = "launch"
                 self.backend.start_guest(row, folder, image)
             else:
@@ -322,6 +325,8 @@ class LabJobs:
             if stage == "media" and isinstance(error, _guest_errors()) and error.code in (
                     "lab_guest_acl_download_timeout", "lab_guest_acl_archive_unverified",
                     "lab_guest_forgejo_binary_unavailable", "lab_guest_drill_prerequisites_unverified",
+                    "lab_guest_package_dependencies_unresolved", "lab_guest_package_dependencies_too_large",
+                    "lab_guest_package_invalid",
                     "lab_source_digest_required", "lab_source_digest_mismatch"):
                 code = error.code
             elif isinstance(error, subprocess.TimeoutExpired):

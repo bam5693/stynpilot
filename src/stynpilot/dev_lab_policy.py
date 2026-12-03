@@ -30,6 +30,9 @@ SCENARIOS = MappingProxyType({
     # Dev64: this computer's own Forgejo binary in a disposable offline guest: local releases, supervised mirrors
     # across real scheduler cycles, reviewed pull-request merges (tests/test_dev64_forgejo_drill.py).
     "guest_forgejo_drill": ("guest", "forgejo-drill", "STYNPILOT_FORGEJO_DRILL_OK"),
+    # Dev64 L2: the candidate's verified package installed for real, upgraded from a signed release on a guest-local
+    # Forgejo, health-checked, then a deliberately unhealthy release rolled back by the real upgrade worker.
+    "guest_release_rollback": ("guest", "release-rollback", "STYNPILOT_RELEASE_ROLLBACK_OK"),
 })
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CACHE_FILES = MappingProxyType({

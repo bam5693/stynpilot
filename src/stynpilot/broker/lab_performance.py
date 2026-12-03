@@ -15,9 +15,11 @@ import subprocess
 from .. import dev_lab_policy
 
 PERFORMANCE_SCENARIO = "guest_job_performance"
-# Unit-level layer only (RealUnits). The production-runner layer needs the installed package and an owner account,
-# so it runs inside the existing guest_release_rollback drill (tools/dev/release_rollback_drill.py, phase 5).
-EXPECTED_TESTS = 6
+# Both layers (RealUnits 6 + ProductionRunner 2). Unlike guest_release_rollback, whose guest only gets the package's
+# own dependency closure (no setfacl; an upgrade may not add dependencies), this scenario carries the verified acl
+# package and an owner account, so the production runner layer runs too. Needs the Dev66 scenario allowlist.
+EXPECTED_TESTS = 8
+PACKAGES = ("python3-cryptography", "python3-cffi-backend", "acl")
 USER_DATA = """#cloud-config
 bootcmd:
   - [systemctl, stop, --no-block, systemd-networkd-wait-online.service]
@@ -35,10 +37,12 @@ runcmd:
     test "$(sed -n '1p' sha256sums)" = '{digest}  source.tar' || exit 1
     sha256sum --strict -c sha256sums >/dev/ttyS0 || exit 1
     echo "STYNPILOT_GUEST_CANDIDATE {commit} JOB_PERFORMANCE" >/dev/ttyS0
-    python3 -c 'import cryptography' 2>/dev/null || /usr/bin/dpkg --install ./*.deb >/dev/ttyS0 2>&1 || exit 1
+    python3 -c 'import cryptography' 2>/dev/null || /usr/bin/dpkg --install ./python3-*.deb >/dev/ttyS0 2>&1 || exit 1
+    command -v setfacl >/dev/null || /usr/bin/dpkg --install ./acl.deb >/dev/ttyS0 2>&1 || exit 1
+    useradd --create-home --uid 1500 --shell /bin/bash labowner || exit 1
     tar -C /srv/drill/candidate -xf source.tar || exit 1
     check_status=0
-    env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 PYTHONPATH=/srv/drill/candidate/src:/srv/drill/candidate/tests python3 -m unittest -v test_dev66_performance_real.RealUnits >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
+    env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 STYNPILOT_PERF_OWNER=labowner PYTHONPATH=/srv/drill/candidate/src:/srv/drill/candidate/tests python3 -m unittest -v test_dev66_performance_real >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
     cat /root/stynpilot-guest-check.log >/dev/ttyS0 || exit 1
     grep -q '^Ran {expected} tests' /root/stynpilot-guest-check.log || check_status=1
     grep -q 'skipped' /root/stynpilot-guest-check.log && check_status=1
@@ -48,7 +52,7 @@ runcmd:
 
 
 def media(source, commit, digest, folder, *, iso_tool, run, fetch_archive, cache_dir):
-    from .lab_guest import DRILL_PACKAGES, GuestError, _write_isos
+    from .lab_guest import GuestError, _write_isos
     dev_lab_policy.scenario_request(commit, PERFORMANCE_SCENARIO)
     if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise GuestError("lab_source_digest_required")
@@ -63,7 +67,7 @@ def media(source, commit, digest, folder, *, iso_tool, run, fetch_archive, cache
         prereq = work / "downloads"
         prereq.mkdir(mode=0o700)
         options = {} if cache_dir is None else {"cache_dir": cache_dir}
-        for name in DRILL_PACKAGES:
+        for name in PACKAGES:
             data = fetch_archive(name, prereq, max_bytes=8 << 20, **options)
             (work / "payload" / (name + ".deb")).write_bytes(data)
             sums.append("%s  %s.deb" % (hashlib.sha256(data).hexdigest(), name))

@@ -463,39 +463,48 @@ def supervise(state, *, api=None, http=None, now=None):
 
 
 def status(state, project=None, *, api=None, http=None):
-    """GREEN: each copy, checked now. A copy found public loses its mirror at once; unknown stays unknown."""
+    """GREEN: check current records under their project lock, including protective removal."""
     out = []
-    for data in records(state, project):
-        row = {"project": data["project"], "target": data["target"], "url": data["url"], "supervised": True,
-               "last_sync": data["last_sync"] or None, "interval_hours": data["interval_hours"]}
-        try:
-            verdict = _verify(state, data, api=api, source=_source(state, data["project"], http))
-        except MirrorError as error:
-            row.update(private="unknown", check_error=error.code, pushes="held_until_checks_pass")
-            verdict = None
-        if verdict == "public":
-            try:
-                with _locked(state, data["project"]):
-                    _remove(state, data, http=http)
-                row.update(private=False, mirror="removed_target_became_public")
-            except MirrorError as error:
-                row.update(private=False, mirror="TARGET_IS_PUBLIC_REMOVE_FAILED", remove_error=error.code)
-            out.append(row)
-            continue
-        if verdict == "ok":
-            row["private"] = True
-        try:
-            live = [m for m in _list(state, data["project"], http) if m.get("remote_name") == data["remote_name"]]
-        except MirrorError as error:
-            row.update(mirror="unknown", forgejo_error=error.code)
-        else:
-            if not live:
-                row["mirror"] = "missing_in_forgejo"
-            else:
-                m = live[0]
-                row.update(mirror="present", last_update=m.get("last_update"), last_error=redact_error(m.get("last_error")))
-        out.append(row)
+    for candidate in records(state, project):
+        with _locked(state, candidate["project"]):
+            # The initial enumeration is only a hint: another operation may have removed or
+            # replaced this mirror before we acquired the lock. Never act on a stale record.
+            data = record(state, candidate["project"], candidate["target"])
+            if data is None:
+                continue
+            out.append(_status_one(state, data, api=api, http=http))
     return out
+
+
+def _status_one(state, data, *, api=None, http=None):
+    """Caller holds the project lock from record read through any protective removal."""
+    row = {"project": data["project"], "target": data["target"], "url": data["url"], "supervised": True,
+           "last_sync": data["last_sync"] or None, "interval_hours": data["interval_hours"]}
+    try:
+        verdict = _verify(state, data, api=api, source=_source(state, data["project"], http))
+    except MirrorError as error:
+        row.update(private="unknown", check_error=error.code, pushes="held_until_checks_pass")
+        verdict = None
+    if verdict == "public":
+        try:
+            _remove(state, data, http=http)
+            row.update(private=False, mirror="removed_target_became_public")
+        except MirrorError as error:
+            row.update(private=False, mirror="TARGET_IS_PUBLIC_REMOVE_FAILED", remove_error=error.code)
+        return row
+    if verdict == "ok":
+        row["private"] = True
+    try:
+        live = [m for m in _list(state, data["project"], http) if m.get("remote_name") == data["remote_name"]]
+    except MirrorError as error:
+        row.update(mirror="unknown", forgejo_error=error.code)
+    else:
+        if not live:
+            row["mirror"] = "missing_in_forgejo"
+        else:
+            m = live[0]
+            row.update(mirror="present", last_update=m.get("last_update"), last_error=redact_error(m.get("last_error")))
+    return row
 
 
 def summary(payload):

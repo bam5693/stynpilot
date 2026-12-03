@@ -186,6 +186,33 @@ class WatchTests(Base):
         self.assertNotIn("token", json.dumps(row))
         self.assertTrue(fm.sync_now(self.state, "stynpilot", "github", api=self.api, http=self.forgejo)["sync_requested"])
 
+    def test_status_rechecks_replacement_after_acquiring_lock(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+
+        self.add()
+        # The initially enumerated mirror is public. Before status gets the lock,
+        # another operation replaces it with a private, newly approved record.
+        self.api.repos["bam5693/stynpilot-copy"] = [False, True]
+        old = fm.record(self.state, "stynpilot", "github")
+        real_lock = fm._locked
+
+        @contextmanager
+        def replace_before_lock(state, project):
+            with real_lock(state, project):
+                self.api.repos["bam5693/stynpilot-copy"] = [True, True]
+                self.api.ids["bam5693/stynpilot-copy"] = 303
+                fm._save(state, dict(old, target_id=303))
+                yield
+
+        with patch.object(fm, "_locked", replace_before_lock):
+            (row,) = fm.status(self.state, api=self.api, http=self.forgejo)
+
+        self.assertEqual((row["private"], row["mirror"]), (True, "present"))
+        self.assertEqual(fm.record(self.state, "stynpilot", "github")["target_id"], 303)
+        self.assertEqual(len(self.forgejo.mirrors), 1)
+        self.assertFalse(any(method == "DELETE" for method, _, _ in self.forgejo.calls))
+
     def test_one_unknown_copy_holds_every_push_of_the_project(self):
         self.add()
         self.add("gitlab", GL_URL, GL_TOKEN)

@@ -1373,15 +1373,16 @@ class JobRunner:
             state = row["state"]
             if state == "running":
                 state = "done" if code == 0 else ("disk_limit" if disk_full.is_set() else ("timeout" if timed_out.is_set() else "failed"))
-            self._db.execute("update jobs set state=?, exit_code=?, ended=?, truncated=? where id=?",
-                             (state, code, int(self.clock()), truncated, job_id))
+            final_report = None
             if telemetry is not None:
                 try:
-                    self._db.execute("update jobs set performance_json=? where id=?",
-                                     (json.dumps(telemetry.report(), allow_nan=False), job_id))
+                    final_report = json.dumps(telemetry.report(), allow_nan=False)
                 except Exception:
-                    # A missing optional report must not retain a runner slot.
+                    # Preserve a prior partial checkpoint if serialization fails.
                     pass
+            self._db.execute("update jobs set state=?, exit_code=?, ended=?, truncated=?, "
+                             "performance_json=coalesce(?,performance_json) where id=?",
+                             (state, code, int(self.clock()), truncated, final_report, job_id))
             self._live.pop(job_id, None)
             self._user_of.pop(job_id, None)
             self._info.pop(job_id, None)

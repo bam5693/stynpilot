@@ -86,6 +86,26 @@ class PerformanceTests(unittest.TestCase):
         t.maybe_checkpoint()
         self.assertEqual(len(reports), 2)
 
+    def test_checkpoint_failure_is_reported_and_retry_can_succeed(self):
+        now = [10]
+        saved = []
+        def persist(report):
+            if not saved:
+                saved.append(None)
+                raise OSError("simulated full disk")
+            saved.append(report)
+        t = JobTelemetry("a" * 32, host=Source({}), job=Source({}),
+                         clock=lambda: now[0], checkpoint=persist)
+        t.sample()
+        t.maybe_checkpoint()
+        self.assertEqual(t.report()["checkpoint_failures"], 1)
+        self.assertIsNone(t.report()["last_checkpoint_elapsed_seconds"])
+        now[0] = 40
+        t.maybe_checkpoint()
+        self.assertEqual(t.report()["checkpoint_failures"], 1)
+        self.assertEqual(t.report()["last_checkpoint_elapsed_seconds"], 30)
+        self.assertEqual(saved[-1]["last_checkpoint_elapsed_seconds"], 30)
+
     def test_runner_checkpoint_survives_reopen_and_cannot_replace_terminal(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"

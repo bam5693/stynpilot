@@ -68,6 +68,8 @@ class JobTelemetry:
         self.errors = 0
         self.checkpoint = checkpoint
         self.next_checkpoint = self.started
+        self.checkpoint_failures = 0
+        self.last_checkpoint_elapsed = None
 
     def sample(self):
         results, errors = [], 0
@@ -97,10 +99,17 @@ class JobTelemetry:
         if self.checkpoint is None or self.stop_event.is_set() or now < self.next_checkpoint:
             return
         self.next_checkpoint = now + CHECKPOINT_SECONDS
+        report = self.report()
+        # The durable snapshot describes itself, not the preceding checkpoint.
+        report["last_checkpoint_elapsed_seconds"] = report["elapsed_seconds"]
         try:
-            self.checkpoint(self.report())
+            self.checkpoint(report)
         except Exception:
-            pass  # never block or fail a managed job on optional persistence
+            with self.lock:
+                self.checkpoint_failures += 1
+        else:
+            with self.lock:
+                self.last_checkpoint_elapsed = report["elapsed_seconds"]
 
     def start(self):
         self.thread = threading.Thread(target=self._loop, daemon=True,
@@ -123,5 +132,7 @@ class JobTelemetry:
                                                else self.clock()) - self.started),
                     "sampling_finished": self.finished is not None,
                     "sample_errors": self.errors,
+                    "checkpoint_failures": self.checkpoint_failures,
+                    "last_checkpoint_elapsed_seconds": self.last_checkpoint_elapsed,
                     "host": self.host_summary.report(),
                     "job": self.job_summary.report()}

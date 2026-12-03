@@ -6,6 +6,7 @@ already running; it only delays the next start, so a queued task waits instead o
 """
 from __future__ import annotations
 
+import math
 import os
 
 MIN_AVAILABLE_BYTES = 3 << 30        # the pinned 7B model plus a margin for the desktop
@@ -30,18 +31,28 @@ def snapshot(root="/proc", cpus=None):
         facts["load1"] = float(_read(os.path.join(root, "loadavg")).split()[0])
     except (OSError, ValueError, IndexError):
         pass
-    try:
-        for line in _read(os.path.join(root, "pressure", "memory")).splitlines():
-            if line.startswith("some "):
-                facts["memory_pressure_avg10"] = float(dict(p.split("=", 1) for p in line.split()[1:])["avg10"])
-    except (OSError, ValueError, KeyError, IndexError):
-        pass                                        # PSI is optional (older kernels): not a refusal by itself
-    try:
-        for line in _read(os.path.join(root, "pressure", "io")).splitlines():
-            if line.startswith("some "):
-                facts["io_pressure_avg10"] = float(dict(p.split("=", 1) for p in line.split()[1:])["avg10"])
-    except (OSError, ValueError, KeyError, IndexError):
-        pass
+    for resource in ("memory", "io"):
+        key = resource + "_pressure_avg10"
+        try:
+            raw = _read(os.path.join(root, "pressure", resource))
+        except FileNotFoundError:
+            continue  # optional kernel interface not available
+        except OSError:
+            facts[key] = None
+            continue
+        try:
+            lines = [line for line in raw.splitlines() if line.startswith("some ")]
+            if len(lines) != 1:
+                raise ValueError("missing or duplicate PSI line")
+            fields = [part.split("=", 1) for part in lines[0].split()[1:]]
+            if any(len(part) != 2 for part in fields):
+                raise ValueError("malformed PSI")
+            if len({part[0] for part in fields}) != len(fields):
+                raise ValueError("duplicate PSI field")
+            value = float(dict(fields)["avg10"])
+            facts[key] = value if math.isfinite(value) and 0 <= value <= 100 else None
+        except (ValueError, KeyError):
+            facts[key] = None
     facts["cpus"] = cpus or os.cpu_count() or 1
     return facts
 
@@ -55,6 +66,13 @@ def check(facts=None):
         return "host_memory_low"
     if facts["load1"] > MAX_LOAD_PER_CPU * facts["cpus"]:
         return "host_cpu_busy"
-    if facts.get("memory_pressure_avg10", 0.0) > MAX_MEMORY_PRESSURE_AVG10:
-        return "host_memory_pressure"
+    for key, threshold, reason in (
+        ("memory_pressure_avg10", MAX_MEMORY_PRESSURE_AVG10, "host_memory_pressure"),
+        ("io_pressure_avg10", 25.0, "host_io_pressure"),
+    ):
+        value = facts.get(key, 0.0)
+        if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:
+            return "host_resources_unreadable"
+        if value > threshold:
+            return reason
     return None

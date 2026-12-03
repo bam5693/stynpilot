@@ -38,6 +38,23 @@ class ResourceGateTests(unittest.TestCase):
         (root / "pressure" / "io").write_text("some avg10=32.50 avg60=0 total=8\n")
         self.assertEqual(gate.snapshot(str(root), cpus=4)["io_pressure_avg10"], 32.5)
 
+    def test_malformed_psi_is_not_equivalent_to_unsupported(self):
+        self.proc()
+        root = Path(self.tmp.name)
+        from stynpilot.runner_capacity import PressureGate
+        for raw in ("", "some avg10=bad", "some avg10=nan",
+                    "some avg10=101", "some avg10=5 avg10=6"):
+            (root / "pressure" / "io").write_text(raw)
+            facts = gate.snapshot(str(root), cpus=4)
+            self.assertIn("io_pressure_avg10", facts)
+            self.assertIsNone(facts["io_pressure_avg10"])
+            self.assertEqual(gate.check(facts), "host_resources_unreadable")
+            self.assertEqual(PressureGate().check(facts, update=True), "host_io_pressure")
+        (root / "pressure" / "io").write_text("some avg10=30 avg60=0 total=8\n")
+        self.assertEqual(gate.check(gate.snapshot(str(root), cpus=4)), "host_io_pressure")
+        (root / "pressure" / "io").unlink()
+        self.assertIsNone(gate.check(gate.snapshot(str(root), cpus=4)))
+
     def test_live_snapshot_shape(self):
         facts = gate.snapshot()
         self.assertGreaterEqual(facts["cpus"], 1)

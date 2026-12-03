@@ -199,10 +199,12 @@ def fetch_bundle(provider, remote, branch, token):
 
 def loopback_gate():
     """Dev64: runs FIRST in the forgejo-local sandbox, before its token is read. Fail closed unless (1) this computer's
-    Forgejo accepts a TCP connection on 127.0.0.1:3000 and (2) the unit's address filter is really attached: an empty
-    UDP datagram to a documentation address (192.0.2.1, never routed, carries nothing) must be refused with EPERM,
-    which only the cgroup filter produces (systemd ignores IPAddressDeny silently without cgroup eBPF). IPv6 must be
-    refused too or be unusable (no IPv6 socket or route)."""
+    Forgejo accepts a TCP connection on 127.0.0.1:3000 and (2) a non-loopback send is DENIED: an empty UDP datagram to
+    a documentation address (192.0.2.1, carries nothing) must fail with EPERM. That is evidence of the unit's address
+    filter (systemd ignores IPAddressDeny silently without cgroup eBPF, and then the send succeeds or fails with a
+    routing error, both refused here); it is not a proof of which mechanism denied it, and this unprivileged sandbox
+    cannot inspect the attached programs. IPv6 must be denied the same way, or the IPv6 family must be unsupported in
+    this kernel; "no IPv6 route right now" only describes current reachability and is accepted as such."""
     import errno
     import socket
     try:
@@ -213,10 +215,10 @@ def loopback_gate():
     for family, address in ((socket.AF_INET, ("192.0.2.1", 9)), (socket.AF_INET6, ("2001:db8::1", 9, 0, 0))):
         try:
             probe = socket.socket(family, socket.SOCK_DGRAM)
-        except OSError:
-            if family == socket.AF_INET6:
-                continue                                          # no IPv6 at all: nothing to reach
-            raise repo_git.WorkspaceError("local_forgejo_confinement_unverified") from None
+        except OSError as error:
+            if family == socket.AF_INET6 and error.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                continue                                          # no IPv6 in this kernel: nothing to reach
+            raise repo_git.WorkspaceError("local_forgejo_confinement_unverified") from None   # e.g. out of resources
         with probe:
             try:
                 probe.sendto(b"", address)

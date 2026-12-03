@@ -154,7 +154,7 @@ class BuiltInProjectTests(unittest.TestCase):
 class LoopbackGateTests(unittest.TestCase):
     """The fail-closed gate that runs first inside the forgejo-local sandbox (no token read before it passes)."""
 
-    def run_gate(self, v4=None, v6=None, reachable=True, no_v6=False):
+    def run_gate(self, v4=None, v6=None, reachable=True, no_v6=False, v6_socket_error=None):
         import errno
         import socket
         from stynpilot import repo_push
@@ -164,6 +164,8 @@ class LoopbackGateTests(unittest.TestCase):
             def __init__(self, family, kind):
                 if family == socket.AF_INET6 and no_v6:
                     raise OSError(errno.EAFNOSUPPORT, "no v6")
+                if family == socket.AF_INET6 and v6_socket_error:
+                    raise OSError(v6_socket_error, "x")
                 self.family = family
 
             def __enter__(self):
@@ -198,6 +200,8 @@ class LoopbackGateTests(unittest.TestCase):
         for kw in ({"v4": None, "v6": errno.EPERM},                  # IPv4 left the machine: no filter
                    {"v4": errno.ENETUNREACH, "v6": errno.EPERM},     # unroutable is not proof of a filter
                    {"v4": errno.EPERM, "v6": None},
+                   {"v4": errno.EPERM, "v6_socket_error": errno.ENOBUFS},   # resource error is not "no IPv6"
+                   {"v4": errno.EPERM, "v6_socket_error": errno.EMFILE},
                    {"v4": errno.EPERM, "v6": errno.EPERM, "reachable": False}):
             with self.subTest(**kw), self.assertRaises(repo_git.WorkspaceError):
                 self.run_gate(**kw)
@@ -217,6 +221,32 @@ class LoopbackGateTests(unittest.TestCase):
                 patch.object(sys, "argv", ["x", "fetch", "forgejo-local", LOCAL_URL, "work/a"]), \
                 patch.dict("os.environ", {}, clear=True):
             self.assertEqual(repo_push.main(), 1)                    # never reached the credential
+
+    def test_push_reads_no_token_unless_the_gate_passes(self):
+        import io
+        import sys
+        from stynpilot import repo_push
+        read = []
+        real = Path.read_text
+
+        def spy(path, *a, **kw):
+            read.append(str(path))
+            return real(path, *a, **kw)
+
+        def refuse():
+            raise repo_git.WorkspaceError("local_forgejo_confinement_unverified")
+        with tempfile.TemporaryDirectory() as creds:
+            (Path(creds) / "publish").write_text(FT)
+            for provider, remote in (("forgejo-local", LOCAL_URL), ):
+                for mode in ("project", "fetch"):
+                    argv = (["x", "project", provider, remote, "work/a", C2, C1] if mode == "project"
+                            else ["x", "fetch", provider, remote, "work/a"])
+                    with self.subTest(mode=mode), patch.object(repo_push, "loopback_gate", refuse), \
+                            patch.object(sys, "argv", argv), patch.object(Path, "read_text", spy), \
+                            patch.dict("os.environ", {"CREDENTIALS_DIRECTORY": creds}), \
+                            patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b""))):
+                        self.assertEqual(repo_push.main(), 1)
+            self.assertEqual(read, [])                                # the token file was never opened
 
 
 class LoopbackCheckTests(unittest.TestCase):

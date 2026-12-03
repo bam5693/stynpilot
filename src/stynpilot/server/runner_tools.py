@@ -2206,7 +2206,18 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                  "routine": routine, "days": days}, "publish-%s-%s" % (project, destination))
 
     def remove_publish_destination(device_id, project, destination):
+        """Dev64-F: GREEN, done now, for a destination the caller registered itself (never this computer's own Forgejo);
+        anything else is the usual one-fingerprint request."""
         from ..broker import publishing
+
+        def own(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            return broker.runner("publish_destination_remove_own", {"client": ctx.client, "project": project,
+                                                                    "destination": destination})
+        done = run("publish.remove-destination", device_id, own, write=True)
+        if done.get("ok") or "publish_destination_remove_needs_owner_approval" not in str(done.get("error", "")):
+            return done
         return _publish_request(device_id, "publish.remove-destination", publishing.REMOVE,
                                 "%s.%s" % (project, destination), {"project": project, "destination": destination},
                                 "unpublish-%s-%s" % (project, destination))
@@ -2294,6 +2305,27 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                 {"project": project, "number": number, **found["result"]},
                                 "merge-%s-%d" % (project, number))
 
+    def forgejo_review(device_id, project, number, comment=""):
+        """Dev64-F GREEN: record that the caller reviewed the OTHER assistant's pull request exactly as it is now."""
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            return broker.runner("forgejo_review", {"client": ctx.client, "project": project, "number": number,
+                                                    "comment": comment})
+        return run("forgejo.review", device_id, work, write=True)
+
+    def forgejo_merge_reviewed(device_id, project, number):
+        """Dev64-F GREEN: merge into a work/ or test/ integration branch on the other assistant's current review.
+        Anything not eligible changes nothing and answers merge_needs_owner_approval:<reason>."""
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            return broker.runner("forgejo_merge_reviewed", {"client": ctx.client, "project": project, "number": number})
+        done = run("forgejo.merge-reviewed", device_id, work, write=True)
+        if not done.get("ok") and str(done.get("error", "")).startswith("merge_needs_owner_approval"):
+            done["owner_route"] = "forgejo.request-merge"
+        return done
+
     # -- Dev64-D: private GitHub/GitLab copies made by this computer's Forgejo (built-in push mirrors) -------------
     def mirror_copies(device_id, project=None):
         def work(_):
@@ -2337,9 +2369,13 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                  "source_url": found["result"]}, "mirror-%s-%s" % (project, target))
 
     def remove_mirror_copy(device_id, project, target):
-        return _publish_request(device_id, "mirror.request-copy-remove", "forgejo_mirror_remove",
-                                "%s.%s" % (project, target), {"project": project, "target": target},
-                                "unmirror-%s-%s" % (project, target))
+        """Dev64-F GREEN: stop Forgejo mirroring to one copy (the copy and its history stay where they are)."""
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            return broker.runner("forgejo_mirror_remove_now", {"client": ctx.client, "project": project,
+                                                               "target": target})
+        return run("mirror.request-copy-remove", device_id, work, write=True)
 
     def project_fetch(device_id, project, destination, branch, expected="0" * 40):
         """GREEN for a member of the project: bring a branch of its registered repository into the caller's own private
@@ -3118,6 +3154,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return run("software.request-recovery", device_id, work, write=True)
 
     def request_automation_pause(device_id, mode):
+        if mode == "pause":                      # Dev64-F: pausing is GREEN and immediate; resuming stays YELLOW
+            return automation_pause(device_id)
+
         def work(owner):
             status = broker.runner("automation_status")
             expires = now() + timedelta(minutes=20)
@@ -3129,6 +3168,11 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                      proposer=ctx.proposer, payload=payload, summary=checked["summary"], expires=expires.timestamp())
             return receipt(result)
         return run("automation.request-pause", device_id, work, write=True)
+
+    def automation_pause(device_id):
+        def work(_):
+            return broker.runner("automation_pause_now", {"client": ctx.client})
+        return run("automation.pause", device_id, work, write=True)
 
     def request_software_publisher(device_id, publisher, mode, host, prefix, key, formats, days):
         def work(owner):
@@ -3339,6 +3383,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                                      lambda _: broker.runner("automation_status"), write=True)),
         capabilities.Operation("automation.request-pause", 1, "YELLOW", "workspace.propose", capabilities.AutomationPauseInput,
                                request_automation_pause),
+        capabilities.Operation("automation.pause", 1, "GREEN", "workspace.propose", capabilities.EmptyInput,
+                               automation_pause),
         capabilities.Operation("software.discover-applications", 1, "GREEN", "health.read",
                                capabilities.ApplicationDiscoveryInput, discover_applications),
         capabilities.Operation("hardware.inventory", 1, "GREEN", "health.read", capabilities.EmptyInput,
@@ -3505,16 +3551,20 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         capabilities.Operation("forgejo.write", 1, "GREEN", "workspace.propose", capabilities.ForgejoWrite, forgejo_write),
         capabilities.Operation("forgejo.request-merge", 1, "YELLOW", "workspace.propose", capabilities.ForgejoMergeRequest,
                                request_forgejo_merge),
+        capabilities.Operation("forgejo.review", 1, "GREEN", "workspace.propose", capabilities.ForgejoReview,
+                               forgejo_review),
+        capabilities.Operation("forgejo.merge-reviewed", 1, "GREEN", "workspace.propose",
+                               capabilities.ForgejoMergeRequest, forgejo_merge_reviewed),
         capabilities.Operation("mirror.copies", 1, "GREEN", "health.read", capabilities.MirrorCopies, mirror_copies),
         capabilities.Operation("mirror.copy-sync", 1, "GREEN", "workspace.propose", capabilities.MirrorCopyTarget,
                                mirror_copy_sync),
         capabilities.Operation("mirror.request-copy", 1, "YELLOW", "workspace.propose", capabilities.MirrorCopyRequest,
                                request_mirror_copy),
-        capabilities.Operation("mirror.request-copy-remove", 1, "YELLOW", "workspace.propose",
+        capabilities.Operation("mirror.request-copy-remove", 1, "GREEN", "workspace.propose",
                                capabilities.MirrorCopyTarget, remove_mirror_copy),
         capabilities.Operation("publish.request-destination", 1, "YELLOW", "workspace.propose",
                                capabilities.PublishDestinationRequest, request_publish_destination),
-        capabilities.Operation("publish.remove-destination", 1, "YELLOW", "workspace.propose",
+        capabilities.Operation("publish.remove-destination", 1, "GREEN", "workspace.propose",
                                capabilities.PublishDestinationRemove, remove_publish_destination),
         capabilities.Operation("publish.push", 1, "GREEN", "workspace.propose", capabilities.PublishPush, publish_push),
         capabilities.Operation("project.fetch", 1, "GREEN", "workspace.propose", capabilities.ProjectFetch,

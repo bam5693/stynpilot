@@ -2316,6 +2316,24 @@ class Executor:
             if args:
                 raise ExecutionDenied("automation_pause_invalid")
             return automation_policy.status(self.runs)
+        if call == "automation_pause_now":
+            # Dev64-F (owner decision 2026-12-03): pausing is a safety action, GREEN for any enrolled assistant. Only
+            # PAUSE: resuming stays the owner's passkey (automation.request-pause mode resume). Recorded by who asked.
+            client = args.get("client") if type(args) is dict else None
+            if set(args) != {"client"} or type(client) is not str or not lab.CLIENT.fullmatch(client):
+                raise ExecutionDenied("automation_pause_invalid")
+            with self.runs._tx() as db:
+                state = automation_policy.current(db)
+            if state["paused"]:
+                return {"ok": True, "paused": True, "revision": state["revision"], "already_paused": True}
+            payload = {"mode": "pause", "revision": state["revision"]}
+            try:
+                result = automation_policy.apply(self.runs, payload, "green-pause:" + client)
+            except service_profiles.ProfileError as error:
+                raise ExecutionDenied(error.code) from None
+            if self.npm_plans is not None:
+                result["npm_cancel_requested"] = self.npm_plans.cancel_active()
+            return result
         if call == "inference_fence_identity":
             if args or self.inference_settlement_fence is None:
                 raise ExecutionDenied("inference_fence_unavailable")
@@ -3069,9 +3087,19 @@ class Executor:
             try:
                 if call == "forgejo_read":
                     return forgejo_manage.read(self.dir, args["project"], args["what"], args["args"])
-                return forgejo_manage.write(self.dir, args["project"], args["what"], args["args"], client)
+                done = forgejo_manage.write(self.dir, args["project"], args["what"], args["args"], client)
             except forgejo_manage.ManageError as error:
                 raise ExecutionDenied(error.code) from None
+            if args["what"] == "open_pull":
+                # Dev64-F: who opened it, recorded by the installer (the evidence for a reviewed merge). Best effort:
+                # without this record a merge simply needs the owner's passkey.
+                from . import forgejo_review
+                try:
+                    done["recorded_author"] = forgejo_review.record_opened(self.dir, args["project"], done["opened"],
+                                                                           client)
+                except (forgejo_review.ReviewError, OSError):
+                    done["recorded_author"] = False
+            return done
         if call in ("forgejo_mirrors", "forgejo_mirror_sync"):
             # Dev64-D GREEN: status of the private GitHub/GitLab copies (privacy re-checked; a public target loses its
             # mirror at once) and "push now" (after the same check). Nothing else can be changed from here.
@@ -3086,6 +3114,53 @@ class Executor:
                     raise ExecutionDenied("runner_call_invalid")
                 return forgejo_mirrors.sync_now(self.dir, args["project"], args["target"])
             except forgejo_mirrors.MirrorError as error:
+                raise ExecutionDenied(error.code) from None
+        if call in ("forgejo_mirror_remove_now", "publish_destination_remove_own"):
+            # Dev64-F GREEN (owner decision 2026-12-03): removals that only REDUCE access. A mirror setting of a
+            # project the caller works on (the GitHub/GitLab copy itself is untouched), or a publishing destination the
+            # caller registered itself (never one of this computer's own Forgejo: the built-in 'local').
+            from . import forgejo_mirrors, publishing
+            want = {"client", "project", "target"} if call == "forgejo_mirror_remove_now" else {
+                "client", "project", "destination"}
+            if set(args) != want or type(client) is not str or not publishing.valid_project(args["project"]):
+                raise ExecutionDenied("runner_call_invalid")
+            if call == "forgejo_mirror_remove_now":
+                if args["target"] not in forgejo_mirrors.TARGETS:
+                    raise ExecutionDenied("runner_call_invalid")
+                self._forgejo_member(args["project"], client)
+                try:
+                    return {"ok": True, **forgejo_mirrors.remove(self.dir, args["project"], args["target"])}
+                except forgejo_mirrors.MirrorError as error:
+                    raise ExecutionDenied(error.code) from None
+            data = publishing.record(self.dir, args["project"], args["destination"])
+            if data is None or data["registered_by"] != client or data["provider"] == publishing.LOCAL:
+                raise ExecutionDenied("publish_destination_remove_needs_owner_approval")
+            body = {"project": data["project"], "destination": data["destination"]}       # validated by record()
+            return {"ok": True, "removed": publishing.remove(self.dir, body), "project": body["project"],
+                    "destination": body["destination"]}
+        if call in ("forgejo_review", "forgejo_merge_reviewed"):
+            # Dev64-F GREEN (owner decision 2026-12-03): the OTHER assistant's installer-recorded review lets a pull
+            # request into an ordinary work/ or test/ integration branch (forgejo_review explains every condition).
+            from . import forgejo_review
+            want = {"client", "project", "number", "comment"} if call == "forgejo_review" else {"client", "project",
+                                                                                               "number"}
+            if set(args) != want or type(client) is not str or type(args["number"]) is not int:
+                raise ExecutionDenied("runner_call_invalid")
+            self._forgejo_member(args["project"], client)
+
+            def member(name):
+                try:
+                    self._forgejo_member(args["project"], name)
+                    return True
+                except ExecutionDenied:
+                    return False
+            try:
+                if call == "forgejo_review":
+                    return forgejo_review.review(self.dir, args["project"], args["number"], client,
+                                                 comment=args["comment"])
+                return forgejo_review.merge_reviewed(self.dir, args["project"], args["number"], client,
+                                                     is_member=member)
+            except forgejo_review.ReviewError as error:
                 raise ExecutionDenied(error.code) from None
         if call == "forgejo_local_check":
             # Dev64 GREEN: the loopback-only sandbox, no credential, proves its own confinement (repo_push.loopback_gate).

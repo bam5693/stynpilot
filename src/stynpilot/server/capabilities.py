@@ -332,6 +332,12 @@ class ForgejoMergeRequest(EmptyInput):
     number: StrictInt = Field(ge=1)
 
 
+class ForgejoReview(EmptyInput):                       # Dev64-F
+    project: ProjectName
+    number: StrictInt = Field(ge=1)
+    comment: str = Field(default="", max_length=4000)
+
+
 class MirrorCopies(EmptyInput):                       # Dev64-D
     project: Optional[ProjectName] = None
 

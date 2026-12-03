@@ -165,6 +165,18 @@ class Transport:
             return {"ok": False, "error": "mirror_outcome_unverified", "destinations": {}, "unverified": True}
         return out
 
+    def loopback_check(self):
+        """Dev64: run the forgejo-local sandbox with NO credential and only its confinement gate (repo_push.loopback_gate):
+        this computer's Forgejo answers on 127.0.0.1:3000 and non-loopback IPv4/IPv6 sends are refused by the attached
+        address filter. Note: the filter allows every loopback port; the exact Forgejo URL is enforced separately."""
+        from . import publishing
+        try:
+            self._sandboxed(b"", None, None, ["probe"], loopback_only=True)
+        except repo_git.WorkspaceError:
+            return {"ok": False, "error": "local_forgejo_confinement_unverified", "url_prefix": publishing.LOCAL_ORIGIN}
+        return {"ok": True, "url_prefix": publishing.LOCAL_ORIGIN, "reachable": True, "non_loopback_blocked": True,
+                "scope": "all loopback ports; pushes still go only to the exact registered Forgejo URL"}
+
     def _sandboxed(self, bundle, credential_name, credential_path, arguments, *, capture=False, seconds=130,
                    loopback_only=False):
         """``capture``/``seconds``: Dev62 fetches return their bundle on stdout and may take longer (bigger limits).
@@ -180,8 +192,8 @@ class Transport:
             "LimitFSIZE=%s" % ("1G" if big else "64M"),
             "TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=%s" % ("2G" if big else "128M"),
             "InaccessiblePaths=-/var/lib/stynpilot-installer -/run/stynpilot",
-            "LoadCredential=%s:%s" % (credential_name, credential_path),
-        ) + (("IPAddressDeny=any", "IPAddressAllow=localhost") if loopback_only else ())
+        ) + (("LoadCredential=%s:%s" % (credential_name, credential_path),) if credential_name else ()) \
+          + (("IPAddressDeny=any", "IPAddressAllow=localhost") if loopback_only else ())
         command = ["/usr/bin/systemd-run", "--pipe", "--wait", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
         command.extend("--property=" + prop for prop in properties)
         command.extend(["--", "/usr/bin/python3", "-IB", "-c", _ENTRY, *arguments])

@@ -2963,6 +2963,12 @@ class Executor:
             if not visible(path):
                 raise ExecutionDenied("workspace_not_authorized")
             return jobs.check_edit_idle(path)
+        if call == "forgejo_local_check":
+            # Dev64 GREEN: the loopback-only sandbox, no credential, proves its own confinement (repo_push.loopback_gate).
+            from .repo_push import Transport
+            if set(args) != {"client"}:
+                raise ExecutionDenied("runner_call_invalid")
+            return Transport(self.dir).loopback_check()
         if call == "publish_destinations":
             # Dev62 GREEN read: registered destinations, never their tokens.
             from . import publishing

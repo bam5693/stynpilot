@@ -680,7 +680,7 @@ READ_OPERATIONS = frozenset({
     "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
     "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",
     "hardware.inventory", "services.discover-system", "services.system-status", "services.discover",
-    "monitor.alerts", "usb.devices", "games.status", "publish.destinations",
+    "monitor.alerts", "usb.devices", "games.status", "publish.destinations", "publish.local-check",
     "services.status", "services.profile-status", "software.safe-installs", "software.installed-any",
     "software.foreign-recovery-status", "toolchain.detect", "toolchain.profile", "screen.profile", "wol.profile",
     "fan.profile", "fan.status", "vm.profile", "vm.list", "containers.profile", "containers.engine-status",

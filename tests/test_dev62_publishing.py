@@ -63,8 +63,12 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(publishing.listing(self.state), [])
 
     def test_built_in_projects_use_their_own_flows(self):
+        # Dev64: StyNpilot and DeckPlay HQ may be registered here, but only to this computer's own Forgejo.
         for project in ("stynpilot", "deckplay-hq"):
-            self.assertFalse(publishing.valid_project(project))
+            self.assertTrue(publishing.valid_project(project))
+            self.assertFalse(publishing.provider_allowed(project, "github"))
+            self.assertFalse(publishing.provider_allowed(project, "forgejo"))
+            self.assertTrue(publishing.provider_allowed(project, "forgejo-local"))
 
     def request(self, **change):
         data = publishing.record(self.state, "shop", "github")
@@ -310,9 +314,9 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((payload["action"], payload["branch"]), ("project_publish", "work/someone-elses"))
 
     def test_built_in_projects_and_bad_urls_are_refused(self):
-        self.assertIn("own_release_flow", str(self.invoke("publish.push", {
-            "workspace": "stynpilot-dev-" + "c" * 32, "destination": "github", "branch": "main", "commit": C2,
-            "expected": "0" * 40})))
+        self.assertIn("local_forgejo_only", str(self.invoke("publish.request-destination", {
+            "project": "stynpilot", "destination": "github", "provider": "github",
+            "url": "https://github.com/bam5693/stynpilot"})))
         bad = self.invoke("publish.request-destination", {"project": "shop", "destination": "github",
                                                           "provider": "github", "url": "https://evil.example/a/b"})
         self.assertIn("url_invalid", str(bad))

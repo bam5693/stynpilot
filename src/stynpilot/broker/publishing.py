@@ -18,7 +18,9 @@ Registrations expire (``days``, 1-365, chosen at registration and shown to the o
 refused for publishing and importing until it is registered again. That is StyNpilot's own authorization; the
 provider's token may expire earlier, which shows up as a failed push.
 
-StyNpilot and DeckPlay HQ keep their own stricter release / publication flows and are not published here.
+StyNpilot and DeckPlay HQ keep their own stricter release / publication flows for GitHub. Dev64: they may also be
+registered here, but ONLY to this computer's own Forgejo (``forgejo-local``), from their shared checkout or an
+assistant's private copy; the same routine/fingerprint rules apply.
 """
 from __future__ import annotations
 
@@ -55,7 +57,7 @@ _HOST = re.compile(r"(?=.{1,253}(?::|\Z))[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:
                    r"(?::[0-9]{2,5})?\Z")
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 ROUTINE_BRANCH = re.compile(r"(?:work|test)/[a-z0-9][a-z0-9._-]{0,47}(?:/[a-z0-9][a-z0-9._-]{0,47}){0,2}\Z")
-BUILT_IN = project_workspaces.PROJECTS            # stynpilot, deckplay-hq: their own flows
+BUILT_IN = project_workspaces.PROJECTS            # stynpilot, deckplay-hq: their own flows, plus the local Forgejo
 DEST_KEYS = frozenset({"client", "project", "destination", "provider", "url", "routine", "days"})
 BRANCHES = "publish-branches"
 MAX_DAYS = 365
@@ -98,7 +100,18 @@ def check_url(provider, url):
 
 
 def valid_project(project):
-    return project_workspaces.valid_project(project) and project not in BUILT_IN
+    return project_workspaces.valid_project(project)
+
+
+def provider_allowed(project, provider):
+    """Dev64: StyNpilot and DeckPlay HQ only ever publish here to this computer's own Forgejo."""
+    return valid_project(project) and provider in PROVIDERS and (project not in BUILT_IN or provider == LOCAL)
+
+
+def workspace_in_project(workspace, project):
+    """An assistant's private copy of the project, or (built-in projects) their shared checkout of the same name."""
+    return type(workspace) is str and (project_workspaces.project_for(workspace) == project
+                                       or (project in BUILT_IN and workspace == project))
 
 
 def _body(payload):
@@ -117,6 +130,8 @@ def check_destination(payload):
     if keys is DEST_KEYS and (type(body["routine"]) is not bool
                               or check_url(body["provider"], body["url"]) != body["url"]):
         raise PublishRefused("publish_destination_url_invalid")
+    if keys is DEST_KEYS and not provider_allowed(body["project"], body["provider"]):
+        raise PublishRefused("publish_project_local_forgejo_only")
     if keys is DEST_KEYS and (type(body["days"]) is not int or not 1 <= body["days"] <= MAX_DAYS):
         raise PublishRefused("publish_destination_days_invalid")
     return body
@@ -142,7 +157,7 @@ def record(state, project, destination):
                                                 "routine", "registered_by", "expires_at"}
             or type(data["expires_at"]) is not int
             or data["project"] != project or data["destination"] != destination
-            or data["provider"] not in PROVIDERS or type(data["token"]) is not str
+            or not provider_allowed(project, data["provider"]) or type(data["token"]) is not str
             or not re.fullmatch(PROVIDERS[data["provider"]][1], data["token"])):
         return None
     try:
@@ -253,8 +268,7 @@ def check_publish(payload, state):
     body = _body(payload)
     if set(body) != PUBLISH_KEYS or not valid_project(body["project"]):
         raise PublishRefused("project_publish_invalid")
-    workspace = body["workspace"]
-    if type(workspace) is not str or project_workspaces.project_for(workspace) != body["project"]:
+    if not workspace_in_project(body["workspace"], body["project"]):
         raise PublishRefused("project_publish_workspace_not_in_project")
     try:
         repo_git.validate_publish(body["branch"], body["commit"], body["expected"])

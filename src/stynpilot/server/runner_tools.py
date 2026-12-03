@@ -2167,6 +2167,14 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return broker.runner("publish_destinations", args)
         return run("publish.destinations", device_id, work, write=False)
 
+    def publish_local_check(device_id):
+        """Dev64 GREEN: prove the local-Forgejo sandbox can reach this computer's Forgejo and nothing else (no token)."""
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            return broker.runner("forgejo_local_check", {"client": ctx.client})
+        return run("publish.local-check", device_id, work, write=False)
+
     def _publish_request(device_id, tool, action, name, body, software):
         def work(owner):
             proposer = ctx.proposer
@@ -2188,8 +2196,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         except publishing.PublishRefused as error:
             return {"ok": False, "error": error.code}
         if not publishing.valid_project(project):
-            return {"ok": False, "error": "publish_project_uses_its_own_release_flow"
-                    if project in publishing.BUILT_IN else "publish_destination_invalid"}
+            return {"ok": False, "error": "publish_destination_invalid"}
+        if not publishing.provider_allowed(project, provider):
+            return {"ok": False, "error": "publish_project_local_forgejo_only"}
         return _publish_request(device_id, "publish.request-destination", publishing.DESTINATION,
                                 "%s.%s" % (project, destination),
                                 {"project": project, "destination": destination, "provider": provider, "url": url,
@@ -2208,11 +2217,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         from ..broker import publishing
         if bearer() is None:
             return NOT_AUTHORIZED
-        project = project_workspaces.project_for(workspace)
+        project = workspace if workspace in publishing.BUILT_IN else project_workspaces.project_for(workspace)
         if project is None or not publishing.valid_project(project):
-            return {"ok": False, "error": "publish_project_uses_its_own_release_flow"
-                    if project in publishing.BUILT_IN or workspace in publishing.BUILT_IN
-                    else "project_publish_workspace_not_in_project"}
+            return {"ok": False, "error": "project_publish_workspace_not_in_project"}
 
         def lookup(_):
             listed = broker.runner("publish_destinations", {"client": ctx.client, "project": project})
@@ -3407,6 +3414,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                lambda device_id, app_id, unit: desktop_operation(device_id, app_id, "close", unit)),
         capabilities.Operation("publish.destinations", 1, "GREEN", "health.read", capabilities.PublishDestinations,
                                publish_destinations),
+        capabilities.Operation("publish.local-check", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               publish_local_check),
         capabilities.Operation("publish.request-destination", 1, "YELLOW", "workspace.propose",
                                capabilities.PublishDestinationRequest, request_publish_destination),
         capabilities.Operation("publish.remove-destination", 1, "YELLOW", "workspace.propose",

@@ -197,8 +197,44 @@ def fetch_bundle(provider, remote, branch, token):
         return commit, archive.read_bytes()
 
 
+def loopback_gate():
+    """Dev64: runs FIRST in the forgejo-local sandbox, before its token is read. Fail closed unless (1) this computer's
+    Forgejo accepts a TCP connection on 127.0.0.1:3000 and (2) the unit's address filter is really attached: an empty
+    UDP datagram to a documentation address (192.0.2.1, never routed, carries nothing) must be refused with EPERM,
+    which only the cgroup filter produces (systemd ignores IPAddressDeny silently without cgroup eBPF). IPv6 must be
+    refused too or be unusable (no IPv6 socket or route)."""
+    import errno
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", 3000), timeout=5):
+            pass
+    except OSError:
+        raise repo_git.WorkspaceError("local_forgejo_unreachable") from None
+    for family, address in ((socket.AF_INET, ("192.0.2.1", 9)), (socket.AF_INET6, ("2001:db8::1", 9, 0, 0))):
+        try:
+            probe = socket.socket(family, socket.SOCK_DGRAM)
+        except OSError:
+            if family == socket.AF_INET6:
+                continue                                          # no IPv6 at all: nothing to reach
+            raise repo_git.WorkspaceError("local_forgejo_confinement_unverified") from None
+        with probe:
+            try:
+                probe.sendto(b"", address)
+            except OSError as error:
+                if error.errno == errno.EPERM:
+                    continue                                      # refused by the attached filter
+                if family == socket.AF_INET6 and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH,
+                                                                 errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                    continue
+                raise repo_git.WorkspaceError("local_forgejo_confinement_unverified") from None
+            raise repo_git.WorkspaceError("local_forgejo_confinement_unverified")   # it left: not confined
+
+
 def main():
     try:
+        if sys.argv[1:] == ["probe"]:
+            loopback_gate()                                       # Dev64 readiness: no credential in this unit
+            return 0
         if sys.argv[1:2] == ["deckplay"]:
             # Owner-approved DeckPlay publication: exact reviewed tree/parent/anchor (DeckPlayPublication), to the
             # canonical GitHub repository or (other projects, mirroring) the GitLab project. Fixed remote per word.
@@ -212,6 +248,8 @@ def main():
         if sys.argv[1:2] == ["fetch"]:
             # Dev62: read one branch of an owner-registered repository for a project import/sync.
             provider, remote, branch = sys.argv[2:]
+            if provider == "forgejo-local":
+                loopback_gate()
             token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "publish").read_text("ascii").strip()
             commit, bundle = fetch_bundle(provider, remote, branch, token)
             sys.stdout.buffer.write(commit.encode("ascii") + b"\n" + bundle)
@@ -221,6 +259,8 @@ def main():
             # Dev62: an owner-registered destination of another project (publishing.py), one exact push.
             from .broker import publishing
             provider, remote, branch, commit, expected = sys.argv[2:]
+            if provider == publishing.LOCAL:
+                loopback_gate()
             token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "publish").read_text("ascii").strip()
             push_bundle(sys.stdin.buffer.read(repo_git.BUNDLE_LIMIT + 1), branch, commit, expected, token,
                         remote=remote, project=(provider, publishing.PROVIDERS[provider][2]))

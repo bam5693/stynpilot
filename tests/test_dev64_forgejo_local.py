@@ -105,5 +105,134 @@ class GitConfigTests(unittest.TestCase):
                                       project=("forgejo-local", "x-access-token"))
 
 
+class BuiltInProjectTests(unittest.TestCase):
+    """Dev64-A2: StyNpilot and DeckPlay HQ may publish here, but only to this computer's own Forgejo."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = self.tmp.name
+
+    def body(self, project="stynpilot", provider="forgejo-local", url="http://127.0.0.1:3000/coty/stynpilot.git"):
+        return {"client": "claude", "project": project, "destination": "local", "provider": provider, "url": url,
+                "routine": True, "days": 30, "name": "%s.local" % project}
+
+    def test_only_the_local_forgejo_for_built_in_projects(self):
+        self.assertEqual(publishing.check_destination(self.body())["project"], "stynpilot")
+        self.assertEqual(publishing.check_destination(self.body("deckplay-hq"))["project"], "deckplay-hq")
+        for provider, url in (("github", "https://github.com/bam5693/stynpilot.git"),
+                              ("forgejo", "https://pi.example.net:3000/coty/stynpilot.git")):
+            with self.subTest(provider=provider), self.assertRaisesRegex(publishing.PublishRefused,
+                                                                         "local_forgejo_only"):
+                publishing.check_destination(self.body(provider=provider, url=url))
+        self.assertEqual(publishing.check_destination(self.body("shop", "github", "https://github.com/a/shop.git"))
+                         ["provider"], "github")                     # other projects unchanged
+
+    def test_a_stored_non_local_record_for_a_built_in_project_is_ignored(self):
+        body = self.body(provider="github", url="https://github.com/bam5693/stynpilot.git")
+        publishing.save(self.state, body, "github_pat_" + "A" * 30)
+        self.assertIsNone(publishing.record(self.state, "stynpilot", "local"))
+        self.assertEqual(publishing.listing(self.state), [])
+
+    def test_shared_checkout_or_private_copy_of_the_same_project(self):
+        publishing.save(self.state, self.body(), FT)
+        data = publishing.record(self.state, "stynpilot", "local")
+        from stynpilot import project_workspaces
+        for workspace, ok in (("stynpilot", True), (project_workspaces.private_name("stynpilot", "claude"), True),
+                              ("deckplay-hq", False), (project_workspaces.private_name("shop", "claude"), False)):
+            request = {"kind": "runner", "action": publishing.PUBLISH, "name": "stynpilot.local", "client": "claude",
+                       "project": "stynpilot", "workspace": workspace, "destination": "local", "url": data["url"],
+                       "branch": "work/dev64", "commit": C2, "expected": C1, "generation": data["generation"]}
+            with self.subTest(workspace=workspace):
+                if ok:
+                    self.assertEqual(publishing.check_publish(request, self.state)["provider"], "forgejo-local")
+                else:
+                    with self.assertRaisesRegex(publishing.PublishRefused, "not_in_project"):
+                        publishing.check_publish(request, self.state)
+
+
+class LoopbackGateTests(unittest.TestCase):
+    """The fail-closed gate that runs first inside the forgejo-local sandbox (no token read before it passes)."""
+
+    def run_gate(self, v4=None, v6=None, reachable=True, no_v6=False):
+        import errno
+        import socket
+        from stynpilot import repo_push
+        outcomes = {socket.AF_INET: v4, socket.AF_INET6: v6}
+
+        class Probe:
+            def __init__(self, family, kind):
+                if family == socket.AF_INET6 and no_v6:
+                    raise OSError(errno.EAFNOSUPPORT, "no v6")
+                self.family = family
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def sendto(self, data, address):
+                self.sent = (data, address)
+                code = outcomes[self.family]
+                if code is not None:
+                    raise OSError(code, "x")
+                return 0
+
+        def connect(address, timeout):
+            self.assertEqual(address, ("127.0.0.1", 3000))
+            if not reachable:
+                raise ConnectionRefusedError()
+            class C:
+                def __enter__(s): return s
+                def __exit__(s, *a): return False
+            return C()
+        with patch.object(socket, "socket", Probe), patch.object(socket, "create_connection", connect):
+            repo_push.loopback_gate()
+
+    def test_passes_only_with_the_filter_attached(self):
+        import errno
+        self.run_gate(errno.EPERM, errno.EPERM)
+        self.run_gate(errno.EPERM, errno.ENETUNREACH)               # no IPv6 route: nothing reachable
+        self.run_gate(errno.EPERM, no_v6=True)
+        for kw in ({"v4": None, "v6": errno.EPERM},                  # IPv4 left the machine: no filter
+                   {"v4": errno.ENETUNREACH, "v6": errno.EPERM},     # unroutable is not proof of a filter
+                   {"v4": errno.EPERM, "v6": None},
+                   {"v4": errno.EPERM, "v6": errno.EPERM, "reachable": False}):
+            with self.subTest(**kw), self.assertRaises(repo_git.WorkspaceError):
+                self.run_gate(**kw)
+
+    def test_probe_mode_and_token_order(self):
+        import sys
+        from stynpilot import repo_push
+        order = []
+        with patch.object(repo_push, "loopback_gate", lambda: order.append("gate")), \
+                patch.object(sys, "argv", ["x", "probe"]):
+            self.assertEqual(repo_push.main(), 0)
+        self.assertEqual(order, ["gate"])
+
+        def refuse():
+            raise repo_git.WorkspaceError("local_forgejo_confinement_unverified")
+        with patch.object(repo_push, "loopback_gate", refuse), \
+                patch.object(sys, "argv", ["x", "fetch", "forgejo-local", LOCAL_URL, "work/a"]), \
+                patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(repo_push.main(), 1)                    # never reached the credential
+
+
+class LoopbackCheckTests(unittest.TestCase):
+    def test_the_readiness_check_runs_with_no_credential(self):
+        from stynpilot.broker import repo_push
+        calls = []
+        for code, ok in ((0, True), (1, False)):
+            def run(cmd, **kw):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, code, stdout=b"", stderr=b"")
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(repo_push.Transport(tmp, run=run).loopback_check()["ok"], ok)
+        self.assertFalse(any("LoadCredential" in a for a in calls[0]))
+        self.assertIn("--property=IPAddressDeny=any", calls[0])
+        self.assertEqual(calls[0][-1], "probe")
+
+
 if __name__ == "__main__":
     unittest.main()

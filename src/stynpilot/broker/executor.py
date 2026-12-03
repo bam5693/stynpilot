@@ -73,6 +73,7 @@ from ..repo_git import PEER_RECIPES
 PUBLISH = "deckplay_publish"
 CONTAIN, UNCONTAIN = "local_ai_contain", "local_ai_contain_rollback"
 APT_RECOVERY = "apt_recovery"
+OWNER_STOP = "owner_stop"            # Dev62.1: the owner stops a stalled release or a release build from the phone
 _CONTAIN_NAME = "stynpilot-local-ollama"
 _PUBLISH_KEYS = frozenset({"client", "checkout_request", "plan", "plan_sha256", "branch", "work_commit", "work_tree",
                            "expected_remote", "anchor_ref", "destination"})
@@ -1089,6 +1090,8 @@ class Executor:
             return self._check_power_button_payload(payload)
         if action in ("publish_destination", "publish_destination_remove", "project_publish"):
             return self._check_publishing_payload(payload)
+        if action == OWNER_STOP:
+            return self._check_owner_stop(payload)
         if action in ("repository_mirror_sync", "mirror_destination"):
             return self._check_mirror_payload(payload)
         if action == "board_enroll":
@@ -1683,8 +1686,35 @@ class Executor:
             raise ExecutionDenied("repository_grant_decision_unavailable")
         return payload
 
+    def _check_owner_stop(self, payload):
+        """Dev62.1: the owner stops a stalled release or a running release build from the phone (one tap)."""
+        keys = self._RUNNER_KEYS | {"client", "target_kind", "target"}
+        if (set(payload) != keys or payload["owner"] != self.owner or payload["device"] != self.device
+                or type(payload["client"]) is not str or not lab.CLIENT.fullmatch(payload["client"])
+                or payload["target_kind"] not in ("release", "build") or type(payload["target"]) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}" if payload["target_kind"] == "release" else r"[0-9a-f]{40}",
+                                    payload["target"])
+                or payload["name"] != "%s-%s" % (payload["target_kind"], payload["target"][:12])):
+            raise ExecutionDenied("owner_stop_invalid")
+
+    def _owner_stop(self, payload):
+        """Stopping never makes a change happen, and refuses whatever it cannot do safely (a release that may already be
+        public, a build whose state is uncertain); the result says exactly what happened."""
+        try:
+            if payload["target_kind"] == "release":
+                return dict(self.release_abandon(payload["target"], by="owner"), action=OWNER_STOP)
+            return dict(self.release_build_cancel(payload["target"], by_owner=True), ok=True, action=OWNER_STOP)
+        except ExecutionDenied as refused:
+            return {"ok": False, "action": OWNER_STOP, "stopped": refused.code, "changed_anything": False}
+
     def runner_admin(self, payload, proof_token, challenge):
         """Execute owner-approved runner changes through the single proof gate."""
+        if type(payload) is dict and payload.get("action") == OWNER_STOP:
+            self._check_owner_stop(payload)
+            rid = self._decide(payload, proof_token, challenge, "approve", "runner")
+            result = self._owner_stop(payload)
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
         if type(payload) is dict and payload.get("action") == "software_profile":
             return self._software_profile_admin(payload, proof_token, challenge)
         if type(payload) is dict and payload.get("action") == service_profiles.ACTION:

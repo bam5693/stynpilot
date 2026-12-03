@@ -54,7 +54,7 @@ _CLIENT_SCOPED = frozenset({"deckplay_checkout", "workspace_access", "project_ac
                             "repository_archive_share", "batch", "repo_push", "lab_enroll", "repository_authorize",
                             "repository_revoke", "repository_suspend", "repository_resume", "deckplay_publish",
                             "local_ai_contain", "local_ai_contain_rollback", "local_ai_runtime", "power_change", "power_button", "repository_mirror_sync",
-                            "publish_destination", "publish_destination_remove", "project_publish",
+                            "publish_destination", "publish_destination_remove", "project_publish", "owner_stop",
                             "mirror_destination", "board_enroll", "tool_install", "foreign_install", "foreign_recovery"})
 
 

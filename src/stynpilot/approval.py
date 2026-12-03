@@ -552,6 +552,37 @@ class ApprovalFlow:
                 continue
         return {"state": "needs_owner_intervention", "request_id": rid, "ok": False}
 
+    STOP_PROPOSER_CLIENT = "owner-phone"
+
+    def request_stop_release(self, request_id):
+        """Dev62.1 phone control: file ONE owner request to stop this running release (shown with the installer's own
+        summary; approved like any other request). Filing it changes nothing; only the owner's approval stops anything,
+        and the installer still refuses when the release may already be public."""
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        payload = self.store.payload(request_id) if type(request_id) is str else None
+        if payload is None or payload.get("kind") != "release":
+            raise ApprovalError("unknown_request")
+        receipt = self.store.status(request_id, owner=payload.get("owner"), device=payload.get("device"))
+        if receipt["state"] != "running":
+            raise ApprovalError("release_not_running")
+        expires = datetime.now(timezone.utc) + timedelta(minutes=20)
+        stop = {"kind": "runner", "action": "owner_stop", "name": "release-%s" % request_id[:12],
+                "owner": payload["owner"], "device": payload["device"], "client": self.STOP_PROPOSER_CLIENT,
+                "target_kind": "release", "target": request_id, "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        try:
+            summary = self.broker.challenge(stop, "approve")["summary"]
+            proposer = SimpleNamespace(client=self.STOP_PROPOSER_CLIENT, name="your phone", kind="owner",
+                                       account=payload["owner"])
+            filed, _ = self.store.submit(kind="runner", software="stop-release-%s" % request_id[:12],
+                                         device=payload["device"], owner=payload["owner"], proposer=proposer,
+                                         payload=stop, summary=summary, expires=expires.timestamp())
+        except RequestError as error:
+            raise ApprovalError(error.code) from None
+        except Exception as error:
+            raise ApprovalError(getattr(error, "code", "stop_request_unavailable")) from None
+        return filed["request_id"]
+
     def status(self, request_id):
         """Safe, durable status of one request (what the approval page shows while an install runs)."""
         payload = self.store.payload(request_id)

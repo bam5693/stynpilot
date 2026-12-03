@@ -385,6 +385,17 @@ def render_summary(payload):
         if payload.get("action") in ("publish_destination", "publish_destination_remove"):
             from . import publishing
             return publishing.destination_summary(payload) + [expires]
+        if payload.get("action") == "owner_stop":
+            if payload.get("target_kind") == "release":
+                return ["STOP the stalled StyNpilot release %s (asked from %s)." % (payload.get("target", "")[:12],
+                                                                                   payload.get("client")),
+                        "Nothing is installed or undone. If GitHub shows the release may already be public, or cannot "
+                        "be checked, nothing is stopped and you are told why. A new release needs a new approval.",
+                        expires]
+            return ["STOP the release build of commit %s (asked from %s)." % (payload.get("target", "")[:12],
+                                                                             payload.get("client")),
+                    "The step running now is stopped and the build ends as cancelled. Nothing is signed, published "
+                    "or installed.", expires]
         if payload.get("action") == "project_publish":
             from . import publishing
             return publishing.publish_summary(payload) + [expires]

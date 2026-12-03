@@ -318,6 +318,12 @@ class PublishPush(EmptyInput):
     expected: CommitId = Field(description="The branch's current commit on the remote, or 40 zeros for a new branch")
 
 
+class OwnerStopRequest(EmptyInput):
+    target_kind: Literal["release", "build"] = Field(description="release: a stalled approved release; build: a release build")
+    target: str = Field(pattern=r"^[0-9a-f]{40}$|^[0-9a-f]{64}$",
+                        description="The release request id (64 hex) or the build's commit (40 hex)")
+
+
 class ProjectFetch(EmptyInput):
     project: ProjectName
     destination: DestinationName

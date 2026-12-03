@@ -175,6 +175,7 @@ def _page(title, body, status=200, extra_origin="", nonce=None):
 
 _MESSAGES = {
     "unknown_request": "This request does not exist.",
+    "release_not_running": "This release is no longer running, so there is nothing to stop. Nothing was changed.",
     "request_not_pending": "This request has already been decided or has expired. Nothing was changed.",
     "page_expired": "This page expired. Open the request again.",
     "csrf_check_failed": "The form check failed. Open the request again.",
@@ -501,14 +502,24 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
                       "not installed. A new release needs a new approval.</p>"
                       % html.escape(str(result.get("release_state", ""))[len("abandoned_after_"):][:40]))
         if state == "running" and record.get("kind") == "release":
-            extra += ("<p>If this stays here, ask the assistant that requested it to cancel the release. Cancelling "
-                      "never publishes or installs anything; it is refused if the release may already be public.</p>")
+            extra += ("<p>Stuck here? You can stop this release. Stopping never publishes or installs anything; it is "
+                      "refused if the release may already be public.</p>"
+                      "<form method=post action='/approve/stop/%s'><button>Stop this release</button></form>"
+                      % html.escape(rid))
         if state in ("approved", "running"):
             extra += ("<p>An upgrade restarts StyNpilot for about a minute. If this page stops loading, wait a "
                       "minute and reload it.</p>")
         refresh = "<meta http-equiv=refresh content=3>" if state in ("approved", "running") else ""
         return _page("Status", "%s<h1>%s</h1><p>%s</p>%s" % (refresh, html.escape(state.replace("_", " ").title()),
                                                           html.escape(_STATUS_TEXT.get(state, state)), extra))
+
+    async def stop(request):
+        """Dev62.1: file the owner's stop request for a running release, then show it for one-tap approval."""
+        rid = request.path_params["rid"]
+        if not _RID.fullmatch(rid) or request.headers.get("origin") != allowed_origin:
+            return _page("Refused", "<p>Refused.</p>", 403)
+        filed = await run_in_threadpool(flow.request_stop_release, rid)
+        return RedirectResponse("/approve/%s" % filed, status_code=303)
 
     def repository_form(rid, csrf, poll):
         return ("<form method=post action='/approve/repository/%s'><input type=hidden name=csrf value='%s'>"
@@ -544,6 +555,7 @@ def build_app(*, flow: ApprovalFlow, public_host, secure_cookie=True):
                              Route("/approve/enroll/{rid}", wrap(enroll), methods=["GET"]),
                              Route("/approve/callback", wrap(callback, may_have_acted=True), methods=["GET"]),
                              Route("/approve/status/{rid}", wrap(status), methods=["GET"]),
+                             Route("/approve/stop/{rid}", wrap(stop), methods=["POST"]),
                              Route("/approve/{rid}", wrap(show), methods=["GET"])])
 
 

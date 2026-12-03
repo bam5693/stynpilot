@@ -2242,6 +2242,13 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return _publish_request(device_id, "publish.push", publishing.PUBLISH, "%s.%s" % (project, destination),
                                 body, "publish-%s-%s" % (project, branch.replace("/", "-")[:40]))
 
+    def request_owner_stop(device_id, target_kind, target):
+        """Dev62.1 YELLOW: ask the owner (one tap on the phone) to stop a stalled release or ANY release build, e.g. one
+        another assistant started. The installer still refuses whatever it cannot stop safely."""
+        name = "%s-%s" % (target_kind, str(target)[:12])
+        return _publish_request(device_id, "stop.request", "owner_stop", name,
+                                {"target_kind": target_kind, "target": target}, "stop-" + name)
+
     def project_fetch(device_id, project, destination, branch, expected="0" * 40):
         """GREEN for a member of the project: bring a branch of its registered repository into the caller's own private
         checkout as work/import-<destination>-<branch> (import a project, or sync it later). Returns the import job."""
@@ -3407,6 +3414,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         capabilities.Operation("publish.push", 1, "GREEN", "workspace.propose", capabilities.PublishPush, publish_push),
         capabilities.Operation("project.fetch", 1, "GREEN", "workspace.propose", capabilities.ProjectFetch,
                                project_fetch),
+        capabilities.Operation("stop.request", 1, "YELLOW", "workspace.propose", capabilities.OwnerStopRequest,
+                               request_owner_stop),
         capabilities.Operation("monitor.alerts", 1, "GREEN", "health.read", capabilities.EmptyInput, monitor_alerts),
         capabilities.Operation("monitor.check", 1, "GREEN", "workspace.propose", capabilities.EmptyInput, monitor_check),
         capabilities.Operation("usb.devices", 1, "GREEN", "health.read", capabilities.EmptyInput, usb_list),

@@ -54,6 +54,20 @@ VENDOR_DIRS = (Path("/usr/lib/systemd/user"), Path("/usr/share/systemd/user"), P
 VENDOR_TYPES = frozenset({"simple", "exec", "notify", "notify-reload", "forking", "oneshot", "dbus"})
 
 
+# Dev62.1 (review dev62-vendor-service-review): what a package service's operations can reach. Starting it pulls in
+# (and stopping/restarting it affects) other units; every one of those must be package-defined too, is fingerprinted
+# into the service's identity (a change after the grant is detected), and may not be protected.
+PULLS_IN = ("Requires", "Requisite", "BindsTo", "Wants", "Upholds", "OnFailure", "OnSuccess", "PropagatesStopTo",
+            "JoinsNamespaceOf", "Triggers", "TriggeredBy")
+STOPPED_WITH = ("RequiredBy", "BoundBy", "ConsistsOf")          # units that stop when this one stops
+DEPENDENCY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:@\\-]{0,150}\.(service|socket|target|slice|path|timer|mount|automount|"
+                        r"scope|device|swap)\Z")
+PASSIVE = frozenset({"target", "slice", "device", "mount", "automount", "swap", "scope"})   # no program of their own
+ORDINARY = frozenset({"dbus.socket", "dbus.service"})        # the user bus every desktop service relies on
+MAX_DEPENDENCIES, MAX_DEPTH = 24, 3
+DEP_FIELDS = ("Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload", *PULLS_IN, *STOPPED_WITH)
+
+
 def root_owned(path):
     """The file and every folder above it belong to root and nobody else can write them."""
     import os
@@ -229,9 +243,47 @@ class Services:
         require(not any(part.casefold() in fields["WorkingDirectory"].casefold() for part in protected),
                 "service_definition_depends_on_protected_state")
         source, startup = self._source_definition(unit, vendor=vendor)
+        extra = {"vendor": True, "dependencies": self._dependencies(unit, fields)} if vendor else {}
         return {**{key: value for key, value in fields.items()
                    if key in IDENTITY and key not in ("DropInPaths", "WantedBy", "NeedDaemonReload")},
-                "source": source, "startup_supported": startup, **({"vendor": True} if vendor else {})}
+                "source": source, "startup_supported": startup, **extra}
+
+    def _dependencies(self, unit, fields):
+        """Every unit a package service's start/stop/restart can pull in or stop, to a bounded depth, each package-defined,
+        not protected and fingerprinted (definition files and their exact text). Targets, slices and the user bus are
+        the manager's own and are recorded by name. Anything unknown, user-written, protected or too large: refused."""
+        found, queue = {}, [(name, 1) for key in (*PULLS_IN, *STOPPED_WITH) for name in fields[key].split()]
+        while queue:
+            name, depth = queue.pop(0)
+            if name == unit or name in found:
+                continue                                              # cycles end here
+            require(type(name) is str and DEPENDENCY.fullmatch(name) and ".." not in name,
+                    "service_dependency_unverified")
+            require(len(found) < MAX_DEPENDENCIES and depth <= MAX_DEPTH, "service_dependencies_too_many_to_verify")
+            kind = name.rsplit(".", 1)[1]
+            if kind in PASSIVE or name in ORDINARY:
+                found[name] = kind
+                continue
+            require(allowed_unit(name.rsplit(".", 1)[0] + ".service"), "service_depends_on_protected_unit")
+            info = self._show_dependency(name)
+            require(info["Id"] == name and info["LoadState"] == "loaded" and info["NeedDaemonReload"] == "no",
+                    "service_dependency_unverified")
+            require(self.vendor_check(info["FragmentPath"], info["DropInPaths"]), "service_dependency_not_package_defined")
+            text = self._call("cat", "--no-pager", "--", name)
+            found[name] = {"fragment": info["FragmentPath"], "drop_ins": info["DropInPaths"],
+                           "text": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+            queue += [(child, depth + 1) for key in (*PULLS_IN, *STOPPED_WITH) for child in info[key].split()]
+        return found
+
+    def _show_dependency(self, name):
+        rows = self._call("show", "--all", "--no-pager", "--property=" + ",".join(DEP_FIELDS), "--", name).splitlines()
+        try:
+            fields = dict(line.split("=", 1) for line in rows)
+        except ValueError:
+            raise ProfileError("service_dependency_unverified") from None
+        require(fields.keys() <= set(DEP_FIELDS) and {"Id", "LoadState", "FragmentPath"} <= fields.keys(),
+                "service_dependency_unverified")
+        return {key: fields.get(key, "") for key in DEP_FIELDS}
 
     def _source_definition(self, unit, vendor=False):
         return self._interpret_source(self._call("cat", "--no-pager", "--", unit), vendor=vendor)
@@ -239,7 +291,7 @@ class Services:
     @staticmethod
     def _interpret_source(text, vendor=False):
         sections = ("[Unit]", "[Service]", "[Install]")
-        kept, section, startup = [], None, False
+        kept, section, startup, side_effects = [], None, False, False
         for row in text.splitlines():
             line = row.strip()
             if not line or line.startswith(("#", ";")):
@@ -256,6 +308,8 @@ class Services:
                     # A package unit installs where its package says (graphical session, sockets ...); StyNpilot
                     # only turns startup on or off when that is plainly the user's default target.
                     startup = startup or (key == "WantedBy" and value == "default.target")
+                    # Also= makes enable/disable change OTHER units too: startup changes are then left to the owner.
+                    side_effects = side_effects or key == "Also"
                     kept.append([section, key, value])
                     continue
                 require(key == "WantedBy" and value == "default.target", "service_startup_definition_not_isolated")
@@ -268,7 +322,7 @@ class Services:
                     continue
             kept.append([section, key, value])
         require(bool(kept), "service_definition_requires_owner_setup")
-        return hashlib.sha256(json.dumps(kept).encode()).hexdigest(), startup
+        return hashlib.sha256(json.dumps(kept).encode()).hexdigest(), startup and not side_effects
 
     def identity(self, unit):
         return hashlib.sha256(json.dumps(self._definition(unit), sort_keys=True).encode()).hexdigest()

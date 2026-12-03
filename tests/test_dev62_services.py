@@ -23,6 +23,10 @@ PODMAN = {
 SOURCE = ("# /usr/lib/systemd/user/podman.service\n[Unit]\nDescription=Podman API Service\nRequires=podman.socket\n"
           "[Service]\nType=exec\nKillMode=process\nEnvironment=LOGGING=\"--log-level=info\"\n"
           "ExecStart=/usr/bin/podman $LOGGING system service\n[Install]\nWantedBy=default.target\n")
+SOCKET = {"Id": "podman.socket", "LoadState": "loaded", "FragmentPath": "/usr/lib/systemd/user/podman.socket",
+          "DropInPaths": "", "NeedDaemonReload": "no", "Triggers": "podman.service", "RequiredBy": "podman.service",
+          "Requires": "", "Wants": "", "BindsTo": "", "TriggeredBy": ""}
+SOCKET_TEXT = "# /usr/lib/systemd/user/podman.socket\n[Socket]\nListenStream=%t/podman/podman.sock\n"
 
 
 class VendorServiceTests(unittest.TestCase):
@@ -49,6 +53,11 @@ class VendorServiceTests(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def systemctl(self, uid, argv, **kw):
+        if argv[-1] == "podman.socket":                 # Dev62.1: the dependency it starts is checked too
+            if argv[0] == "show":
+                wanted = argv[3].split("=", 1)[1].split(",")
+                return "\n".join("%s=%s" % (k, SOCKET.get(k, "")) for k in wanted)
+            return SOCKET_TEXT
         if argv[0] == "show":
             wanted = argv[3].split("=", 1)[1].split(",")
             return "\n".join("%s=%s" % (k, self.fields[k]) for k in wanted if k in self.fields)

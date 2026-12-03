@@ -138,5 +138,36 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(self.board.claim('claude-client')['attempts'], 1)
 
 
+    def block_for(self, client, title):
+        made = self.board.create('chatgpt-client', 'stynpilot', title, assignee=client)
+        self.board.claim(client)
+        db = sqlite3.connect(self.path)
+        with db:
+            db.execute('UPDATE tasks SET state=?,attempts=2,lease_id=NULL WHERE task_id=?', ('blocked', made['task_id']))
+            db.execute('INSERT INTO events(ts,actor,event,task_id,detail) VALUES(?,?,?,?,?)',
+                       (self.clock(), 'system', 'lease_expired', made['task_id'], 'blocked'))
+        db.close()
+        return made['task_id']
+
+    def test_revocation_also_covers_tasks_already_blocked_by_a_pause(self):
+        task_id = self.block_for('claude-client', 'Paused then revoked')
+        self.assertEqual(self.task(task_id)['blocked_reason'], 'lease_expired')
+        self.board.revoke_assistant('claude-client')
+        self.assertEqual(self.task(task_id)['blocked_reason'], 'revoked')
+        # Not even a coordinator may hand it to someone else, before or after reinstatement.
+        self.denied('not_resumable_ask_owner', self.board.resume, 'chatgpt-client', task_id, assignee='other-client')
+        self.board.reinstate_assistant('claude-client')
+        self.denied('not_resumable_ask_owner', self.board.resume, 'chatgpt-client', task_id, assignee='other-client')
+        self.denied('not_resumable_ask_owner', self.board.resume, 'claude-client', task_id)
+
+    def test_a_revoked_original_assignee_blocks_reassignment_even_without_a_recorded_reason(self):
+        task_id = self.block_for('claude-client', 'Original revoked')
+        db = sqlite3.connect(self.path)
+        with db:
+            db.execute('UPDATE assistants SET enabled=0 WHERE client_id=?', ('claude-client',))
+        db.close()
+        self.denied('not_resumable_ask_owner', self.board.resume, 'chatgpt-client', task_id, assignee='other-client')
+
+
 if __name__ == '__main__':
     unittest.main()

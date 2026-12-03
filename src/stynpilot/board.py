@@ -279,11 +279,15 @@ class Board:
             if db.execute("UPDATE assistants SET enabled=0 WHERE client_id=?", (client_id,)).rowcount != 1:
                 raise ValueError("Unknown assistant")
             self._owner_revision(db, client_id)
+            # Dev66 review: a task already blocked (for example by a lapsed lease) is now blocked by the revocation too,
+            # so no assistant can resume or reassign it; only the owner decides after a reinstatement.
+            already = db.execute("UPDATE tasks SET blocked_reason='revoked',resumable=0,updated=? "
+                                 "WHERE assignee=? AND state='blocked'", (now, client_id)).rowcount
             blocked = db.execute("""UPDATE tasks SET state='blocked',blocked_reason='revoked',resumable=0,lease_id=NULL,
                 lease_deadline=NULL,updated=? WHERE assignee=? AND state IN ('queued','running')""", (now, client_id)).rowcount
             db.execute("UPDATE instructions SET state='void' WHERE from_client=? AND state IN ('pending','delivered')",
                        (client_id,))
-            self._event(db, "owner", "revoke", None, "blocked=%d" % blocked)
+            self._event(db, "owner", "revoke", None, "blocked=%d already_blocked=%d" % (blocked, already))
         return blocked
 
     def reinstate_assistant(self, client_id):
@@ -729,7 +733,9 @@ class Board:
             target_id = row["assignee"] if assignee is None else assignee
             if target_id != row["assignee"] and (not me["can_assign"] or row["task_kind"] == "review"):
                 raise Denied("not_allowed_to_assign")
-            old = db.execute("SELECT kind FROM assistants WHERE client_id=?", (row["assignee"],)).fetchone()
+            old = db.execute("SELECT kind,enabled FROM assistants WHERE client_id=?", (row["assignee"],)).fetchone()
+            if old is None or not old["enabled"]:
+                raise Denied("not_resumable_ask_owner")          # the original assignee is revoked: owner decides
             try:
                 target = self._me(db, target_id, row["project"])
             except Denied:

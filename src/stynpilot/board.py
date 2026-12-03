@@ -51,6 +51,12 @@ from .server.clients import KINDS
 
 LEASE_SECONDS = 600
 MAX_ATTEMPTS = 2
+# Dev66: a cloud assistant's lease lapses whenever its conversation pauses (no tool calls between chats). That is an
+# ordinary pause, not a failed attempt: the task returns to ``queued`` with its progress, note and claims intact, marked
+# resumable, and the assignee's next claim does not count as a new attempt. Local workers keep the bounded retry
+# (an expired local lease means the dispatcher stalled). ``blocked_reason`` records why a task was blocked so that only
+# a pause-only block can be resumed by an authorized assistant; revocation and exhausted retries stay with the owner.
+RESUMABLE_REASONS = ("lease_expired",)
 MAX_PENDING_INSTRUCTIONS = 5
 MAX_REVIEW_ROUNDS = 3
 MAX_DEPTH = 2
@@ -181,7 +187,8 @@ class Board:
             # boards created by earlier versions.
             columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
             for name, kind in (("not_before", "REAL"), ("after_task_id", "TEXT"), ("repeat_every", "INTEGER"),
-                               ("role", "TEXT NOT NULL DEFAULT 'code'")):
+                               ("role", "TEXT NOT NULL DEFAULT 'code'"),
+                               ("resumable", "INTEGER NOT NULL DEFAULT 0"), ("blocked_reason", "TEXT")):
                 if name not in columns:
                     db.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (name, kind))
             # Existing notes remain active and readable; archive is a local flag, not deletion.
@@ -272,8 +279,8 @@ class Board:
             if db.execute("UPDATE assistants SET enabled=0 WHERE client_id=?", (client_id,)).rowcount != 1:
                 raise ValueError("Unknown assistant")
             self._owner_revision(db, client_id)
-            blocked = db.execute("""UPDATE tasks SET state='blocked',lease_id=NULL,lease_deadline=NULL,updated=?
-                WHERE assignee=? AND state IN ('queued','running')""", (now, client_id)).rowcount
+            blocked = db.execute("""UPDATE tasks SET state='blocked',blocked_reason='revoked',resumable=0,lease_id=NULL,
+                lease_deadline=NULL,updated=? WHERE assignee=? AND state IN ('queued','running')""", (now, client_id)).rowcount
             db.execute("UPDATE instructions SET state='void' WHERE from_client=? AND state IN ('pending','delivered')",
                        (client_id,))
             self._event(db, "owner", "revoke", None, "blocked=%d" % blocked)
@@ -334,15 +341,37 @@ class Board:
                 db.execute("UPDATE tasks SET state='cancelled',note='prerequisite_not_done',updated=? WHERE task_id=?",
                            (now, row["task_id"]))
                 self._event(db, "system", "prerequisite_not_done", row["task_id"])
-        for row in db.execute("SELECT task_id,attempts FROM tasks WHERE state='running' AND lease_deadline<=?",
+        for row in db.execute("SELECT t.task_id,t.attempts,a.kind FROM tasks t LEFT JOIN assistants a "
+                              "ON a.client_id=t.assignee WHERE t.state='running' AND t.lease_deadline<=?",
                               (now,)).fetchall():
+            if row["kind"] is not None and row["kind"] != LOCAL_KIND:
+                # Dev66: an ordinary pause. The stale lease id is dropped, so a worker that wakes up with it is still
+                # fenced out (lease_lost) and must claim again; claims stay active, so nobody else can take the work.
+                db.execute("UPDATE tasks SET state='queued',resumable=1,lease_id=NULL,lease_deadline=NULL,updated=? "
+                           "WHERE task_id=?", (now, row["task_id"]))
+                self._event(db, "system", "lease_paused", row["task_id"], "queued_resumable")
+                continue
             state = "queued" if row["attempts"] < MAX_ATTEMPTS else "blocked"
-            db.execute("UPDATE tasks SET state=?,lease_id=NULL,lease_deadline=NULL,updated=? WHERE task_id=?",
-                       (state, now, row["task_id"]))
+            db.execute("UPDATE tasks SET state=?,blocked_reason=?,lease_id=NULL,lease_deadline=NULL,updated=? "
+                       "WHERE task_id=?", (state, "local_retries_exhausted" if state == "blocked" else None, now,
+                                          row["task_id"]))
             self._event(db, "system", "lease_expired", row["task_id"], state)
 
     def _row(self, db, task_id):
         return db.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+
+    def _blocked_reason(self, db, row):
+        """Why a blocked task is blocked. Boards from before Dev66 have no recorded reason: a task whose LAST event is the
+        system's lease expiry to ``blocked`` was blocked by an ordinary pause; anything else is unknown (owner decides)."""
+        if row["state"] != "blocked":
+            return None
+        if row["blocked_reason"]:
+            return row["blocked_reason"]
+        last = db.execute("SELECT actor,event,detail FROM events WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                          (row["task_id"],)).fetchone()
+        if last is not None and (last["actor"], last["event"], last["detail"]) == ("system", "lease_expired", "blocked"):
+            return "lease_expired"
+        return "unknown"
 
     def _view(self, db, row, *, with_description=False, lease=False):
         names = {r["client_id"]: r["name"] for r in db.execute("SELECT client_id,name FROM assistants")}
@@ -358,6 +387,10 @@ class Board:
             view["after_task_id"] = row["after_task_id"]
         if row["repeat_every"]:
             view["repeat_every"] = row["repeat_every"]
+        if row["resumable"] and row["state"] == "queued":
+            view["resumable"] = True
+        if row["state"] == "blocked":
+            view["blocked_reason"] = self._blocked_reason(db, row)
         if row["task_kind"] == "review":
             view["review_round"] = row["review_round"]
             view["verdict"] = row["verdict"]
@@ -580,9 +613,11 @@ class Board:
                 self._light(db, client_id, "claim_empty")
                 return None
             lease, now = secrets.token_hex(8), self.clock()
-            db.execute("UPDATE tasks SET state='running',attempts=attempts+1,lease_id=?,lease_deadline=?,updated=? "
-                       "WHERE task_id=? AND state='queued'", (lease, now + LEASE_SECONDS, now, row["task_id"]))
-            self._event(db, client_id, "claim", row["task_id"])
+            resumed = bool(row["resumable"])                     # Dev66: picking up after a pause is not a new attempt
+            db.execute("UPDATE tasks SET state='running',attempts=attempts+?,resumable=0,lease_id=?,lease_deadline=?,"
+                       "updated=? WHERE task_id=? AND state='queued'",
+                       (0 if resumed else 1, lease, now + LEASE_SECONDS, now, row["task_id"]))
+            self._event(db, client_id, "resume" if resumed else "claim", row["task_id"])
             if hold:
                 if db.execute("SELECT 1 FROM claim_holds WHERE task_id=?", (row["task_id"],)).fetchone():
                     raise Denied("claims_still_held")
@@ -662,11 +697,71 @@ class Board:
         def body(db):
             row = self._fenced(db, client_id, task_id, lease_id)
             state = "queued" if row["attempts"] < MAX_ATTEMPTS else "blocked"
-            db.execute("UPDATE tasks SET state=?,note=?,lease_id=NULL,lease_deadline=NULL,updated=? WHERE task_id=?",
-                       (state, _text(note, 300, empty=True), self.clock(), task_id))
+            db.execute("UPDATE tasks SET state=?,blocked_reason=?,resumable=0,note=?,lease_id=NULL,lease_deadline=NULL,"
+                       "updated=? WHERE task_id=?", (state, "retries_exhausted" if state == "blocked" else None,
+                                                    _text(note, 300, empty=True), self.clock(), task_id))
             self._event(db, client_id, "release", task_id, state)
             return self._view(db, self._row(db, task_id))
         return self._run(client_id, "release", body)
+
+    def resume(self, client_id, task_id, note="", *, assignee=None):
+        """Dev66: put a task that is blocked ONLY because a cloud assistant's lease lapsed (an ordinary pause under the
+        old two-attempt rule) back in the queue, keeping its progress, note, attempts and full event history.
+
+        Allowed for the task's assignee or creator, or a coordinator (``can_assign``) in its project; only a coordinator
+        may hand it to another enrolled cloud assistant, and never a review (independence would change). Refused for
+        a revoked caller or assignee, for tasks blocked by revocation, exhausted retries or for an unknown reason (the
+        owner decides those), and for local-worker tasks. Duplicate work, claim overlaps, held claims and the open-task
+        cap are re-checked exactly as for a new task, because a blocked task's claims were not protected."""
+        def body(db):
+            me = self._me(db, client_id)
+            self._rate(db, me)
+            self._recover(db)
+            row = self._row(db, task_id) if type(task_id) is str else None
+            if row is None or row["project"] not in me["projects"]:
+                raise Denied("unknown_task")
+            if client_id not in (row["creator"], row["assignee"]) and not me["can_assign"]:
+                raise Denied("not_allowed_to_resume")
+            if row["state"] != "blocked":
+                raise Denied("task_not_blocked")
+            if self._blocked_reason(db, row) not in RESUMABLE_REASONS:
+                raise Denied("not_resumable_ask_owner")
+            target_id = row["assignee"] if assignee is None else assignee
+            if target_id != row["assignee"] and (not me["can_assign"] or row["task_kind"] == "review"):
+                raise Denied("not_allowed_to_assign")
+            old = db.execute("SELECT kind FROM assistants WHERE client_id=?", (row["assignee"],)).fetchone()
+            try:
+                target = self._me(db, target_id, row["project"])
+            except Denied:
+                raise Denied("assignee_unavailable") from None
+            if old is None or old["kind"] == LOCAL_KIND or target["kind"] == LOCAL_KIND:
+                raise Denied("not_resumable_ask_owner")
+            text = _text(note, 300, empty=True)
+            if db.execute("SELECT COUNT(*) FROM tasks WHERE assignee=? AND state IN ('queued','running')",
+                          (target_id,)).fetchone()[0] >= target["max_open"]:
+                raise Denied("too_many_open_tasks")
+            mine, conflicts = [_claim(c) for c in json.loads(row["claims"])], []
+            for other in db.execute("SELECT * FROM tasks WHERE project=? AND state IN ('queued','running') "
+                                    "AND task_id<>?", (row["project"], row["task_id"])):
+                if other["norm_title"] == row["norm_title"]:
+                    raise Denied("duplicate_work", [other["task_id"]])
+                for c in json.loads(other["claims"]):
+                    if any(_overlap(_claim(c), m) for m in mine):
+                        conflicts.append({"task_id": other["task_id"], "claim": c})
+            for other in db.execute("SELECT task_id,claims FROM claim_holds WHERE project=? AND task_id<>?",
+                                    (row["project"], row["task_id"])):
+                for c in json.loads(other["claims"]):
+                    if any(_overlap(_claim(c), m) for m in mine):
+                        conflicts.append({"task_id": other["task_id"], "claim": c, "held_until_stopped": True})
+            if conflicts:
+                raise Denied("conflict", conflicts)
+            db.execute("UPDATE tasks SET state='queued',resumable=1,blocked_reason=NULL,assignee=?,"
+                       "note=CASE WHEN ?='' THEN note ELSE ? END,lease_id=NULL,lease_deadline=NULL,updated=? "
+                       "WHERE task_id=? AND state='blocked'", (target_id, text, text, self.clock(), row["task_id"]))
+            self._event(db, client_id, "resume_authorized", row["task_id"],
+                        "assignee=%s progress=%d attempts=%d" % (target["name"], row["progress"], row["attempts"]))
+            return self._view(db, self._row(db, row["task_id"]))
+        return self._run(client_id, "resume", body)
 
     # -- owner-side reads (never assistant tools) --------------------------------------------
     def origin(self, task_id):
@@ -1012,6 +1107,9 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
     def withdraw(task_id: str) -> dict:
         return call(board.withdraw, task_id)
 
+    def resume(task_id: str, note: str = "", assignee_client_id: str = "") -> dict:
+        return call(board.resume, task_id, note, assignee=assignee_client_id or None)
+
     def instruct(task_id: str, text: str) -> dict:
         return call(board.instruct, task_id, text)
 
@@ -1067,4 +1165,4 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
         server.tool(name=name, title=title, description=text, annotations=ann)(fn)
     # The same functions, for the stable ``stynpilot_invoke`` operations (no reconnect needed).
     return {"create": create, "claim": claim, "progress": progress, "finish": finish, "withdraw": withdraw,
-            "instruct": instruct, "ack": ack, "list": listing, "summary": summary}
+            "instruct": instruct, "ack": ack, "list": listing, "summary": summary, "resume": resume}

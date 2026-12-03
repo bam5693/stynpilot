@@ -175,18 +175,22 @@ class BoardTests(BoardCase):
         self.assertEqual((done["state"], done["result"]), ("done", "shipped"))
         self.denied("lease_lost", self.board.finish, "claude-client", claimed["task_id"], claimed["lease_id"], "done")
 
-    def test_expired_lease_requeues_once_then_blocks_and_a_stale_worker_is_fenced_out(self):
+    def test_expired_lease_pauses_without_blocking_and_a_stale_worker_is_fenced_out(self):
+        # Dev66: a cloud assistant's lapsed lease is an ordinary pause, never a failed attempt.
         self.make()
         first = self.board.claim("claude-client")
-        self.clock.now += cc.LEASE_SECONDS + 1
+        self.board.progress("claude-client", first["task_id"], first["lease_id"], 30, "halfway")
+        for _ in range(4):
+            self.clock.now += cc.LEASE_SECONDS + 1
+            self.denied("lease_lost", self.board.finish, "claude-client", first["task_id"], first["lease_id"], "done")
+            listed = self.board.list_tasks("claude-client", "stynpilot")[0]
+            self.assertEqual((listed["state"], listed["progress"], listed["note"], listed["resumable"]),
+                             ("queued", 30, "halfway", True))
+            again = self.board.claim("claude-client")
+            self.assertEqual((again["task_id"], again["attempts"]), (first["task_id"], 1))
+            self.assertNotEqual(again["lease_id"], first["lease_id"])
         self.denied("lease_lost", self.board.finish, "claude-client", first["task_id"], first["lease_id"], "done")
-        second = self.board.claim("claude-client")
-        self.assertEqual((second["task_id"], second["attempts"]), (first["task_id"], 2))
-        self.assertNotEqual(second["lease_id"], first["lease_id"])
-        self.denied("lease_lost", self.board.finish, "claude-client", first["task_id"], first["lease_id"], "done")
-        self.clock.now += cc.LEASE_SECONDS + 1
-        self.assertEqual(self.board.list_tasks("claude-client", "stynpilot")[0]["state"], "blocked")
-        self.assertIsNone(self.board.claim("claude-client"))
+        self.assertEqual(self.board.finish("claude-client", again["task_id"], again["lease_id"], "done")["state"], "done")
 
     def test_progress_extends_the_lease(self):
         self.make()

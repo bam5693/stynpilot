@@ -183,6 +183,11 @@ class BoardTask(EmptyInput):
     task_id: str = Field(min_length=1, max_length=64)
 
 
+class BoardResume(BoardTask):
+    note: str = Field(default="", max_length=300)
+    assignee_client_id: str = Field(default="", max_length=128)
+
+
 class BoardLease(BoardTask):
     lease_id: str = Field(min_length=1, max_length=64)
 

@@ -3270,6 +3270,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         board_op("board.progress", capabilities.BoardProgress, "progress"),
         board_op("board.finish", capabilities.BoardFinish, "finish"),
         board_op("board.withdraw", capabilities.BoardTask, "withdraw"),
+        board_op("board.resume", capabilities.BoardResume, "resume"),
         board_op("board.instruct", capabilities.BoardInstruct, "instruct"),
         board_op("board.ack", capabilities.BoardAck, "ack"),
         board_op("board.list", capabilities.BoardProject, "list"),

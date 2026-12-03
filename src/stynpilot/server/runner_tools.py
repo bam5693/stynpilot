@@ -1917,6 +1917,37 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return result
         return run("approvals.withdraw", device_id, work, write=True)
 
+    def defer_approval(device_id, request_id):
+        """Dev64-F GREEN: move one of the caller's own pending requests to the owner's daily grouped approval."""
+        from .. import daily_batch
+
+        def work(owner):
+            if ctx.client is None:
+                raise ClientDenied("client_not_enrolled_or_revoked")
+            result = store.defer(request_id, owner=owner, device=device_id, client=ctx.client,
+                                 batchable=daily_batch.batchable)
+            result["daily_hour_local"] = daily_batch.DAILY_HOUR
+            try:
+                broker.preview_cancel(request_id)               # an install's preparation is no longer needed
+            except Exception:
+                pass
+            return result
+        return run("approvals.defer", device_id, work, write=True)
+
+    def deferred_approvals(device_id):
+        def work(owner):
+            if ctx.client is None:
+                raise ClientDenied("client_not_enrolled_or_revoked")
+            return {"deferred": store.deferred(owner=owner, device=device_id, client=ctx.client)}
+        return run("approvals.deferred", device_id, work, write=True)
+
+    def drop_deferred_approval(device_id, deferred_id):
+        def work(owner):
+            if ctx.client is None:
+                raise ClientDenied("client_not_enrolled_or_revoked")
+            return store.drop_deferred(deferred_id, owner=owner, device=device_id, client=ctx.client)
+        return run("approvals.drop-deferred", device_id, work, write=True)
+
     def request_batch(device_id, request_ids, resume_request_id):
         """Group this client's own pending YELLOW requests (or a stopped batch) into ONE owner approval."""
         from ..broker import batch as batching
@@ -3365,6 +3396,12 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                capabilities.ApprovalWithdrawInput, withdraw_approval),
         capabilities.Operation("approvals.request-batch", 1, "YELLOW", "workspace.propose",
                                capabilities.BatchRequest, request_batch),
+        capabilities.Operation("approvals.defer", 1, "GREEN", "workspace.propose",
+                               capabilities.ApprovalWithdrawInput, defer_approval),
+        capabilities.Operation("approvals.deferred", 1, "GREEN", "workspace.propose",
+                               capabilities.EmptyInput, deferred_approvals),
+        capabilities.Operation("approvals.drop-deferred", 1, "GREEN", "workspace.propose",
+                               capabilities.DeferredDropInput, drop_deferred_approval),
         capabilities.Operation("software.request-profile", 1, "YELLOW", "workspace.propose",
                                capabilities.SoftwareProfileRequest, request_software_profile),
         capabilities.Operation("software.profile-status", 1, "GREEN", "health.read", capabilities.EmptyInput,

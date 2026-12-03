@@ -47,6 +47,7 @@ _SAFE_RESULT = ("ok", "stopped", "installed", "rollback_id", "restored", "restor
                 "approval_spent", "release_state", "abandoned_because")
 KINDS = ("install", "rollback", "upgrade", "runner", "passkey", "release", "backup")
 MAX_PENDING_PER_CLIENT = 5
+DEFERRED_PER_CLIENT = 8               # Dev64-F: at most one full batch (batch.MAX_STEPS) waits per assistant
 _REQUEST_ID = re.compile(r"[a-f0-9]{64}\Z")
 # Requests that carry the filing client: deduplicated per exact operation (two different pushes are two requests; the
 # same push filed twice is one) and visible only to their filer and the owner. Dev39 review B1.
@@ -105,6 +106,11 @@ class RequestStore:
             db.execute("""CREATE TABLE IF NOT EXISTS install_previews (
                 request_id TEXT PRIMARY KEY, attempt TEXT NOT NULL,
                 state TEXT NOT NULL, updated REAL NOT NULL, detail TEXT NOT NULL)""")
+            # Dev64-F (additive, rollback-safe): requests an assistant moved to the owner's daily grouped approval.
+            db.execute("""CREATE TABLE IF NOT EXISTS deferred (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, device TEXT NOT NULL, client TEXT NOT NULL,
+                client_name TEXT NOT NULL, kind TEXT NOT NULL, software TEXT NOT NULL, payload TEXT NOT NULL,
+                summary TEXT NOT NULL, created REAL NOT NULL, state TEXT NOT NULL, filed_rid TEXT, note TEXT)""")
 
     def pending_for_client(self, *, owner, device, client):
         """List only the caller's own pending requests, without exposing stored payloads."""
@@ -132,6 +138,94 @@ class RequestStore:
                        "WHERE request_id=?", (self.clock(), request_id_value))
             return {"request_id": request_id_value, "state": "withdrawn", "kind": row["kind"],
                     "changed_anything": False}
+
+    # -- Dev64-F: daily grouped approval -----------------------------------------------------------------------------
+    def defer(self, request_id_value, *, owner, device, client, batchable):
+        """Move the caller's OWN pending request to the daily grouped approval. The single request is withdrawn (it can
+        no longer be approved alone); its exact payload, minus expiry, waits here. ``batchable(kind, payload)`` says
+        whether it may ever be a batch step (credentials typed on the phone, installs of AI-named packages, releases
+        and the like may not, and stay single requests)."""
+        if type(request_id_value) is not str or not _REQUEST_ID.fullmatch(request_id_value):
+            raise RequestError("unknown_request")
+        with self._tx() as db:
+            self._expire(db)
+            row = db.execute("SELECT * FROM requests WHERE request_id=? AND owner=? AND device=? AND client=?",
+                             (request_id_value, owner, device, client)).fetchone()
+            if row is None:
+                raise RequestError("unknown_request")
+            if row["state"] != "pending":
+                raise RequestError("request_not_pending")
+            payload = json.loads(row["payload"])
+            payload.pop("expires_at", None)
+            if not batchable(row["kind"], payload):
+                raise RequestError("request_cannot_wait_for_the_daily_approval")
+            queued = db.execute("SELECT COUNT(*) FROM deferred WHERE client=? AND state IN ('queued','filed')",
+                                (client,)).fetchone()[0]
+            if queued >= DEFERRED_PER_CLIENT:
+                raise RequestError("daily_approval_list_full")
+            canonical = json.dumps(payload, sort_keys=True)
+            same = db.execute("SELECT id FROM deferred WHERE client=? AND state IN ('queued','filed') AND payload=?",
+                              (client, canonical)).fetchone()
+            db.execute("UPDATE requests SET state='withdrawn', decided=? WHERE request_id=? AND state='pending'",
+                       (self.clock(), request_id_value))
+            if same is not None:
+                return {"deferred_id": same["id"], "request_id": request_id_value, "state": "queued", "duplicate": True}
+            cur = db.execute("INSERT INTO deferred (owner, device, client, client_name, kind, software, payload, summary,"
+                             " created, state) VALUES (?,?,?,?,?,?,?,?,?, 'queued')",
+                             (owner, device, client, row["client_name"], row["kind"], row["software"], canonical,
+                              row["summary"], self.clock()))
+            return {"deferred_id": cur.lastrowid, "request_id": request_id_value, "state": "queued"}
+
+    def deferred(self, *, owner, device, client):
+        with self._tx() as db:
+            return [{"deferred_id": r["id"], "kind": r["kind"], "software": r["software"], "state": r["state"],
+                     "summary": json.loads(r["summary"]), "filed_request": r["filed_rid"], "note": r["note"],
+                     "created": int(r["created"])}
+                    for r in db.execute("SELECT * FROM deferred WHERE owner=? AND device=? AND client=? "
+                                        "ORDER BY id DESC LIMIT 50", (owner, device, client))]
+
+    def drop_deferred(self, deferred_id, *, owner, device, client):
+        if type(deferred_id) is not int:
+            raise RequestError("unknown_request")
+        with self._tx() as db:
+            changed = db.execute("UPDATE deferred SET state='dropped', note='dropped_by_assistant' WHERE id=? AND "
+                                 "owner=? AND device=? AND client=? AND state='queued'",
+                                 (deferred_id, owner, device, client)).rowcount
+        if changed != 1:
+            raise RequestError("deferred_request_not_queued")
+        return {"deferred_id": deferred_id, "state": "dropped"}
+
+    def daily_groups(self):
+        """Owner side: settle what earlier daily approvals became, then the queued items per (owner, device, client).
+        A filed request that expired, was withdrawn or replaced waits for the next day again; one the owner denied is
+        dropped; one the owner approved is finished (its own result lives on the filed request)."""
+        with self._tx() as db:
+            self._expire(db)
+            for r in db.execute("SELECT id, filed_rid FROM deferred WHERE state='filed'").fetchall():
+                row = db.execute("SELECT state FROM requests WHERE request_id=?", (r["filed_rid"],)).fetchone()
+                state = row["state"] if row else "expired"
+                if state == "pending":
+                    continue
+                if state in ("expired", "withdrawn", "superseded"):
+                    db.execute("UPDATE deferred SET state='queued', filed_rid=NULL, note=? WHERE id=?",
+                               ("not_approved_in_time_waiting_for_next_day", r["id"]))
+                elif state == "denied":
+                    db.execute("UPDATE deferred SET state='dropped', note='denied_by_owner' WHERE id=?", (r["id"],))
+                else:
+                    db.execute("UPDATE deferred SET state='finished', note=? WHERE id=?", (state, r["id"]))
+            groups = {}
+            for r in db.execute("SELECT * FROM deferred WHERE state='queued' ORDER BY id").fetchall():
+                groups.setdefault((r["owner"], r["device"], r["client"], r["client_name"]), []).append(
+                    {"id": r["id"], "kind": r["kind"], "software": r["software"], "payload": json.loads(r["payload"])})
+            return groups
+
+    def mark_deferred(self, ids, state, *, filed_rid=None, note=None):
+        if state not in ("filed", "dropped") or (state == "filed") != (filed_rid is not None):
+            raise RequestError("invalid_request")
+        with self._tx() as db:
+            for item in ids:
+                db.execute("UPDATE deferred SET state=?, filed_rid=?, note=? WHERE id=? AND state='queued'",
+                           (state, filed_rid, note, item))
 
     def preview_begin(self, rid, attempt):
         with self._tx() as db:

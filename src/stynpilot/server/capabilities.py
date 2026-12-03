@@ -28,6 +28,10 @@ class ApprovalWithdrawInput(EmptyInput):
     request_id: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class DeferredDropInput(EmptyInput):                   # Dev64-F
+    deferred_id: StrictInt = Field(ge=1)
+
+
 class LabEvidenceInput(EmptyInput):
     job_id: str = Field(pattern=r"^[a-f0-9]{32}$", min_length=32, max_length=32)
     offset: int = Field(default=0, ge=0, le=16 * 1024 * 1024)
@@ -719,7 +723,7 @@ READ_OPERATIONS = frozenset({
     "dev-lab.evidence", "dev-lab.status", "dev-lab.jobs", "dev-lab.job-status", "local-ai.readiness",
     "local-ai.status", "local-ai.settlement-status", "deps.fetch-status", "job.list", "job.interrupted", "job.status", "job.output", "job.results",
     "browser.screenshot", "local-ai.runtime-status", "power.status", "repository.archive-status",
-    "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
+    "repository.deckplay-credential-status", "approvals.pending", "approvals.deferred", "software.profile-status",
     "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",
     "hardware.inventory", "services.discover-system", "services.system-status", "services.discover",
     "monitor.alerts", "usb.devices", "games.status", "publish.destinations", "publish.local-check", "mirror.copies", "forgejo.read",

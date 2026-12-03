@@ -155,6 +155,7 @@ class OwnerService:
     _job_queue: object = None
     _queue_dispatcher: object = None
     _monitor_stop: object = None
+    _daily_stop: object = None
 
     def __post_init__(self):
         self.unreachable_since = {}
@@ -164,6 +165,8 @@ class OwnerService:
             self._vault_stop.set()
         if self._monitor_stop is not None:
             self._monitor_stop.set()
+        if self._daily_stop is not None:
+            self._daily_stop.set()
         if self._stop is not None:
             self._stop.set()
         if self._thread is not None:
@@ -581,6 +584,9 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
                 runner_tools["monitor"], service._monitor_stop = monitoring.start(state / "monitor")
             except Exception:                            # noqa: BLE001 - monitoring must never block the service
                 logging.getLogger("stynpilot.monitor").warning("monitoring unavailable")
+            # Dev64-F: the owner's daily grouped approval of requests assistants chose to let wait.
+            from . import daily_batch
+            service._daily_stop = daily_batch.start(store, broker, active=propose["clients"].active)
         service.mcp = (start_mcp or run.start)(router=router, public_host=config.mcp_public_host,
                                                port=config.mcp_port, propose=propose, diag=diag, runner=runner_tools)
         if service._queue_dispatcher is not None:

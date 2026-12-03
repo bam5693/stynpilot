@@ -123,8 +123,10 @@ class StreamableHTTPTests(unittest.TestCase):
             ops = self.payload(await s.call_tool("stynpilot_capabilities", {"device_id": fixtures.DEVICE}))
             return tools, {op["name"]: op["permission"] for op in ops["result"]["operations"]}
         tools, ops = session(catalog)
-        self.assertTrue({"stynpilot_readiness", "local_ai_settlement_status", "local_ai_settlement_verify",
-                         "stynpilot_invoke", "stynpilot_capabilities"} <= tools)
+        # Dev64 advertises only the compact interface to both verified assistants.
+        # The underlying settlement operations must still be discoverable and callable below.
+        self.assertEqual(tools, {"stynpilot_capabilities", "stynpilot_read", "stynpilot_invoke",
+                                 "computer_health", "stynpilot_readiness"})
         self.assertEqual((ops["capabilities.readiness"], ops["local-ai.settlement-status"],
                           ops["local-ai.settlement-verify"]), ("GREEN", "GREEN", "GREEN"))
 

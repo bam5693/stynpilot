@@ -330,6 +330,30 @@ def upgrade(upgrader, installer, manifest, signature, deadline=900):
     raise DrillFailed("upgrade_did_not_finish")
 
 
+PERF_TESTS = 8          # tests/test_dev66_performance_real.py: RealUnits (6) + ProductionRunner (2)
+INSTALLED_LIB = "/usr/lib/stynpilot/lib"
+
+
+def job_performance(tests, owner):
+    """Dev66: run the candidate's real-workload tests against the INSTALLED package's library (never the source tree),
+    as root, with the owner account the installer was set up for. Every test must run; a skip is a failure. Returns
+    the bounded evidence lines (STYNPILOT_PERF ...) and the verdict."""
+    code = ("import sys; sys.path[:0] = [%r, %r]; import unittest; "
+            "unittest.main(module='test_dev66_performance_real', argv=['drill', '-v'])" % (INSTALLED_LIB, str(tests)))
+    try:
+        done = subprocess.run(["python3", "-I", "-c", code], env=dict(ENV, STYNPILOT_PERF_OWNER=owner),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
+        out, code_ = done.stdout, done.returncode
+    except subprocess.TimeoutExpired:
+        out, code_ = "", "timeout"
+    lines = out.splitlines()
+    ran = any(line.startswith("Ran %d tests " % PERF_TESTS) for line in lines)
+    passed = code_ == 0 and ran and "OK" in lines and "skipped" not in out
+    return {"passed": passed, "exit": code_, "ran_all": ran,
+            "evidence": [line for line in lines if line.startswith("STYNPILOT_PERF ")][:40],
+            "tail": "" if passed else out[-3000:]}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     for flag in ("--deb", "--forgejo", "--forgejo-user", "--owner", "--work"):
@@ -419,6 +443,11 @@ def main(argv=None):
         checks["no_owner_intervention_needed"] = not installer.attention
     finally:
         forgejo.stop()
+    # 5. Dev66: real-workload performance qualification of the INSTALLED package (the verified build's own code)
+    # through the installer's JobRunner configuration, after the upgrade and rollback above left lab2 healthy.
+    report["job_performance"] = job_performance(Path(__file__).resolve().parents[2] / "tests", args.owner)
+    checks["job_performance_real"] = report["job_performance"]["passed"]
+    checks["installer_healthy_after_job_performance"] = installer_healthy(owner.pw_uid, owner.pw_gid)
     report["checks"] = checks
     print(json.dumps(report, indent=1, sort_keys=True, default=str))
     if checks and all(v is True for v in checks.values()):

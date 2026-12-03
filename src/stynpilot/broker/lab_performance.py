@@ -15,7 +15,9 @@ import subprocess
 from .. import dev_lab_policy
 
 PERFORMANCE_SCENARIO = "guest_job_performance"
-EXPECTED_TESTS = 5
+# Unit-level layer only (RealUnits). The production-runner layer needs the installed package and an owner account,
+# so it runs inside the existing guest_release_rollback drill (tools/dev/release_rollback_drill.py, phase 5).
+EXPECTED_TESTS = 6
 USER_DATA = """#cloud-config
 bootcmd:
   - [systemctl, stop, --no-block, systemd-networkd-wait-online.service]
@@ -36,7 +38,7 @@ runcmd:
     python3 -c 'import cryptography' 2>/dev/null || /usr/bin/dpkg --install ./*.deb >/dev/ttyS0 2>&1 || exit 1
     tar -C /srv/drill/candidate -xf source.tar || exit 1
     check_status=0
-    env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 PYTHONPATH=/srv/drill/candidate/src python3 -m unittest -v /srv/drill/candidate/tests/test_dev66_performance_real.py >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
+    env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 PYTHONPATH=/srv/drill/candidate/src:/srv/drill/candidate/tests python3 -m unittest -v test_dev66_performance_real.RealUnits >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
     cat /root/stynpilot-guest-check.log >/dev/ttyS0 || exit 1
     grep -q '^Ran {expected} tests' /root/stynpilot-guest-check.log || check_status=1
     grep -q 'skipped' /root/stynpilot-guest-check.log && check_status=1

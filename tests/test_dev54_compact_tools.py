@@ -37,10 +37,10 @@ class CompactToolListTests(unittest.TestCase):
             auth_context_var.reset(marker)
         return {tool.name for tool in result.root.tools}
 
-    def test_claude_sees_the_five_and_others_see_everything(self):
+    def test_both_assistants_see_the_five(self):
         everything = {tool.name for tool in asyncio.run(self.server.list_tools())}
         self.assertEqual(self.listed("claude"), set(app.COMPACT_TOOLS))
-        self.assertEqual(self.listed("chatgpt"), everything)               # not yet verified: unchanged
+        self.assertEqual(self.listed("chatgpt"), set(app.COMPACT_TOOLS))
         self.assertLessEqual(set(app.COMPACT_TOOLS), everything)
         self.assertGreater(len(everything), 60)
 

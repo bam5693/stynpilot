@@ -68,7 +68,7 @@ def _bearer():
 # Dev54: assistants that verified the front door live see only these five tools. Every other tool stays registered and
 # callable by name (cached tool lists keep working) and reachable as an operation through stynpilot_invoke/_read.
 COMPACT_TOOLS = ("stynpilot_capabilities", "stynpilot_read", "stynpilot_invoke", "computer_health", "stynpilot_readiness")
-COMPACT_KINDS = frozenset({"claude"})
+COMPACT_KINDS = frozenset({"claude", "chatgpt"})
 
 
 def compact_tool_list(server, clients, kinds=COMPACT_KINDS):

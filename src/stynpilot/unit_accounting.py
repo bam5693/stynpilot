@@ -26,6 +26,7 @@ FIELDS = {"CPU_USAGE_NSEC": "cpu_usage_nsec", "MEMORY_PEAK": "memory_peak_bytes"
           "MEMORY_SWAP_PEAK": "memory_swap_peak_bytes", "IO_METRIC_READ_BYTES": "io_read_bytes",
           "IO_METRIC_WRITE_BYTES": "io_write_bytes"}
 MAX_OUTPUT = 256 * 1024
+MIN_CALL, MAX_CALL = 0.2, 5.0     # seconds one journalctl call may take, always within the caller's total budget
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
 
 
@@ -85,16 +86,23 @@ def read(unit, *, since, wait=2.0, interval=0.2, run=_run, clock=time.monotonic,
             "--since=@%d" % max(0, int(since) - 5),
             "--output-fields=MESSAGE_ID,UNIT,JOB_TYPE,JOB_RESULT,_PID,_UID,_BOOT_ID," + ",".join(FIELDS),
             "MESSAGE_ID=" + RESOURCES_ID, "MESSAGE_ID=" + JOB_DONE_ID, "UNIT=" + unit, "_PID=1"]
-    deadline, error = clock() + max(0.0, wait), None
+    # Dev66 review: ``wait`` is the WHOLE budget, journal calls included (each call gets only what is left).
+    deadline, error = clock() + max(MIN_CALL, wait), None
     while True:
+        remaining = deadline - clock()
         try:
-            found = parse(run(argv, 5), unit)
+            found = parse(run(argv, max(MIN_CALL, min(MAX_CALL, remaining))), unit)
             error = None
+        except subprocess.TimeoutExpired:
+            found, error = None, "journal_read_timeout"
         except Exception:                             # noqa: BLE001 - accounting must never change a job's outcome
             found, error = None, "journal_read_failed"
         if found is not None:
             return found
-        if clock() >= deadline:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            # Truthful absence: systemd writes this record only above its own reporting threshold (about one second
+            # of CPU), so a light job normally has none; callers then label any cgroup totals as a lower bound.
             return {"source": "systemd_unit_resources", "unit": unit, "complete": False,
                     "error": error or "unit_resources_record_not_found"}
-        sleep(interval)
+        sleep(min(interval, remaining))

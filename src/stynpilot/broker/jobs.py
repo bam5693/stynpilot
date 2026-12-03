@@ -1148,8 +1148,8 @@ class JobRunner:
                     raise JobError("too_many_jobs_running")
                 pressure_reason = None
                 if need_enrolled and self._pressure_admission:
-                    # Dev66: sustained host memory/I-O pressure (PSI, with hysteresis) defers every confined job, not
-                    # only when more than two may run at once. It only ever refuses; it never raises a limit.
+                    # Dev66: sustained host memory/I-O pressure (PSI, with hysteresis) refuses every confined job start,
+                    # not only when more than two may run at once. The caller may try again later; nothing is queued.
                     facts = resource_gate.snapshot()
                     pressure_reason = self._pressure_gate.check(facts, update=True)
                     if pressure_reason and not self._resource_admission:
@@ -1265,8 +1265,12 @@ class JobRunner:
         with self._lock:
             memory = [info.get("memory_mb", 0) for info in self._info.values()]
             facts = resource_gate.snapshot()
-            reason = runner_capacity.admission(facts, memory, 2048, slots=self.max_running)
-            if self._resource_admission and reason is None:
+            # Dev66 review: the preview applies exactly the checks a real start applies (side-effect free).
+            reason = (runner_capacity.admission(facts, memory, 2048, slots=self.max_running)
+                      if self._resource_admission else None)
+            if reason is None and len(memory) >= self.max_running:
+                reason = "too_many_jobs_running"
+            if reason is None and self._pressure_admission:
                 reason = self._pressure_gate.check(facts)
             return {"max_slots": self.max_running, "active_slots": len(memory),
                     "cpu_quota_percent_per_job": 200,
@@ -1279,6 +1283,9 @@ class JobRunner:
                     "disk_start_free_bytes": self.disk_start_free,
                     "disk_kill_free_bytes": self.disk_kill_free,
                     "resource_admission": self._resource_admission,
+                    "pressure_admission": self._pressure_admission,
+                    # A blocked start is REFUSED with this reason; nothing waits or retries it automatically.
+                    "blocked_start_is_refused_not_queued": True,
                     "next_standard_job_blocker": reason}
 
     def slots(self):

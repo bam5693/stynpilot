@@ -90,6 +90,19 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(ua.read('ssh.service', since=1)['error'], 'invalid_request')
         self.assertEqual(ua.read(UNIT, since=0)['error'], 'invalid_request')
 
+    def test_the_whole_read_including_journal_calls_stays_within_the_budget(self):
+        clock, timeouts = Clock(), []
+
+        def run(argv, timeout):
+            timeouts.append(timeout)
+            clock.now += timeout                     # a hung journal uses its whole allowance, then times out
+            raise ua.subprocess.TimeoutExpired(argv, timeout)
+
+        report = ua.read(UNIT, since=1_800_000_000, wait=0.6, run=run, clock=clock, sleep=clock.sleep)
+        self.assertEqual((report['complete'], report['error']), (False, 'journal_read_timeout'))
+        self.assertLessEqual(clock.now - 100.0, 0.6 + ua.MIN_CALL + 1e-9)
+        self.assertTrue(all(t <= 0.6 for t in timeouts))
+
 
 class SilentSampler:
     populated, closed = False, True

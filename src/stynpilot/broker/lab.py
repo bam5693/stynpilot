@@ -277,7 +277,8 @@ class LabJobs:
                 or disk.f_bavail * disk.f_frsize < ((22 << 30) if guest else (512 << 20)) or disk.f_favail < 1024):
             raise LabError("lab_insufficient_headroom")
         if isinstance(self.backend, SystemdLab):
-            # Dev66: a VM run is the heaviest workload; it waits out sustained host memory/I-O pressure too.
+            # Dev66: a VM run is the heaviest workload; under sustained host memory/I-O pressure its start is refused
+            # (lab_host_memory_pressure / lab_host_io_pressure). Nothing is queued; the caller may try again later.
             from .. import resource_gate, runner_capacity
             if getattr(self, "_pressure_gate", None) is None:
                 self._pressure_gate = runner_capacity.PressureGate()
@@ -467,7 +468,29 @@ class LabJobs:
                          if row["scope"] == scope]}
 
     def status(self, client, job):
-        return self._public(self._owned(client, job))
+        row = self._owned(client, job)
+        public = self._public(row)
+        if row.get("state") in ("starting", "running"):
+            public["performance_live"] = self._live_performance(job)
+        return public
+
+    def _live_performance(self, job):
+        """Dev66 review (finding 09): bounded live telemetry for the caller's OWN running lab job. The in-memory
+        sampler's current report when this process launched it; otherwise (for example after a restart) the last
+        durable checkpoint, marked as such; otherwise None. Never starts, stops or changes anything."""
+        telemetry = self._performance.get(job)
+        if telemetry is not None:
+            try:
+                return {**telemetry.report(), "live": True, "source": "sampler"}
+            except Exception:
+                pass
+        try:
+            checkpoint = _read(self._folder(job) / "performance-checkpoint.json", 16384)
+        except (OSError, ValueError, vault.VaultError):
+            return None
+        if isinstance(checkpoint, dict) and checkpoint.get("schema") in (1, 2):
+            return {**checkpoint, "live": False, "source": "last_checkpoint"}
+        return None
 
     def output(self, client, job, offset, limit):
         row = self._owned(client, job)

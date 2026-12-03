@@ -1092,6 +1092,8 @@ class Executor:
             return self._check_publishing_payload(payload)
         if action in ("forgejo_mirror_add", "forgejo_mirror_remove"):
             return self._check_forgejo_mirror_payload(payload)
+        if action == "forgejo_merge":
+            return self._check_forgejo_merge_payload(payload)
         if action == OWNER_STOP:
             return self._check_owner_stop(payload)
         if action in ("repository_mirror_sync", "mirror_destination"):
@@ -1542,6 +1544,50 @@ class Executor:
         if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
             raise ExecutionDenied("forgejo_mirror_decision_unavailable")
         return payload
+
+    def _check_forgejo_merge_payload(self, payload):
+        """Dev64-B: merge one pull request on this computer's Forgejo (owner passkey; bound number, head and base)."""
+        from . import forgejo_manage
+        if (payload.get("owner") != self.owner or payload.get("device") != self.device
+                or not {"kind", "action", "name", "owner", "device", "expires_at"} <= set(payload)
+                or type(payload.get("client")) is not str or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("merge_request_invalid")
+        try:
+            forgejo_manage.check_merge(payload)
+        except forgejo_manage.ManageError as error:
+            raise ExecutionDenied(error.code) from None
+        if self.passkeys is None:
+            raise ExecutionDenied("forgejo_merge_unavailable")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("merge_request_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("forgejo_merge_decision_unavailable")
+        return payload
+
+    def _forgejo_member(self, project, client):
+        """Dev64-B: the assistant may work on this project (its own private copy, or the built-in shared checkout)."""
+        from .. import project_workspaces as pw
+        from . import publishing
+        if self.jobs is None or not publishing.valid_project(project):
+            raise ExecutionDenied("not_a_member_of_this_project")
+        try:
+            names = [pw.private_name(project, client)]
+        except ValueError:
+            raise ExecutionDenied("not_a_member_of_this_project") from None
+        if project in publishing.BUILT_IN:
+            names.append(project)
+        for name in names:
+            try:
+                path = self._workspace_path(name)
+            except ExecutionDenied:
+                continue
+            if self.jobs.workspace_allowed(path, client):
+                return
+        raise ExecutionDenied("not_a_member_of_this_project")
 
     def _publish_source_allowed(self, payload):
         """The workspace must belong to the project AND be one the asking assistant may write (its own private copy,
@@ -2150,6 +2196,12 @@ class Executor:
                 return {"ok": False, "action": action, "stopped": getattr(error, "code", "tool_install_failed"),
                         "changed_anything": False}
             return {"ok": True, "action": action, "tool": payload["name"], **done}
+        if action == "forgejo_merge":
+            from . import forgejo_manage
+            try:
+                return {"ok": True, "action": action, **forgejo_manage.merge(self.dir, forgejo_manage.check_merge(payload))}
+            except forgejo_manage.ManageError as error:
+                return {"ok": False, "action": action, "stopped": error.code, "changed_anything": False}
         if action == "forgejo_mirror_remove":
             from . import forgejo_mirrors
             try:
@@ -3006,6 +3058,20 @@ class Executor:
             if not visible(path):
                 raise ExecutionDenied("workspace_not_authorized")
             return jobs.check_edit_idle(path)
+        if call in ("forgejo_read", "forgejo_write"):
+            # Dev64-B GREEN: read the project's local Forgejo repository; open pull requests from work/ or test/,
+            # comment, open issues. Merging is the owner's (forgejo_merge, YELLOW). Members of the project only.
+            from . import forgejo_manage
+            if (set(args) != {"client", "project", "what", "args"} or type(args["args"]) is not dict
+                    or type(client) is not str):
+                raise ExecutionDenied("runner_call_invalid")
+            self._forgejo_member(args["project"], client)
+            try:
+                if call == "forgejo_read":
+                    return forgejo_manage.read(self.dir, args["project"], args["what"], args["args"])
+                return forgejo_manage.write(self.dir, args["project"], args["what"], args["args"], client)
+            except forgejo_manage.ManageError as error:
+                raise ExecutionDenied(error.code) from None
         if call in ("forgejo_mirrors", "forgejo_mirror_sync"):
             # Dev64-D GREEN: status of the private GitHub/GitLab copies (privacy re-checked; a public target loses its
             # mirror at once) and "push now" (after the same check). Nothing else can be changed from here.

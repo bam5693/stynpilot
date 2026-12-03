@@ -2257,6 +2257,43 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return _publish_request(device_id, "stop.request", "owner_stop", name,
                                 {"target_kind": target_kind, "target": target}, "stop-" + name)
 
+    # -- Dev64-B: manage the project's repository on this computer's Forgejo -------------------------------------
+    def forgejo_read(device_id, project, what, number=None, state="open"):
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            args = {"state": state}
+            if number is not None:
+                args["number"] = number
+            return broker.runner("forgejo_read", {"client": ctx.client, "project": project, "what": what, "args": args})
+        return run("forgejo.read", device_id, work, write=False)
+
+    def forgejo_write(device_id, project, what, number=None, title=None, body="", head=None, base=None):
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            args = {k: v for k, v in (("number", number), ("title", title), ("body", body), ("head", head),
+                                      ("base", base)) if v is not None}
+            return broker.runner("forgejo_write", {"client": ctx.client, "project": project, "what": what, "args": args})
+        return run("forgejo.write", device_id, work, write=True)
+
+    def request_forgejo_merge(device_id, project, number):
+        """YELLOW: the owner merges one pull request; bound to its current head commit and target branch."""
+        def lookup(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            got = broker.runner("forgejo_read", {"client": ctx.client, "project": project, "what": "pull",
+                                                 "args": {"number": number, "state": "open"}})["result"]
+            if got.get("state") != "open" or got.get("merged"):
+                raise RequestError("pull_request_not_open")
+            return {"head_sha": got.get("head_sha"), "base": got.get("base"), "title": str(got.get("title") or "")[:200]}
+        found = run("forgejo.request-merge", device_id, lookup, write=False)
+        if not found.get("ok"):
+            return found
+        return _publish_request(device_id, "forgejo.request-merge", "forgejo_merge", "%s.pull-%d" % (project, number),
+                                {"project": project, "number": number, **found["result"]},
+                                "merge-%s-%d" % (project, number))
+
     # -- Dev64-D: private GitHub/GitLab copies made by this computer's Forgejo (built-in push mirrors) -------------
     def mirror_copies(device_id, project=None):
         def work(_):
@@ -3464,6 +3501,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                publish_destinations),
         capabilities.Operation("publish.local-check", 1, "GREEN", "health.read", capabilities.EmptyInput,
                                publish_local_check),
+        capabilities.Operation("forgejo.read", 1, "GREEN", "workspace.propose", capabilities.ForgejoRead, forgejo_read),
+        capabilities.Operation("forgejo.write", 1, "GREEN", "workspace.propose", capabilities.ForgejoWrite, forgejo_write),
+        capabilities.Operation("forgejo.request-merge", 1, "YELLOW", "workspace.propose", capabilities.ForgejoMergeRequest,
+                               request_forgejo_merge),
         capabilities.Operation("mirror.copies", 1, "GREEN", "health.read", capabilities.MirrorCopies, mirror_copies),
         capabilities.Operation("mirror.copy-sync", 1, "GREEN", "workspace.propose", capabilities.MirrorCopyTarget,
                                mirror_copy_sync),

@@ -234,7 +234,8 @@ class ApprovalFlow:
             required = "elevated_install_requires_passkey"
         if payload.get("action") in ("mirror_destination", "publish_destination", "forgejo_mirror_add"):
             required = "repository_credential_requires_passkey"
-        if payload.get("action") in ("project_publish", "publish_destination_remove", "forgejo_mirror_remove"):
+        if payload.get("action") in ("project_publish", "publish_destination_remove", "forgejo_mirror_remove",
+                                     "forgejo_merge"):
             required = "project_publish_requires_passkey"
         if payload.get("action") in ("local_ai_contain", "local_ai_contain_rollback"):
             required = "local_ai_containment_requires_passkey"

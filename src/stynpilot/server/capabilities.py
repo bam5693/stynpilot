@@ -310,6 +310,28 @@ class PublishDestinationRemove(EmptyInput):
     destination: DestinationName
 
 
+class ForgejoRead(EmptyInput):                        # Dev64-B
+    project: ProjectName
+    what: Literal["repository", "branches", "pulls", "pull", "issues", "issue", "releases"]
+    number: Optional[StrictInt] = Field(default=None, ge=1, description="For pull / issue")
+    state: Literal["open", "closed", "all"] = "open"
+
+
+class ForgejoWrite(EmptyInput):
+    project: ProjectName
+    what: Literal["open_pull", "comment", "open_issue"]
+    number: Optional[StrictInt] = Field(default=None, ge=1, description="comment: pull request or issue number")
+    title: Optional[str] = Field(default=None, max_length=200)
+    body: str = Field(default="", max_length=20000)
+    head: Optional[str] = Field(default=None, max_length=200, description="open_pull: your work/... or test/... branch")
+    base: Optional[str] = Field(default=None, max_length=200, description="open_pull: the branch to merge into")
+
+
+class ForgejoMergeRequest(EmptyInput):
+    project: ProjectName
+    number: StrictInt = Field(ge=1)
+
+
 class MirrorCopies(EmptyInput):                       # Dev64-D
     project: Optional[ProjectName] = None
 
@@ -694,7 +716,7 @@ READ_OPERATIONS = frozenset({
     "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
     "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",
     "hardware.inventory", "services.discover-system", "services.system-status", "services.discover",
-    "monitor.alerts", "usb.devices", "games.status", "publish.destinations", "publish.local-check", "mirror.copies",
+    "monitor.alerts", "usb.devices", "games.status", "publish.destinations", "publish.local-check", "mirror.copies", "forgejo.read",
     "services.status", "services.profile-status", "software.safe-installs", "software.installed-any",
     "software.foreign-recovery-status", "toolchain.detect", "toolchain.profile", "screen.profile", "wol.profile",
     "fan.profile", "fan.status", "vm.profile", "vm.list", "containers.profile", "containers.engine-status",

@@ -67,6 +67,45 @@ class PerformanceTests(unittest.TestCase):
         self.assertFalse(t.thread.is_alive())
         self.assertTrue(t.report()["sampling_finished"])
 
+    def test_checkpoint_cadence_and_failure_isolation(self):
+        now = [10]
+        reports = []
+        t = JobTelemetry("a" * 32, host=Source({}), job=Source({}),
+                         clock=lambda: now[0], checkpoint=reports.append)
+        t.sample()
+        t.maybe_checkpoint()
+        now[0] = 39
+        t.maybe_checkpoint()
+        self.assertEqual(len(reports), 1)
+        now[0] = 40
+        t.maybe_checkpoint()
+        self.assertEqual(len(reports), 2)
+        self.assertFalse(reports[-1]["sampling_finished"])
+        t.finish()
+        now[0] = 80
+        t.maybe_checkpoint()
+        self.assertEqual(len(reports), 2)
+
+    def test_runner_checkpoint_survives_reopen_and_cannot_replace_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            r = JobRunner(state, owner_uid=os.getuid(), home=tmp,
+                          backend=LocalBackend(), gate=False)
+            ident = "d" * 32
+            r._db.execute("insert into jobs(id,workspace,recipe,argv,state,quiesced) values(?,?,?,?,?,1)",
+                          (ident, tmp, "pytest", "[]", "running"))
+            report = {"schema": 1, "sampling_finished": False}
+            r._performance_checkpoint(ident, report)
+            r._db.execute("update jobs set state='lost' where id=?", (ident,))
+            r._db.close()
+            r = JobRunner(state, owner_uid=os.getuid(), home=tmp,
+                          backend=LocalBackend(), gate=False)
+            try:
+                r._performance_checkpoint(ident, {"schema": 99})
+                self.assertEqual(r.status(ident)["performance"], report)
+            finally:
+                r._db.close()
+
     def test_old_rows_have_no_report_and_new_report_is_decoded(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = JobRunner(Path(tmp) / "state", owner_uid=os.getuid(), home=tmp,

@@ -384,10 +384,15 @@ class LabBrokerTests(unittest.TestCase):
         self.assertTrue(managed_activity.held(self.root))
         self.assertFalse((self.jobs._folder(job) / "dispatch").exists())
         self.backend.idle.return_value = True
+        lab._write(self.jobs._folder(job) / "performance-checkpoint.json",
+                   {"schema": 1, "sampling_finished": False, "job": {"samples": 3}})
         restarted = lab.LabJobs(self.root, self.authority, owner="owner", device=DEVICE, backend=self.backend)
         with root_restore.admission(self.root, exclusive=True):
             restarted.reconcile(startup=True)
-        self.assertEqual(restarted.status("assistant", job)["state"], "cancelled")
+        result = restarted.status("assistant", job)
+        self.assertEqual(result["state"], "cancelled")
+        self.assertEqual(result["performance"]["job"]["samples"], 3)
+        self.assertFalse(result["performance"]["sampling_finished"])
         self.assertFalse(managed_activity.held(self.root))
 
     def test_changed_artifact_under_verified_record_is_refused(self):

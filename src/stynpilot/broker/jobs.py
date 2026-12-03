@@ -1335,7 +1335,7 @@ class JobRunner:
         telemetry = None
         if isinstance(self.backend, SystemdBackend):
             try:
-                telemetry = JobTelemetry(job_id)
+                telemetry = JobTelemetry(job_id, checkpoint=lambda report: self._performance_checkpoint(job_id, report))
                 telemetry.start()
             except Exception:
                 # Performance observations must never change a job's outcome.
@@ -1425,6 +1425,17 @@ class JobRunner:
         if live:
             live[0].join(timeout)
         return self.status(job_id)
+
+    def _performance_checkpoint(self, job_id, report):
+        # A separate connection avoids sharing the runner's connection across
+        # sampler threads. A late checkpoint cannot overwrite a terminal row.
+        db = sqlite3.connect(self.dir / "jobs.sqlite3", timeout=0.1)
+        try:
+            with db:
+                db.execute("update jobs set performance_json=? where id=? and state='running'",
+                           (json.dumps(report, allow_nan=False), job_id))
+        finally:
+            db.close()
 
     def status(self, job_id):
         row = self._db.execute("select * from jobs where id=?", (job_id,)).fetchone() if _is_id(job_id) else None

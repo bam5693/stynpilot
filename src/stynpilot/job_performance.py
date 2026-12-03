@@ -9,6 +9,7 @@ from .job_telemetry import HostSampler, Summary
 from .job_cgroup_telemetry import JobSampler
 
 INTERVAL_SECONDS = 5.0
+CHECKPOINT_SECONDS = 30.0
 JOB_METRICS = (
     "cpu_busy_cores", "cpu_usage_usec", "memory_bytes", "memory_peak_bytes",
     "swap_bytes", "io_reported_read_bytes_per_sec", "io_reported_write_bytes_per_sec",
@@ -48,12 +49,12 @@ class JobSummary:
 class JobTelemetry:
     """One bounded sampler thread, separate from the runner's safety watchdog.
 
-    No persistence or job control here. The caller stores the final snapshot
-    in the authorized job record. Missing samples are explicitly counted.
+    The caller owns persistence and job control. A best-effort checkpoint
+    callback can preserve partial samples; missing samples are counted.
     """
 
     def __init__(self, job_id, *, host=None, job=None, clock=time.monotonic,
-                 interval=INTERVAL_SECONDS):
+                 interval=INTERVAL_SECONDS, checkpoint=None):
         self.host = host if host is not None else HostSampler()
         self.job = job if job is not None else JobSampler(job_id)
         self.clock = clock
@@ -65,6 +66,8 @@ class JobTelemetry:
         self.stop_event = threading.Event()
         self.thread = None
         self.errors = 0
+        self.checkpoint = checkpoint
+        self.next_checkpoint = self.started
 
     def sample(self):
         results, errors = [], 0
@@ -86,7 +89,18 @@ class JobTelemetry:
     def _loop(self):
         while not self.stop_event.is_set():
             self.sample()
+            self.maybe_checkpoint()
             self.stop_event.wait(self.interval)
+
+    def maybe_checkpoint(self):
+        now = self.clock()
+        if self.checkpoint is None or self.stop_event.is_set() or now < self.next_checkpoint:
+            return
+        self.next_checkpoint = now + CHECKPOINT_SECONDS
+        try:
+            self.checkpoint(self.report())
+        except Exception:
+            pass  # never block or fail a managed job on optional persistence
 
     def start(self):
         self.thread = threading.Thread(target=self._loop, daemon=True,

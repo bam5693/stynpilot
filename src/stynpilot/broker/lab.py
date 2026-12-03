@@ -342,7 +342,8 @@ class LabJobs:
         _write(folder / "job.json", row)
         if isinstance(self.backend, SystemdLab):
             try:
-                telemetry = JobTelemetry(job, job=JobSampler(job, root=self.backend.cgroups, kind="lab"))
+                telemetry = JobTelemetry(job, job=JobSampler(job, root=self.backend.cgroups, kind="lab"),
+                                         checkpoint=lambda report: _write(folder / "performance-checkpoint.json", report))
                 telemetry.start()
                 self._performance[job] = telemetry
             except Exception:
@@ -403,6 +404,13 @@ class LabJobs:
                     row["performance"] = telemetry.report()
                 except Exception:
                     row["performance"] = None
+            if row.get("performance") is None:
+                try:
+                    checkpoint = _read(folder / "performance-checkpoint.json", 16384)
+                    if isinstance(checkpoint, dict) and checkpoint.get("schema") == 1:
+                        row["performance"] = {**checkpoint, "sampling_finished": False}
+                except (OSError, ValueError, vault.VaultError):
+                    pass
             _write(folder / "job.json", row)
         for name in ("source.tar", "result", "seed.iso", "payload.iso"):
             (folder / name).unlink(missing_ok=True)

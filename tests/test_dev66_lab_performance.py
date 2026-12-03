@@ -41,12 +41,13 @@ class PerformanceMediaTests(unittest.TestCase):
 
     def test_payload_is_exactly_the_candidate_and_verified_debs(self):
         made = self.build()
-        self.assertEqual(made['payload'], ['commit', 'python3-cffi-backend.deb', 'python3-cryptography.deb',
+        self.assertEqual(made['payload'], ['acl.deb', 'commit', 'python3-cffi-backend.deb', 'python3-cryptography.deb',
                                            'sha256sums', 'source.tar'])
         self.assertEqual(made['sums'].splitlines()[0], '%s  source.tar' % DIGEST)
         text = made['user-data']
         for needle in ('STYNPILOT-DISPOSABLE', 'test "$(ls /sys/class/net)" = lo', COMMIT,
-                       'test_dev66_performance_real.RealUnits', '^Ran 6 tests', "grep -q 'skipped'",
+                       'STYNPILOT_PERF_OWNER=labowner', 'useradd --create-home', 'dpkg --install ./acl.deb',
+                       'unittest -v test_dev66_performance_real ', '^Ran 8 tests', "grep -q 'skipped'",
                        'STYNPILOT_JOB_PERFORMANCE_OK', 'trap'):
             self.assertIn(needle, text)
 
@@ -75,7 +76,7 @@ class DrillPhaseTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def verdict(self, text, code=0):
+    def verdict(self, text, code=0, production=True):
         from types import SimpleNamespace
         from unittest.mock import patch
         drill, seen = self.drill(), {}
@@ -83,12 +84,24 @@ class DrillPhaseTests(unittest.TestCase):
         def run(argv, **kwargs):
             seen.update(argv=argv, env=kwargs['env'])
             return SimpleNamespace(stdout=text, returncode=code)
-        with patch.object(drill.subprocess, 'run', run):
+        which = (lambda name, path=None: '/usr/bin/' + name) if production else (lambda name, path=None: None)
+        with patch.object(drill.subprocess, 'run', run), patch.object(drill.shutil, 'which', which):
             result = drill.job_performance(Path('/srv/drill/candidate/tests'), 'labowner')
         self.assertIn(drill.INSTALLED_LIB, seen['argv'][-1])            # the installed package, not the source
         self.assertLess(seen['argv'][-1].index(drill.INSTALLED_LIB), seen['argv'][-1].index('/srv/drill'))
-        self.assertEqual(seen['env']['STYNPILOT_PERF_OWNER'], 'labowner')
+        if production:
+            self.assertEqual(seen['env']['STYNPILOT_PERF_OWNER'], 'labowner')
+            self.assertEqual(result['production_runner'], 'ran')
+        else:
+            self.assertNotIn('STYNPILOT_PERF_OWNER', seen['env'])
+            self.assertIn('RealUnits', seen['argv'][-1])
+            self.assertEqual(result['production_runner'], 'outstanding_no_setfacl_in_guest')
         return result
+
+    def test_without_setfacl_only_the_unit_layer_runs_and_production_is_outstanding(self):
+        good = 'Ran 6 tests in 26.5s' + chr(10) + chr(10) + 'OK' + chr(10)
+        self.assertTrue(self.verdict(good, production=False)['passed'])
+        self.assertFalse(self.verdict(good.replace('Ran 6', 'Ran 8'), production=False)['passed'])
 
     def test_only_a_complete_unskipped_run_passes(self):
         good = 'STYNPILOT_PERF {}' + chr(10) + 'Ran 8 tests in 61.2s' + chr(10) + chr(10) + 'OK' + chr(10)

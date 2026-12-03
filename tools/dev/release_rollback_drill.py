@@ -330,7 +330,7 @@ def upgrade(upgrader, installer, manifest, signature, deadline=900):
     raise DrillFailed("upgrade_did_not_finish")
 
 
-PERF_TESTS = 8          # tests/test_dev66_performance_real.py: RealUnits (6) + ProductionRunner (2)
+PERF_TESTS, UNIT_TESTS = 8, 6   # tests/test_dev66_performance_real.py: RealUnits (6) + ProductionRunner (2)
 INSTALLED_LIB = "/usr/lib/stynpilot/lib"
 
 
@@ -338,19 +338,28 @@ def job_performance(tests, owner):
     """Dev66: run the candidate's real-workload tests against the INSTALLED package's library (never the source tree),
     as root, with the owner account the installer was set up for. Every test must run; a skip is a failure. Returns
     the bounded evidence lines (STYNPILOT_PERF ...) and the verdict."""
+    # The package may not add dependencies in an upgrade (the upgrader refuses that), and this guest only gets the
+    # package's own dependency closure, which has no setfacl. The production-runner layer needs it, so without it only
+    # the unit layer runs here and the report names the production layer as OUTSTANDING (never as passed).
+    production = shutil.which("setfacl", path=ENV["PATH"]) is not None
+    selection = [] if production else ["RealUnits"]
+    expected = PERF_TESTS if production else UNIT_TESTS
     code = ("import sys; sys.path[:0] = [%r, %r]; import unittest; "
-            "unittest.main(module='test_dev66_performance_real', argv=['drill', '-v'])" % (INSTALLED_LIB, str(tests)))
+            "unittest.main(module='test_dev66_performance_real', argv=['drill', '-v'] + %r)"
+            % (INSTALLED_LIB, str(tests), selection))
+    env = dict(ENV, STYNPILOT_PERF_OWNER=owner) if production else dict(ENV)
     try:
-        done = subprocess.run(["python3", "-I", "-c", code], env=dict(ENV, STYNPILOT_PERF_OWNER=owner),
+        done = subprocess.run(["python3", "-I", "-c", code], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
         out, code_ = done.stdout, done.returncode
     except subprocess.TimeoutExpired:
         out, code_ = "", "timeout"
     lines = out.splitlines()
-    ran = any(line.startswith("Ran %d tests " % PERF_TESTS) for line in lines)
+    ran = any(line.startswith("Ran %d tests " % expected) for line in lines)
     passed = code_ == 0 and ran and "OK" in lines and "skipped" not in out
-    return {"passed": passed, "exit": code_, "ran_all": ran,
-            "evidence": [line for line in lines if line.startswith("STYNPILOT_PERF ")][:40],
+    return {"passed": passed, "exit": code_, "ran_all": ran, "tests_expected": expected,
+            "production_runner": "ran" if production else "outstanding_no_setfacl_in_guest",
+            "evidence": [line for line in lines if line.startswith("STYNPILOT_PERF ")][:60],
             "tail": "" if passed else out[-3000:]}
 
 

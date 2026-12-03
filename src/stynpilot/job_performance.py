@@ -10,6 +10,7 @@ from .job_cgroup_telemetry import JobSampler
 
 INTERVAL_SECONDS = 5.0
 CHECKPOINT_SECONDS = 30.0
+STARTUP_SECONDS, STARTUP_INTERVAL = 10.0, 0.5     # Dev66: dense sampling during a job's first seconds
 JOB_METRICS = (
     "cpu_busy_cores", "cpu_usage_usec", "memory_bytes", "memory_peak_bytes",
     "swap_bytes", "io_reported_read_bytes", "io_reported_write_bytes",
@@ -136,7 +137,9 @@ class JobTelemetry:
                 return
             if self.saw_populated and getattr(self.job, "populated", None) is False:
                 return
-            self.finish_requested.wait(self.interval)
+            # Dev66: sample densely while a job starts, so short jobs are observed at all; the steady interval after.
+            young = self.clock() - self.started < STARTUP_SECONDS
+            self.finish_requested.wait(min(self.interval, STARTUP_INTERVAL) if young else self.interval)
         if self.finish_requested.is_set() and not self.stop_event.is_set():
             self.sample(terminal=True)
 
@@ -188,6 +191,20 @@ class JobTelemetry:
             if self.unit_accounting is None and isinstance(accounting, dict):
                 self.unit_accounting = dict(accounting)
 
+    def _lower_bound(self):
+        """Without systemd's record (it logs whole-lifetime totals only above its own reporting threshold, about a
+        second of CPU or a megabyte of I/O), the last cumulative cgroup counters are a LOWER BOUND, labelled so."""
+        metrics = self.job_summary.metrics
+        cpu = metrics.get("cpu_usage_usec")
+        if cpu is None:
+            return None
+        last = lambda key: metrics[key]["last"] if key in metrics else None
+        peak = metrics.get("memory_peak_bytes", metrics.get("memory_bytes", {})).get("peak")
+        return {"source": "last_cgroup_sample", "lower_bound": True, "cpu_seconds": round(cpu["last"] / 1e6, 6),
+                "memory_peak_bytes": peak, "memory_swap_peak_bytes": None,
+                "io_read_bytes": last("io_reported_read_bytes"), "io_write_bytes": last("io_reported_write_bytes"),
+                "io_complete": False, "runtime_seconds": None, "runtime_kind": None}
+
     def _totals(self):
         acc = self.unit_accounting
         if not acc or acc.get("complete") is not True:
@@ -203,6 +220,8 @@ class JobTelemetry:
     def report(self):
         with self.lock:
             totals = self._totals()
+            complete = totals is not None
+            totals = totals if complete else self._lower_bound()
             return {"schema": 2, "sample_interval_seconds": self.interval,
                     "elapsed_seconds": max(0, (self.finished if self.finished is not None
                                                else self.clock()) - self.started),
@@ -211,9 +230,9 @@ class JobTelemetry:
                     "elapsed_kind": "sampler_lifecycle_not_workload_runtime",
                     # Totals are complete only when systemd's whole-lifetime record was read; the time series of
                     # samples stays best-effort (first and last moments are never sampled) and says so.
-                    "coverage_complete": totals is not None,
+                    "coverage_complete": complete,
                     "totals": totals,
-                    "workload_runtime_seconds": totals["runtime_seconds"] if totals else None,
+                    "workload_runtime_seconds": totals["runtime_seconds"] if complete else None,
                     "samples_coverage": "best_effort_interval_samples",
                     "unit_accounting": self.unit_accounting,
                     "coverage": {"first_host_sample_seconds": self.first_host_elapsed,

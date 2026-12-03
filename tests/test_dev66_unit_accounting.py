@@ -122,6 +122,24 @@ class TelemetryTests(unittest.TestCase):
         self.assertIsNone(report['totals'])
         self.assertEqual(report['unit_accounting']['error'], 'unit_not_confirmed_stopped')
 
+    def test_light_job_below_systemd_threshold_reports_a_labelled_lower_bound(self):
+        class Busy:
+            populated, closed = True, False
+
+            def sample(self):
+                return {'cpu_usage_usec': 300000, 'memory_peak_bytes': 9 << 20, 'io_reported_write_bytes': 2048}
+
+        telemetry = JobTelemetry('a' * 32, host=SilentSampler(), job=Busy(), interval=0.01)
+        telemetry.sample()
+        telemetry.finish()
+        telemetry.attach_unit_accounting({'complete': False, 'error': 'unit_resources_record_not_found'})
+        report = telemetry.report()
+        self.assertFalse(report['coverage_complete'])
+        self.assertIsNone(report['workload_runtime_seconds'])
+        self.assertEqual((report['totals']['source'], report['totals']['lower_bound'], report['totals']['cpu_seconds'],
+                          report['totals']['memory_peak_bytes'], report['totals']['io_write_bytes']),
+                         ('last_cgroup_sample', True, 0.3, 9 << 20, 2048))
+
 
 if __name__ == '__main__':
     unittest.main()

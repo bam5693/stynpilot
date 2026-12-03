@@ -1308,7 +1308,8 @@ class JobRunner:
     @staticmethod
     def unit_accounting(unit, *, since):
         from .. import unit_accounting
-        return unit_accounting.read(unit, since=since)
+        # Short: light jobs fall below systemd's reporting threshold and must not hold their result back long.
+        return unit_accounting.read(unit, since=since, wait=0.6, interval=0.1)
 
     def _pump(self, job_id, proc, seconds, local=False):
         launched = time.time()

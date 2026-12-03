@@ -35,6 +35,11 @@ class FakeForgejo:
             return 200, json.dumps(self.mirrors).encode()
         if rest == "/push_mirrors" and method == "POST":
             data = json.loads(body)
+            if self.post_reply == "transport":
+                self.mirrors.append({"remote_name": "remote_mirror_%d" % len(self.mirrors),
+                                     "remote_address": data["remote_address"], "interval": "0s",
+                                     "sync_on_commit": False})
+                raise AuthorityError("local_forgejo_unreachable")
             row = {"remote_name": "remote_mirror_%d" % len(self.mirrors), "remote_address": data["remote_address"],
                    "interval": data["interval"], "sync_on_commit": data["sync_on_commit"], "last_update": None,
                    "last_error": ""}
@@ -117,7 +122,8 @@ class RequestTests(Base):
     def test_phone_text(self):
         text = "\n".join(render_summary(self.payload()))
         for needle in ("automatic private copy of project stynpilot on github", GH_URL, "every 8 hours", "NEW, EMPTY",
-                       "copying to it stops at the next check; what was already copied stays there",
+                       "copying to it stops at the next check",
+                       "public in the few seconds between a check and the copy still receives that copy",
                        "Nothing is ever deleted on this computer", "http://127.0.0.1:3000/coty/stynpilot.git"):
             self.assertIn(needle, text)
         self.assertIn("is not deleted", "\n".join(render_summary(self.payload(action=fm.REMOVE))))
@@ -211,6 +217,39 @@ class WatchTests(Base):
         self.forgejo.post_reply = (500, b"")
         done = self.add()
         self.assertEqual(done["remote_name"], "remote_mirror_0")
+        self.assertEqual(len(self.forgejo.mirrors), 1)
+
+    def test_a_lost_create_reply_is_reconciled(self):
+        self.forgejo.post_reply = "transport"
+        self.assertEqual(self.add()["remote_name"], "remote_mirror_0")
+        self.assertEqual(len(self.forgejo.mirrors), 1)
+
+    def test_any_mirror_outside_the_approved_set_holds_the_push(self):
+        self.add()
+        for change, code in ((lambda: self.forgejo.mirrors.append({"remote_name": "manual", "remote_address": "https://x/y.git",
+                                                                    "interval": "8h0m0s", "sync_on_commit": True}),
+                              "unapproved_or_missing"),
+                             (lambda: self.forgejo.mirrors[0].update(remote_address="https://github.com/evil/x.git"),
+                              "changed_outside"),
+                             (lambda: self.forgejo.mirrors[0].update(interval="8h0m0s"), "changed_outside"),
+                             (lambda: self.forgejo.mirrors[0].update(sync_on_commit=True), "changed_outside")):
+            saved = [dict(m) for m in self.forgejo.mirrors]
+            change()
+            with self.subTest(code=code), self.assertRaisesRegex(fm.MirrorError, code):
+                fm.sync_now(self.state, "stynpilot", "github", api=self.api, http=self.forgejo)
+            self.assertFalse(any(c[1].endswith("/push_mirrors-sync") for c in self.forgejo.calls))
+            self.forgejo.mirrors = saved                                      # nothing unrelated was deleted
+        self.assertTrue(fm.sync_now(self.state, "stynpilot", "github", api=self.api, http=self.forgejo)["sync_requested"])
+
+    def test_remove_checks_the_bound_source_and_mirror(self):
+        self.add()
+        self.forgejo.repo["id"] = 70
+        with self.assertRaisesRegex(fm.MirrorError, "source_repository_changed"):
+            fm.remove(self.state, "stynpilot", "github", http=self.forgejo)
+        self.forgejo.repo["id"] = 7
+        self.forgejo.mirrors[0]["remote_address"] = "https://github.com/someone/else.git"
+        with self.assertRaisesRegex(fm.MirrorError, "identity_differs_nothing_removed"):
+            fm.remove(self.state, "stynpilot", "github", http=self.forgejo)
         self.assertEqual(len(self.forgejo.mirrors), 1)
 
     def test_error_text_is_redacted(self):

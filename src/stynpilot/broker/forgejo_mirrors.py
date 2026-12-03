@@ -10,15 +10,18 @@ happens only when StyNpilot asks for it, right after checking BOTH repositories 
   token must be able to push, and it must be EMPTY (a new repository kept only for this copy): an existing repository
   is never overwritten. Its stable id is recorded.
 * ``forgejo_mirror_remove`` (YELLOW, passkey): delete that push mirror and its record.
-* The broker supervises: about every 5 minutes it looks for a project whose repository changed or whose copy is due
-  (every ``interval_hours``) and pushes ONLY if every copy of that project is still the same private repository and the
-  source is still the same private repository. A copy found public loses its mirror at once; anything that cannot be
-  checked (an outage, a changed id) means no push at all for that project. Forgejo's sync is per repository, so all of
-  the project's copies are checked before it is asked.
+* The broker supervises: every 5 minutes it looks for projects whose repository changed or whose copy is due (every
+  ``interval_hours``); for those only, it asks Forgejo to push ONLY if every copy of that project is still the same
+  private repository, the source is still the same private repository, and Forgejo's complete list of push mirrors for
+  the repository is exactly the approved ones (same names, same destinations, own pushing still off). Forgejo's sync
+  is per repository, so an extra, missing or changed mirror holds every push (nothing unrelated is deleted). A copy
+  found public loses its mirror; anything that cannot be checked means no push for that project. Asking Forgejo to
+  push queues it; whether a copy succeeded is what Forgejo later reports (last_update / last_error).
+* Add, remove, the supervisor and "push now" for one project never run at the same time (a per-project lock).
 * ``mirrors`` (GREEN read) and ``mirror_sync`` (GREEN: the same supervised push, now).
 
-What this does not promise: a copy made public between a check and the push (seconds) receives that push, and what
-was already copied stays wherever the copy went. The check stops further copying; only the provider's own settings
+What this does not promise: a copy made public in the seconds between the check and Forgejo's push still receives
+that push, and what was already copied stays wherever the copy went. The check stops further copying; only the provider's own settings
 (e.g. an organisation that forbids public repositories) can prevent a repository from being made public.
 
 Tokens: the target token is given to Forgejo (which pushes) and kept root-private here for the checks; never shown to
@@ -27,7 +30,10 @@ an assistant; Forgejo's error text is redacted before it is shown. Forgejo API c
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import os
 import re
 import time
 import urllib.error
@@ -210,15 +216,55 @@ def _forgejo(state, project, method, rest, body=None, http=None):
     return status, reply
 
 
-def _list(state, project, http=None):
-    status, reply = _forgejo(state, project, "GET", "/push_mirrors?limit=50", http=http)
+def _list(state, project, http=None, max_pages=10):
+    """Forgejo's COMPLETE list of push mirrors for the repository (all pages, or raise)."""
+    out = []
+    for page in range(1, max_pages + 1):
+        status, reply = _forgejo(state, project, "GET", "/push_mirrors?limit=50&page=%d" % page, http=http)
+        try:
+            listed = json.loads(reply.decode()) if status == 200 else None
+        except (ValueError, UnicodeDecodeError):
+            listed = None
+        if type(listed) is not list:
+            raise MirrorError("local_forgejo_status_%d" % status)
+        out.extend(listed)
+        if len(listed) < 50:
+            return out
+    raise MirrorError("forgejo_mirror_list_incomplete")
+
+
+_SUPERVISED_INTERVALS = ("0", "0s", "")
+
+
+def _exactly_approved(live, rows):
+    """Forgejo's live push mirrors are exactly the approved copies: same names, same destinations, own pushing off."""
+    want = {d["remote_name"]: d["url"] for d in rows}
+    have = {}
+    for m in live:
+        name = m.get("remote_name")
+        if type(name) is not str or name in have:
+            raise MirrorError("forgejo_mirror_list_unexpected")
+        have[name] = m
+    if set(have) != set(want):
+        raise MirrorError("forgejo_has_unapproved_or_missing_mirrors_no_push")
+    for name, m in have.items():
+        if (str(m.get("remote_address") or "").rstrip("/") != want[name]
+                or str(m.get("interval") if m.get("interval") is not None else "") not in _SUPERVISED_INTERVALS
+                or m.get("sync_on_commit") is not False):
+            raise MirrorError("forgejo_mirror_changed_outside_stynpilot_no_push")
+
+
+@contextlib.contextmanager
+def _locked(state, project):
+    """One add/remove/sync per project at a time (also across threads of the broker)."""
+    folder = Path(state) / FOLDER
+    folder.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(folder / (".%s.lock" % project), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        listed = json.loads(reply.decode()) if status == 200 else None
-    except (ValueError, UnicodeDecodeError):
-        listed = None
-    if type(listed) is not list:
-        raise MirrorError("local_forgejo_status_%d" % status)
-    return listed
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _record_path(state, project, target):
@@ -258,6 +304,11 @@ def add(state, body, token, *, api=None, http=None):
     """After the owner's passkey approval: check source and target, then have Forgejo create a SUPERVISED push mirror
     (no timer, no on-commit push of its own)."""
     token_shape(body["target"], token)
+    with _locked(state, body["project"]):
+        return _add(state, body, token, api=api, http=http)
+
+
+def _add(state, body, token, *, api=None, http=None):
     if record(state, body["project"], body["target"]) is not None:
         raise MirrorError("forgejo_mirror_already_exists_remove_it_first")
     url, source = _source(state, body["project"], http)
@@ -272,12 +323,12 @@ def add(state, body, token, *, api=None, http=None):
         raise MirrorError("mirror_target_not_empty_use_a_new_repository_kept_only_for_this_copy")
     if any(m.get("remote_address") == body["url"] for m in _list(state, body["project"], http)):
         raise MirrorError("forgejo_already_mirrors_to_that_address")
-    status, reply = _forgejo(state, body["project"], "POST", "/push_mirrors", {
-        "remote_address": body["url"], "remote_username": USERNAMES[body["target"]], "remote_password": token,
-        "interval": "0", "sync_on_commit": False}, http=http)
     try:
+        status, reply = _forgejo(state, body["project"], "POST", "/push_mirrors", {
+            "remote_address": body["url"], "remote_username": USERNAMES[body["target"]], "remote_password": token,
+            "interval": "0", "sync_on_commit": False}, http=http)
         created = json.loads(reply.decode()) if status in (200, 201) else None
-    except (ValueError, UnicodeDecodeError):
+    except (MirrorError, ValueError, UnicodeDecodeError):           # lost reply or transport error: reconcile below
         created = None
     name = created.get("remote_name") if type(created) is dict else None
     if type(name) is not str or not _REMOTE_NAME.fullmatch(name):
@@ -292,16 +343,38 @@ def add(state, body, token, *, api=None, http=None):
     try:
         _save(state, data)
     except (OSError, vault.VaultError):
-        _forgejo(state, body["project"], "DELETE", "/push_mirrors/%s" % urllib.parse.quote(name, safe=""), http=http)
-        raise MirrorError("forgejo_mirror_record_unverified_mirror_deleted") from None
+        try:
+            code, _ = _forgejo(state, body["project"], "DELETE", "/push_mirrors/%s" % urllib.parse.quote(name, safe=""),
+                               http=http)
+        except MirrorError:
+            code = None
+        raise MirrorError("forgejo_mirror_record_failed_mirror_deleted" if code in (204, 404)
+                          else "forgejo_mirror_record_failed_cleanup_unverified") from None
     return {"project": body["project"], "target": body["target"], "url": body["url"], "remote_name": name,
             "private_verified": True, "empty_verified": True, "supervised": True}
 
 
 def remove(state, project, target, *, http=None):
-    data = record(state, project, target)
-    if data is None:
-        raise MirrorError("forgejo_mirror_not_found")
+    """Owner-approved removal: only the bound mirror of the bound source repository."""
+    with _locked(state, project):
+        data = record(state, project, target)
+        if data is None:
+            raise MirrorError("forgejo_mirror_not_found")
+        url, info = _source(state, project, http)
+        if url != data["source_url"] or info["id"] != data["source_id"]:
+            raise MirrorError("source_repository_changed_since_approval_nothing_removed")
+        return _remove(state, data, http=http)
+
+
+def _remove(state, data, *, http=None):
+    """Delete exactly this record's Forgejo mirror (its name AND destination must match), then the record."""
+    project, target = data["project"], data["target"]
+    live = [m for m in _list(state, project, http) if m.get("remote_name") == data["remote_name"]]
+    if live and str(live[0].get("remote_address") or "").rstrip("/") != data["url"]:
+        raise MirrorError("forgejo_mirror_identity_differs_nothing_removed")
+    if not live:
+        _record_path(state, project, target).unlink(missing_ok=True)
+        return {"project": project, "target": target, "removed": True, "already_gone_in_forgejo": True}
     status, _ = _forgejo(state, project, "DELETE", "/push_mirrors/%s" % urllib.parse.quote(data["remote_name"], safe=""),
                          http=http)
     if status not in (204, 404):                                  # 404: already gone in Forgejo
@@ -322,8 +395,14 @@ def _verify(state, data, *, api=None, source=None):
 
 
 def sync_project(state, project, *, api=None, http=None, now=None):
-    """Push ALL of the project's copies (Forgejo's sync is per repository), only if every one is still the bound
-    private repository and so is the source. A public copy loses its mirror first; anything unknown = no push."""
+    """Ask Forgejo to push ALL of the project's copies (its sync is per repository), only if every one is still the bound
+    private repository, so is the source, and Forgejo's live mirror list is exactly the approved one. A public copy
+    loses its mirror first; anything unknown = no push. The push is QUEUED; Forgejo reports the outcome later."""
+    with _locked(state, project):
+        return _sync_project(state, project, api=api, http=http, now=now)
+
+
+def _sync_project(state, project, *, api=None, http=None, now=None):
     rows = records(state, project)
     if not rows:
         raise MirrorError("forgejo_mirror_not_found")
@@ -338,17 +417,19 @@ def sync_project(state, project, *, api=None, http=None, now=None):
         except MirrorError as error:
             raise MirrorError("no_push_%s_%s" % (data["target"], error.code)) from None
         if verdict == "public":
-            remove(state, project, data["target"], http=http)
+            _remove(state, data, http=http)
             removed.append(data["target"])
     live = [d for d in rows if d["target"] not in removed]
     if live:
+        _exactly_approved(_list(state, project, http), live)         # right before the repository-wide sync
         code, _ = _forgejo(state, project, "POST", "/push_mirrors-sync", http=http)
         if code != 200:
             raise MirrorError("forgejo_mirror_sync_status_%d" % code)
         stamp = int(now if now is not None else time.time())
         for data in live:
             _save(state, dict(data, last_sync=stamp, source_updated=str(source[1].get("updated_at") or "")))
-    return {"project": project, "synced": [d["target"] for d in live], "removed_public_copies": removed}
+    return {"project": project, "push_queued": [d["target"] for d in live], "removed_public_copies": removed,
+            "note": "Forgejo pushes in the background; see mirror.copies (last_update / last_error) for the outcome."}
 
 
 def sync_now(state, project, target, *, api=None, http=None):
@@ -357,7 +438,7 @@ def sync_now(state, project, target, *, api=None, http=None):
     done = sync_project(state, project, api=api, http=http)
     if target in done["removed_public_copies"]:
         raise MirrorError("mirror_target_became_public_mirror_removed")
-    return dict(done, target=target, sync_requested=True)
+    return dict(done, target=target, sync_requested=True)          # queued, not yet a confirmed copy
 
 
 def supervise(state, *, api=None, http=None, now=None):
@@ -394,7 +475,8 @@ def status(state, project=None, *, api=None, http=None):
             verdict = None
         if verdict == "public":
             try:
-                remove(state, data["project"], data["target"], http=http)
+                with _locked(state, data["project"]):
+                    _remove(state, data, http=http)
                 row.update(private=False, mirror="removed_target_became_public")
             except MirrorError as error:
                 row.update(private=False, mirror="TARGET_IS_PUBLIC_REMOVE_FAILED", remove_error=error.code)
@@ -428,7 +510,9 @@ def summary(payload):
             "The copy must be a NEW, EMPTY repository kept only for this: it becomes an exact copy of this computer's "
             "(what is removed here is removed there). An existing repository with anything in it is refused, so "
             "nothing already on %s can be overwritten. Nothing is ever deleted on this computer." % payload["target"],
-            "Paste a token below that can push to THAT repository only. StyNpilot pushes only after checking that both "
-            "repositories are still private and still the same ones: within about 5 minutes of a change, and every %d "
-            "hours. If the copy is ever made public, copying to it stops at the next check; what was already copied "
-            "stays there." % payload["interval_hours"], expires]
+            "Paste a token below that can push to THAT repository only. StyNpilot asks Forgejo to copy only after checking "
+            "that both repositories are still private and still the same ones: within about 5 minutes after a change, "
+            "and every %d hours. If the copy is made public, copying to it stops at the next check, but a copy made "
+            "public in the few seconds between a check and the copy still receives that copy, and what was already "
+            "copied stays there. Only GitHub/GitLab settings can stop a repository being made public." % payload["interval_hours"],
+            expires]

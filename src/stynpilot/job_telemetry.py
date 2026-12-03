@@ -7,6 +7,8 @@ Host measurements are not attributed to individual jobs.
 from __future__ import annotations
 
 import math
+import os
+import time
 from pathlib import Path
 
 from . import health
@@ -19,6 +21,10 @@ BOUNDS = {
     "temperature_c": (-40, 150),
     "memory_pressure_avg10": (0, 100),
     "io_pressure_avg10": (0, 100),
+    "root_filesystem_used_percent": (0, 100),
+    "root_filesystem_available_bytes": (0, (1 << 64) - 1),
+    "physical_disk_read_bytes_per_sec": (0, (1 << 64) - 1),
+    "physical_disk_write_bytes_per_sec": (0, (1 << 64) - 1),
 }
 
 
@@ -78,6 +84,44 @@ def _pressure(proc, resource):
     return None
 
 
+def _filesystem():
+    # Fixed host root filesystem. f_bavail reflects space available to ordinary
+    # users, not reserved blocks; the independent disk watchdog is unchanged.
+    try:
+        info = os.statvfs("/")
+        if info.f_blocks > 0 and 0 <= info.f_bavail <= info.f_bfree <= info.f_blocks:
+            return {"root_filesystem_available_bytes": info.f_bavail * info.f_frsize,
+                    "root_filesystem_used_percent": 100 * (info.f_blocks - info.f_bfree) / info.f_blocks}
+    except OSError:
+        pass
+    return {}
+
+
+def _physical_disks(proc, sys_root):
+    """Whole hardware-backed devices only, avoiding partitions and stacked dm/loop devices."""
+    try:
+        devices = {p.name for p in (Path(sys_root) / "block").iterdir()
+                   if (p / "device").exists()}
+    except OSError:
+        return None
+    counters = {}
+    for line in _read(proc / "diskstats").splitlines():
+        fields = line.split()
+        if len(fields) < 3 or fields[2] not in devices:
+            continue
+        if len(fields) < 10 or fields[2] in counters:
+            return None
+        try:
+            # Linux diskstats sectors are 512-byte units, independent of sector size.
+            major, minor, read, written = (int(fields[i]) for i in (0, 1, 5, 9))
+        except ValueError:
+            return None
+        if not all(0 <= v <= (1 << 64) - 1 for v in (major, minor, read, written)):
+            return None
+        counters[fields[2]] = (major, minor, read, written)
+    return counters if counters and counters.keys() == devices else None
+
+
 def _valid(key, value):
     return (type(value) in (float, int) and math.isfinite(value)
             and BOUNDS[key][0] <= value <= BOUNDS[key][1])
@@ -86,14 +130,30 @@ def _valid(key, value):
 class HostSampler:
     """One independent instance per sampling stream; no sleeps or commands."""
 
-    def __init__(self, proc="/proc", sys_root="/sys"):
+    def __init__(self, proc="/proc", sys_root="/sys", *, clock=time.monotonic):
         self.proc, self.sys_root = Path(proc), sys_root
+        self.clock = clock
         self.previous_cpu = None
+        self.previous_disks = None
 
     def sample(self):
         current = _cpu(self.proc)
         previous, self.previous_cpu = self.previous_cpu, current
         values = _memory(self.proc)
+        values.update(_filesystem())
+        now = self.clock()
+        disks = _physical_disks(self.proc, self.sys_root)
+        prior, self.previous_disks = self.previous_disks, (now, disks)
+        if prior is not None:
+            then, old = prior
+            elapsed = now - then
+            if elapsed > 0 and disks and old and disks.keys() == old.keys():
+                if all(v[:2] == old[k][:2] and v[2] >= old[k][2] and v[3] >= old[k][3]
+                       for k, v in disks.items()):
+                    values["physical_disk_read_bytes_per_sec"] = 512 * sum(
+                        v[2] - old[k][2] for k, v in disks.items()) / elapsed
+                    values["physical_disk_write_bytes_per_sec"] = 512 * sum(
+                        v[3] - old[k][3] for k, v in disks.items()) / elapsed
         if current is not None and previous is not None:
             delta = tuple(a - b for a, b in zip(current, previous))
             total = sum(delta)

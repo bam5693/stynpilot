@@ -42,6 +42,33 @@ class HostTelemetryTests(unittest.TestCase):
         self.cpu("10 0 10 80 0 0 0 0")
         self.assertNotIn("cpu_busy_percent", self.sampler.sample())
 
+    def test_disk_throughput_excludes_partitions_and_virtual_devices(self):
+        sysroot = self.root / "sys"
+        (sysroot / "block" / "sda" / "device").mkdir(parents=True)
+        (sysroot / "block" / "dm-0").mkdir()
+        now = [10]
+        sampler = HostSampler(self.root, sysroot, clock=lambda: now[0])
+        def diskstats(read, written, minor=0):
+            (self.root / "diskstats").write_text(
+                f"8 {minor} sda 1 0 {read} 0 1 0 {written} 0\n"
+                "8 1 sda1 1 0 9999 0 1 0 9999 0\n"
+                "253 0 dm-0 1 0 9999 0 1 0 9999 0\n")
+        diskstats(100, 200)
+        first = sampler.sample()
+        self.assertNotIn("physical_disk_read_bytes_per_sec", first)
+        self.assertGreaterEqual(first["root_filesystem_available_bytes"], 0)
+        now[0] = 12
+        diskstats(120, 240)
+        second = sampler.sample()
+        self.assertEqual(second["physical_disk_read_bytes_per_sec"], 5120)
+        self.assertEqual(second["physical_disk_write_bytes_per_sec"], 10240)
+        now[0] = 14
+        diskstats(1, 1)
+        self.assertNotIn("physical_disk_read_bytes_per_sec", sampler.sample())
+        now[0] = 16
+        diskstats(10, 10, minor=2)
+        self.assertNotIn("physical_disk_read_bytes_per_sec", sampler.sample())
+
     def test_invalid_pressure_and_memory_are_missing(self):
         (self.root / "meminfo").write_text("MemTotal: 100 kB\nMemAvailable: 110 kB\n")
         (self.root / "pressure" / "io").write_text("some avg10=nan\n")

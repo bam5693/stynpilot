@@ -489,7 +489,10 @@ class AuthorityTests(unittest.TestCase):
         auth = self.make(self.tmp / "stuck", self.machine, sandbox=lambda job, argv, ws, **k: ["env", "WORKSPACE=" + ws] + argv,
                          work_root=self.tmp / "stuckroot")
         got = auth.prepare(COMMIT, VERSION, "x")
-        self.assertEqual((got["state"], got["why"]), ("failed", "sandbox_did_not_stop"))
+        # An unverified stop is not a terminal failure: retain its recovery hold.
+        self.assertEqual((got["state"], got["why"]), ("building", "sandbox_did_not_stop"))
+        with self.assertRaisesRegex(AuthorityError, "previous_build_requires_cancellation"):
+            auth.prepare("d" * 40, VERSION, "x")
 
     def test_a_unit_whose_state_is_unknown_empty_or_unreadable_is_never_assumed_stopped(self):
         for state in ("", "unknown\n", "garbage", "deactivating"):

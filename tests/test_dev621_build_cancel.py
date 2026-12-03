@@ -66,6 +66,37 @@ class BuildCancelTests(unittest.TestCase):
         self.assertEqual(record["state"], "cancelled")
         self.assertEqual([c for c in self.machine.calls if c[0] != "/usr/bin/cat"][-1][:2], ["/usr/bin/git", "init"])
 
+    def test_cancel_while_constructing_command_prevents_launch(self):
+        original = self.auth.sandbox
+        def sandbox(job, argv, workspace, **kw):
+            self.auth.cancel_build(COMMIT, "claude")
+            return original(job, argv, workspace, **kw)
+        self.auth.sandbox = sandbox
+        record = self.auth.prepare(COMMIT, VERSION, "x", requested_by="claude")
+        self.assertEqual(record["state"], "cancelled")
+        self.assertFalse(any(c[:2] == ["/usr/bin/git", "init"] for c in self.machine.calls))
+
+    def test_cancel_after_build_result_before_terminal_record(self):
+        build = self.auth._build
+        def late_cancel(*args, **kw):
+            result = build(*args, **kw)
+            self.auth.cancel_build(COMMIT, "claude")
+            return result
+        self.auth._build = late_cancel
+        record = self.auth.prepare(COMMIT, VERSION, "x", requested_by="claude")
+        self.assertEqual(record["state"], "cancelled")
+        self.assertNotIn("sha256", record)
+
+    def test_unverified_stop_blocks_new_build_until_recovered(self):
+        self.machine.unit_state = "active"
+        record = self.auth.prepare(COMMIT, VERSION, "x", requested_by="claude")
+        self.assertEqual(record["state"], "building")
+        self.assertEqual(record["why"], "sandbox_did_not_stop")
+        with self.assertRaisesRegex(AuthorityError, "previous_build_requires_cancellation"):
+            self.auth.prepare("d" * 40, VERSION, "x")
+        self.machine.unit_state = "inactive"
+        self.assertEqual(self.auth.cancel_build(COMMIT, "owner")["state"], "cancelled")
+
     def test_a_ready_or_unknown_build_is_never_cancelled(self):
         self.assertEqual(self.auth.prepare(COMMIT, VERSION, "x")["state"], "ready")
         with self.assertRaisesRegex(AuthorityError, "no_build_running"):

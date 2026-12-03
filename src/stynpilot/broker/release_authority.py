@@ -78,12 +78,16 @@ class AuthorityError(Exception):
 HOST_NS = ["/usr/bin/nsenter", "--mount=/proc/1/ns/mnt", "--"]
 
 
-def default_run(argv, timeout, cwd=None, env=None, keep=20000):
+def default_run(argv, timeout, cwd=None, env=None, keep=20000, *, launch_guard=None, before_launch=None, on_poll=None):
     """(returncode, the LAST ``keep`` bytes of combined output). No shell. Output is bounded while it is read (a runaway build cannot
     fill this process's memory); when time runs out, the whole process group is killed (124)."""
+    from contextlib import nullcontext
     try:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env,
-                                start_new_session=True)
+        with launch_guard if launch_guard is not None else nullcontext():
+            if before_launch is not None:
+                before_launch()
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env,
+                                    start_new_session=True)
     except OSError:
         return 127, ""
     tail, size, timed_out = collections.deque(), 0, False
@@ -91,6 +95,8 @@ def default_run(argv, timeout, cwd=None, env=None, keep=20000):
     sel = selectors.DefaultSelector()
     sel.register(proc.stdout, selectors.EVENT_READ)
     while True:
+        if on_poll is not None:
+            on_poll()
         left = deadline - time.monotonic()
         if left <= 0:
             timed_out = True
@@ -108,7 +114,15 @@ def default_run(argv, timeout, cwd=None, env=None, keep=20000):
         # EOF on the pipe means every writer closed it, not that the command has reported its exit status: let it finish (bounded) BEFORE
         # the group is killed, or a command that succeeded could be recorded as killed.
         try:
-            code = proc.wait(max(0.1, deadline - time.monotonic()))          # the WHOLE remaining time: a quiet command is not cut short
+            while True:
+                remaining = max(0.1, deadline - time.monotonic())
+                try:
+                    code = proc.wait(min(remaining, 1.0) if on_poll is not None else remaining)
+                    break
+                except subprocess.TimeoutExpired:
+                    if on_poll is None or time.monotonic() >= deadline:
+                        raise
+                    on_poll()
         except subprocess.TimeoutExpired:
             code, timed_out = None, True                              # it really ran out of time: report 124, not a kill status
     try:
@@ -301,7 +315,16 @@ class Authority:
         if not self.keyfile.exists() or not self.tokenfile.exists():
             raise AuthorityError("release_authority_not_provisioned")
         lock = self._take_lock()                              # one build at a time, machine-wide
-        os.close(lock)
+        try:
+            self._check_unsettled_builds()
+        finally:
+            os.close(lock)
+
+    def _check_unsettled_builds(self):
+        for folder in (self.root / "builds").iterdir():
+            rec = self._state(folder.name) if _HEX40.fullmatch(folder.name) else None
+            if rec and rec.get("state") == "building":
+                raise AuthorityError("previous_build_requires_cancellation")
 
     def _take_lock(self):
         fd = os.open(self.root / "build.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -334,6 +357,11 @@ class Authority:
             raise AuthorityError("no_build_running_for_this_commit")
         marker = self._dir(commit) / self.CANCEL_FILE
         with self._cancel_guard:
+            current = self._state(commit)
+            if current is None or current.get("state") != "building" or (current.get("attempt"), current.get("started")) != (rec.get("attempt"), rec.get("started")):
+                raise AuthorityError("no_build_running_for_this_commit")
+            if by != "owner" and current.get("requested_by") not in (None, by):
+                raise AuthorityError("build_not_yours_to_cancel")
             if not marker.exists():
                 _write_private(marker, json.dumps({"by": by, "at": int(self.clock())}).encode(), replace=True)
             ours, unit = self._active == commit, self._unit
@@ -348,10 +376,11 @@ class Authority:
             raise AuthorityError("build_state_uncertain") from None
         try:
             rec = self._state(commit)
-            if rec is None or rec.get("state") != "building":
+            if rec is None or rec.get("state") != "building" or (rec.get("attempt"), rec.get("started")) != (current.get("attempt"), current.get("started")):
                 return self.status(commit)
             if rec.get("unit"):
                 self._stop_unit(rec["unit"])                            # an orphan from before a restart: verify it stopped
+            self._cleanup_work(commit)
             rec.update(state="cancelled", why="cancelled_on_request", finished=self.clock(), cancelled_by=by)
             self._save(commit, rec)
         finally:
@@ -372,6 +401,7 @@ class Authority:
         self.prepare_check(commit, version)
         lock = self._take_lock()
         try:
+            self._check_unsettled_builds()
             with self._cancel_guard:
                 self._active, self._unit = commit, None
             try:
@@ -386,7 +416,8 @@ class Authority:
         d = self._dir(commit)
         shutil.rmtree(d, ignore_errors=True)                     # (also removes an old cancel marker)
         d.mkdir(parents=True, mode=0o700)
-        record = {"state": "building", "commit": commit, "version": version, "started": self.clock()}
+        record = {"state": "building", "commit": commit, "version": version, "started": self.clock(),
+                  "attempt": secrets.token_hex(16)}
         if requested_by:
             record["requested_by"] = requested_by
         if source is not None:
@@ -398,9 +429,14 @@ class Authority:
         self.last_phase = None
         try:
             record.update(self._build(commit, version, d, source))
-            self._check_cancel(commit)                             # a cancel during the last step never yields "ready"
             record["state"] = "ready"
         except AuthorityError as failed:
+            if failed.code == "sandbox_did_not_stop":
+                # Keep the durable unit identity and hold; never claim cancellation while it may still run.
+                pending = self._state(commit)
+                pending.update(why=failed.code)
+                self._save(commit, pending)
+                return self.status(commit)
             if failed.code == "build_cancelled" or self._cancel_requested(commit):
                 record.update(state="cancelled", why="cancelled_on_request")
                 if self.last_phase:
@@ -411,8 +447,13 @@ class Authority:
                 record["detail"] = self.last_phase                  # the step that failed, its exit code and output tail
         except Exception as error:                       # a bug must never look like a good build
             record.update(state="failed", why="unexpected_%s" % type(error).__name__)
-        record["finished"] = self.clock()
-        self._save(commit, record)
+        with self._cancel_guard:
+            if self._cancel_requested(commit):
+                for key in ("sha256", "size", "reproducible", "tests_passed", "tests_failed", "tests_skipped"):
+                    record.pop(key, None)
+                record.update(state="cancelled", why="cancelled_on_request")
+            record["finished"] = self.clock()
+            self._save(commit, record)
         self._prune(keep=commit)
         return self.status(commit)
 
@@ -442,19 +483,32 @@ class Authority:
         if self.sandbox:
             job = hashlib.sha256(("%s|%s|%r|%s" % (commit, name, self.clock(), secrets.token_hex(4))).encode()).hexdigest()[:24]
             unit = "stynpilot-job-" + job + ".service"
-            with self._cancel_guard:                           # no step starts once a cancel is recorded
+            cmd = self.sandbox(job, argv, str(work), seconds=seconds, memory_mb=memory_mb, tasks=tasks, network=network)
+            with self._cancel_guard:
                 self._check_cancel(commit)
                 self._unit = unit
                 self._note_step(commit, name, unit)
-            cmd = self.sandbox(job, argv, str(work), seconds=seconds, memory_mb=memory_mb, tasks=tasks, network=network)
+            def stop_if_requested():
+                if self._cancel_requested(commit):
+                    try:
+                        self._stop_unit(unit)
+                    except AuthorityError:
+                        pass  # retry until the launcher exits; final stop is mandatory
             try:
-                result = self.run(cmd, seconds + 30, cwd=None, env=None)
+                if self.run is default_run:
+                    # Spawn the launcher under the same guard as cancellation. systemd may
+                    # receive its start request later: keep stopping the exact unit until
+                    # the launcher exits, then verify again before reporting cancellation.
+                    result = self.run(cmd, seconds + 30, cwd=None, env=None,
+                                      launch_guard=self._cancel_guard, before_launch=lambda: self._check_cancel(commit),
+                                      on_poll=stop_if_requested)
+                else:
+                    self._check_cancel(commit)
+                    result = self.run(cmd, seconds + 30, cwd=None, env=None)
             finally:
-                try:
-                    self._stop_unit(unit)                                                       # nothing may outlive the step
-                finally:
-                    with self._cancel_guard:
-                        self._unit = None
+                self._stop_unit(unit)  # retain identity if verification fails
+                with self._cancel_guard:
+                    self._unit = None
             self._check_cancel(commit)                         # stopped by a cancel: its result means nothing
             return result
         self._check_cancel(commit)
@@ -464,7 +518,9 @@ class Authority:
         return result
 
     def _stop_unit(self, name):
-        """Stop the unit and VERIFY it is gone; a unit that will not stop fails the build rather than being ignored."""
+        """Stop the exact build unit and VERIFY it is gone."""
+        if not re.fullmatch(r"stynpilot-job-[a-f0-9]{24}\.service", name or ""):
+            raise AuthorityError("sandbox_did_not_stop")
         for _ in range(2):
             self.run(["systemctl", "stop", name], 30)
             code, state = self.run(["systemctl", "is-active", name], 30)
@@ -499,9 +555,14 @@ class Authority:
                 self._prove_shared_work(commit, work)
             return self._build_in(commit, version, d, work, source)
         finally:
-            if mounted:
-                self.run(self.host_ns + ["/usr/bin/umount", "-l", str(work)], 30)
-            shutil.rmtree(work, ignore_errors=True)
+            if self._unit is None:  # a unit that could not be stopped may still use this area
+                self._cleanup_work(commit, mounted=mounted)
+
+    def _cleanup_work(self, commit, mounted=None):
+        work = (self.work_root / commit) if self.work_root else self._dir(commit) / "work"
+        if self.mount_work and mounted is not False:
+            self.run(self.host_ns + ["/usr/bin/umount", "-l", str(work)], 30)
+        shutil.rmtree(work, ignore_errors=True)
 
     def _prove_shared_work(self, commit, work):
         """Fail closed unless root's view of the work area is the tmpfs AND the sandbox sees the very same one: root writes a fresh

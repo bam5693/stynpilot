@@ -232,12 +232,17 @@ def render_summary(payload):
                  % str(i.get("key_id")),
                  "Nothing is signed or published before you approve. The signing key and the GitHub access never leave this computer.",
                  "This replaces only StyNpilot's own program files. Your settings, approvals and sign-in setup are not touched."]
+        local = i.get("host") == "forgejo-local"
+        if local:
+            lines[3] = lines[3].replace("the StyNpilot project's GitHub releases",
+                                        "THIS computer's own Forgejo (the StyNpilot repository you registered), not GitHub")
+            lines[4] = lines[4].replace("the GitHub access", "the Forgejo access")
         push = i.get("push")
         if isinstance(push, dict):
             lines.insert(1, "Built from this computer's own StyNpilot checkout (branch %s). Approving also pushes that exact "
-                            "commit to GitHub first: a normal, non-forced push that only succeeds if the branch is still at %s "
+                            "commit to %s first: a normal, non-forced push that only succeeds if the branch is still at %s "
                             "(%s). No other branch, tag or history is changed." % (
-                                str(push.get("branch")), str(push.get("expected_remote"))[:12],
+                                str(push.get("branch")), "this computer's Forgejo" if local else "GitHub", str(push.get("expected_remote"))[:12],
                                 "new branch" if push.get("expected_remote") == "0" * 40 else "its current commit"))
         if i.get("review_note"):
             lines.append("Reviewer note (written by an assistant, not verified by StyNpilot): %s" % str(i["review_note"]))

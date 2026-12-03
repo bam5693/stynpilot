@@ -74,6 +74,7 @@ class Upgrader:
     def __init__(self, executor, *, keys=None, fetch=None, launch=None, options=None):
         self.ex = executor
         self._keys, self.fetch, self.launch = keys, fetch or release.https_get, launch or self._systemd_launch
+        self.local_fetch = None                               # Dev64-C tests: replaces release_local.download
         o = options or {}
         self.root = Path(o.get("root", "/"))                  # where installed files live (tests use a fake root)
         self.dpkg_extra = list(o.get("dpkg_extra", []))       # e.g. ["--root=/x"] in a disposable test machine
@@ -156,7 +157,12 @@ class Upgrader:
 
     # -- 2. the package ---------------------------------------------------------------------------------
     def download(self, manifest, dest):
-        data = self.fetch(release.download_url(manifest), manifest["size"] + 1)
+        if release.local_origin_parts(manifest):
+            # Dev64-C: a release on this computer's own Forgejo (the SIGNED origin names the owner-registered repository).
+            from .release_local import download as local_download
+            data = (self.local_fetch or local_download)(self.ex.dir, manifest)
+        else:
+            data = self.fetch(release.download_url(manifest), manifest["size"] + 1)
         if len(data) != manifest["size"] or hashlib.sha256(data).hexdigest() != manifest["sha256"]:
             raise UpgradeRefused("download_does_not_match_signed_manifest")
         fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)

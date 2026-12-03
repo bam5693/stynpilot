@@ -3260,19 +3260,39 @@ class Executor:
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
 
-    def release_intent(self, commit, version, review_note="", push=None):
+    def release_intent(self, commit, version, review_note="", push=None, host=None):
         """What the owner would be asked to approve, derived ONLY from the installer's own verified build record.
-        Dev58 ``push`` = {"branch", "expected_remote"}: the same approval first pushes that exact commit (non-forced)."""
+        Dev58 ``push`` = {"branch", "expected_remote"}: the same approval first pushes that exact commit (non-forced).
+        Dev64-C ``host`` = "forgejo-local": publish to (and push to) this computer's own Forgejo instead of GitHub."""
+        from . import release_local
         authority = self._need_authority()
+        if host not in (None, "", "github", release_local.HOST):
+            raise ExecutionDenied("release_host_invalid")
+        local = host == release_local.HOST
         try:
-            if push is not None:
+            if local:
+                release_local.registration(self.dir)               # registered, unexpired, exact local repository
+            elif push is not None:
                 from .repo_push import Transport
                 if not Transport(self.dir).ready():
                     raise ExecutionDenied("git_push_credential_unavailable")
-                return authority.intent(commit, version, review_note, push=push)
-            return authority.intent(commit, version, review_note)
+            out = (authority.intent(commit, version, review_note, push=push) if push is not None
+                   else authority.intent(commit, version, review_note))
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
+        if local:
+            out["host"] = release_local.HOST
+        return out
+
+    def _publisher(self, intent):
+        """Dev64-C: where an approved release is published. GitHub (the authority itself) unless the intent says local."""
+        from . import release_local
+        if intent.get("host") == release_local.HOST:
+            try:
+                return release_local.LocalPublisher(self._need_authority(), self.dir)
+            except AuthorityError as refused:
+                raise ExecutionDenied(refused.code) from None
+        return self._need_authority()
 
     def _check_release_payload(self, payload):
         authority = self._need_authority()
@@ -3288,6 +3308,9 @@ class Executor:
         if type(want) is not dict:
             raise ExecutionDenied("plan_invalid_or_expired")
         push = want.get("push")
+        from . import release_local
+        if "host" in want and want["host"] != release_local.HOST:
+            raise ExecutionDenied("plan_invalid_or_expired")
         try:
             if push is None:
                 have = authority.intent(want.get("commit"), want.get("version"), want.get("review_note", ""))
@@ -3298,6 +3321,8 @@ class Executor:
                                         push={"branch": push.get("branch"), "expected_remote": push.get("expected_remote")})
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
+        if "host" in want:
+            have["host"] = want["host"]
         if have != want:
             raise ExecutionDenied("release_intent_does_not_match_the_verified_build")
         try:
@@ -3444,9 +3469,8 @@ class Executor:
                     raise ExecutionDenied("nothing_to_abandon")
                 remote = "no_github_release_was_created"
                 if tx["state"] in ("signed", "drafted", "uploaded"):
-                    authority = self._need_authority()
                     try:
-                        private = authority.still_private(tx["manifest"], tx.get("release_id"))
+                        private = self._publisher(tx["intent"]).still_private(tx["manifest"], tx.get("release_id"))
                     except Exception:                            # noqa: BLE001 - unknown is never "private"
                         raise ExecutionDenied("release_github_state_unknown_try_again_or_resume") from None
                     if not private:
@@ -3482,7 +3506,7 @@ class Executor:
         fingerprint, passkey = self._prove(rid, proof_token, challenge, "approve")
         self.runs.peek(challenge=challenge, request_id=rid, decision="approve")
         try:
-            authority.preflight(intent)
+            self._publisher(intent).preflight(intent)
             self._backup_records(rid)
             data = authority.package_bytes(intent["commit"])
             if len(data) != intent["size"] or hashlib.sha256(data).hexdigest() != intent["sha256"]:
@@ -3557,23 +3581,24 @@ class Executor:
             if tx["state"] == "reserved" and intent.get("push"):
                 self._release_push(intent)
                 at("pushed")
+            publisher = self._publisher(intent)                 # Dev64-C: GitHub, or this computer's Forgejo
             if tx["state"] in ("reserved", "pushed"):
                 note = ["Release approved on the owner's phone; built from commit %s." % intent["commit"][:12],
                         "Tests: %d passed, %d failed; the package built identically twice." % (intent["tests_passed"], intent["tests_failed"])]
-                manifest = authority.manifest_for(intent, note)
+                manifest = publisher.manifest_for(intent, note)
                 tx.update(manifest=manifest, signature=authority.sign(manifest))
                 at("signed")
             manifest, signature = tx["manifest"], tx["signature"]
             if tx["state"] == "signed":
-                tx["release_id"] = authority.draft(manifest, intent["commit"], rid)
+                tx["release_id"] = publisher.draft(manifest, intent["commit"], rid)
                 at("drafted")
             if tx["state"] == "drafted":
                 authority._inspect(self._tx_copy_path(rid), intent["version"])
                 data = self._tx_data(tx)                           # the actual bytes, against the approved hash and size, right now
-                authority.upload_and_verify(tx["release_id"], manifest, signature, data, intent["commit"], rid)
+                publisher.upload_and_verify(tx["release_id"], manifest, signature, data, intent["commit"], rid)
                 at("uploaded")
             if tx["state"] == "uploaded":
-                authority.make_public(tx["release_id"], manifest, signature, self._tx_data(tx), intent["commit"], rid)
+                publisher.make_public(tx["release_id"], manifest, signature, self._tx_data(tx), intent["commit"], rid)
                 at("published")
             unit, installed = self._release_start_upgrade(tx, manifest, signature)
             at("started")
@@ -3600,11 +3625,23 @@ class Executor:
         if hashlib.sha256(bundle).hexdigest() != push["bundle_sha256"]:
             raise AuthorityError("source_bundle_changed")
         transport = Transport(self.dir)
+        send = transport.publish
+        from . import release_local
+        if intent.get("host") == release_local.HOST:
+            # Dev64-C: push to the owner-registered local Forgejo repository (Dev64-A2 path, loopback-gated sandbox).
+            from . import publishing
+            try:
+                data = publishing.require_current(publishing.record(self.dir, "stynpilot", release_local.DESTINATION))
+            except publishing.PublishRefused as refused:
+                raise AuthorityError("local_release_" + refused.code) from None
+
+            def send(bundle, branch, commit, expected):
+                transport.publish_project(bundle, data, branch, commit, expected)
         try:
-            transport.publish(bundle, push["branch"], commit, push["expected_remote"])
+            send(bundle, push["branch"], commit, push["expected_remote"])
         except repo_git.WorkspaceError as first:
             try:
-                transport.publish(bundle, push["branch"], commit, commit)
+                send(bundle, push["branch"], commit, commit)
             except repo_git.WorkspaceError:
                 raise ExecutionDenied("release_push_" + str(first.code if hasattr(first, "code") else first)[:40]) from None
 

@@ -1189,9 +1189,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                               "approve, sign, or touch the signing key or GitHub access. For a LOCAL-FIRST build also give "
                               "branch (the one it was built from) and expected_remote (that branch's current commit on GitHub, "
                               "40 zeros if new): the same single approval then first pushes the exact commit there, "
-                              "non-forced."))
+                              "non-forced. Dev64: host='forgejo-local' publishes to (and pushes to) this computer's own Forgejo "
+                              "repository the owner registered as StyNpilot destination 'local', instead of GitHub."))
     def request_release(device_id: str, commit: str, version: str, review_note: str = "", branch: str = "",
-                        expected_remote: str = "") -> dict:
+                        expected_remote: str = "", host: str = "") -> dict:
         def work(owner):
             if type(commit) is not str or not _COMMIT.fullmatch(commit):
                 raise WorkspaceError("commit_invalid")
@@ -1199,9 +1200,9 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                 if not branch or type(expected_remote) is not str or not _COMMIT.fullmatch(expected_remote):
                     raise WorkspaceError("release_push_binding_invalid")
                 intent = broker.release_intent(commit, version, review_note,
-                                               {"branch": branch, "expected_remote": expected_remote})
+                                               {"branch": branch, "expected_remote": expected_remote}, host=host or None)
             else:
-                intent = broker.release_intent(commit, version, review_note)
+                intent = broker.release_intent(commit, version, review_note, host=host or None)
             proposer = ctx.proposer
             expires = now() + timedelta(minutes=50)
             payload = {"kind": "release", "owner": owner, "device": device_id, "intent": intent,

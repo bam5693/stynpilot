@@ -274,11 +274,13 @@ class BrokerService:
             if op == "release_status":
                 return {"ok": True, "result": self.executor.release_status(message.get("commit"))}
             if op == "release_intent":
+                host = {"host": message["host"]} if message.get("host") else {}      # Dev64-C: "forgejo-local"
                 if message.get("push") is not None:
                     return {"ok": True, "result": self.executor.release_intent(
-                        message.get("commit"), message.get("version"), message.get("review_note", ""), push=message["push"])}
+                        message.get("commit"), message.get("version"), message.get("review_note", ""), push=message["push"],
+                        **host)}
                 return {"ok": True, "result": self.executor.release_intent(message.get("commit"), message.get("version"),
-                                                                           message.get("review_note", ""))}
+                                                                           message.get("review_note", ""), **host)}
             if op == "release_abandon":
                 if not self._busy.acquire(blocking=False):
                     return {"ok": False, "error": "busy"}
@@ -728,10 +730,12 @@ class BrokerClient:
     def release_status(self, commit):
         return self._ask({"op": "release_status", "commit": commit}, 30)["result"]
 
-    def release_intent(self, commit, version, review_note="", push=None):
+    def release_intent(self, commit, version, review_note="", push=None, host=None):
         message = {"op": "release_intent", "commit": commit, "version": version, "review_note": review_note}
         if push is not None:
             message["push"] = push
+        if host:
+            message["host"] = host
         return self._ask(message, 30)["result"]
 
     def runner_admin(self, payload, proof, challenge):

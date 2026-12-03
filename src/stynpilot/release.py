@@ -50,6 +50,9 @@ _STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 _NOTE = re.compile(r"[ -~]{1,160}\Z")
 _FIELDS = {"schema", "package", "version", "tag", "asset", "sha256", "size", "git_commit", "from_min", "created",
            "notes"}
+# Dev64: a release published to this computer's own Forgejo carries a SIGNED origin naming the owner-registered local
+# repository. Manifests without it are GitHub releases exactly as before (old releases stay valid).
+_ORIGIN = re.compile(r"forgejo-local:([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9][A-Za-z0-9._-]{0,99})\Z")
 
 
 class ReleaseError(Exception):
@@ -64,8 +67,11 @@ def canonical(manifest):
 
 def validate_manifest(manifest):
     """The manifest, if and only if it has exactly the expected shape. Returns it unchanged."""
-    if type(manifest) is not dict or set(manifest) != _FIELDS:
+    if type(manifest) is not dict or set(manifest) not in (_FIELDS, _FIELDS | {"origin"}):
         raise ReleaseError("manifest_invalid")
+    if "origin" in manifest and (type(manifest["origin"]) is not str or _ORIGIN.fullmatch(manifest["origin"]) is None
+                                 or any(p in (".", "..") or p.endswith(".") for p in local_origin_parts(manifest))):
+        raise ReleaseError("manifest_invalid_origin")
 
     def text(name, regex):
         value = manifest[name]
@@ -94,9 +100,21 @@ def validate_manifest(manifest):
     return manifest
 
 
+def local_origin_parts(manifest):
+    """(owner, repository) of a Dev64 local-Forgejo release, or () for a GitHub release."""
+    match = _ORIGIN.fullmatch(manifest.get("origin") or "") if type(manifest.get("origin", "")) is str else None
+    return match.groups() if match else ()
+
+
+def local_origin(owner, repository):
+    return "forgejo-local:%s/%s" % (owner, repository)
+
+
 def download_url(manifest):
     """Built here, from pinned parts. The manifest cannot name another host, repository or path."""
     validate_manifest(manifest)
+    if "origin" in manifest:
+        raise ReleaseError("manifest_origin_is_local")              # never fetched from GitHub (broker/release_local)
     return "https://%s/%s/releases/download/%s/%s" % (RELEASE_HOST, REPOSITORY, manifest["tag"], manifest["asset"])
 
 

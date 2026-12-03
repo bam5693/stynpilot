@@ -352,6 +352,31 @@ class LabBrokerTests(unittest.TestCase):
         self.assertNotIn("synthetic-value", evidence["text"])
         self.assertIn("passed", evidence["text"])
 
+    def test_managed_lab_report_is_retained_and_client_scoped(self):
+        self.jobs.enroll("assistant")
+        backend = lab.SystemdLab(cgroups=self.root / "synthetic-cgroups")
+        backend.ready = Mock(return_value=True)
+        backend.start = Mock()
+        backend.stop = Mock()
+        backend.idle = Mock(return_value=False)
+        self.jobs.backend = backend
+        with patch.object(lab, "JobTelemetry") as factory:
+            tracker = factory.return_value
+            tracker.report.return_value = {"schema": 1, "job": {"samples": 2}}
+            job = self.jobs.start("assistant", lab.REPOSITORY, COMMIT, DIGEST, lab.PROFILE)["id"]
+            self.assertEqual(factory.call_args.kwargs["job"].unit, "stynpilot-lab-" + job + ".service")
+            tracker.start.assert_called_once()
+            folder = self.jobs._folder(job)
+            vault._write_atomic(folder, "result", json.dumps(
+                {"state": "passed", "exit_code": 0, "output": "ok",
+                 "commit": COMMIT, "scenario": lab.PROFILE}).encode())
+            backend.idle.return_value = True
+            self.jobs.reconcile()
+            tracker.finish.assert_called_once()
+            self.assertEqual(self.jobs.status("assistant", job)["performance"], tracker.report.return_value)
+            self.assertEqual(self.jobs.jobs("other")["jobs"], [])
+            self.assertFalse(managed_activity.held(self.root))
+
     def test_cancel_keeps_intent_if_the_cgroup_is_unverified_and_restart_finishes_it(self):
         self.jobs.enroll("assistant")
         job = self.start()["result"]["id"]

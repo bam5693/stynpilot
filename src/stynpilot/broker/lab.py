@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 
 from .. import dev_lab_policy, dev_lab_source, dev_lab_worker, managed_activity, release, vault
+from ..job_performance import JobTelemetry
+from ..job_cgroup_telemetry import JobSampler
 
 REPOSITORY = release.REPOSITORY
 PROFILE = "offline_normal"
@@ -163,6 +165,7 @@ class LabJobs:
         self.backend, self.clock, self.memory = backend or SystemdLab(), clock, memory
         self.grants = self.root / "grants.json"
         self.guest = guest                         # broker.lab_guest.GuestCache, or None (guest jobs unavailable)
+        self._performance = {}                     # only the current installer-owned lab job
 
     # -- Dev43 re-review 3: the installer's own KVM guest lab -----------------------------------------
     def guest_status(self, client):
@@ -337,6 +340,13 @@ class LabJobs:
             raise LabError(code) from None
         row["state"] = "running"
         _write(folder / "job.json", row)
+        if isinstance(self.backend, SystemdLab):
+            try:
+                telemetry = JobTelemetry(job, job=JobSampler(job, root=self.backend.cgroups, kind="lab"))
+                telemetry.start()
+                self._performance[job] = telemetry
+            except Exception:
+                pass  # optional telemetry must never change launch or settlement
         return self._public(row)
 
     def _request_stop(self, row, reason):
@@ -386,6 +396,13 @@ class LabJobs:
                 vault._write_atomic(folder, "evidence", clean[:dev_lab_worker.OUTPUT_LIMIT].encode())
                 row.update(state=result["state"], exit_code=result.get("exit_code"))
             row["ended"] = self.clock()
+            telemetry = self._performance.pop(current, None)
+            if telemetry is not None:
+                try:
+                    telemetry.finish()
+                    row["performance"] = telemetry.report()
+                except Exception:
+                    row["performance"] = None
             _write(folder / "job.json", row)
         for name in ("source.tar", "result", "seed.iso", "payload.iso"):
             (folder / name).unlink(missing_ok=True)

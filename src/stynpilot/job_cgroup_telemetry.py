@@ -75,11 +75,13 @@ class JobSampler:
     identity, this sampler never attaches to a replacement.
     """
 
-    def __init__(self, job_id, root="/sys/fs/cgroup", clock=time.monotonic):
+    def __init__(self, job_id, root="/sys/fs/cgroup", clock=time.monotonic, *, kind="runner"):
         if type(job_id) is not str or not _ID.fullmatch(job_id):
             raise ValueError("invalid managed job ID")
         self.root = Path(root)
-        self.unit = "stynpilot-job-" + job_id + ".service"
+        if kind not in ("runner", "lab"):
+            raise ValueError("invalid managed job kind")
+        self.unit = ("stynpilot-job-" if kind == "runner" else "stynpilot-lab-") + job_id + ".service"
         self.clock = clock
         self.identity = None
         self.previous = None

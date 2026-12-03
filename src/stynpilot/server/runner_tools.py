@@ -1150,10 +1150,25 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         def work(owner):
             if type(commit) is not str or not _COMMIT.fullmatch(commit):
                 raise WorkspaceError("commit_invalid")
+            client = ctx.proposer.client if ctx.proposer is not None else None
             if branch:
-                return broker.release_prepare(commit, version, branch)
-            return broker.release_prepare(commit, version)
+                return broker.release_prepare(commit, version, branch, client=client)
+            return broker.release_prepare(commit, version, client=client)
         return run("commander_prepare_stynpilot_release", device_id, work, write=True)
+
+    @server.tool(name="commander_cancel_stynpilot_build", title="Stop a release build", annotations=WORKS,
+                 description=("Dev62.1: stop a release BUILD you started (commander_prepare_stynpilot_release) that is still "
+                              "building. The current step's sandbox is stopped and verified gone; the build ends as "
+                              "'cancelled' and cleans up. A finished build and any approved release are never touched (for a "
+                              "stalled approved release use commander_abandon_stynpilot_release)."))
+    def cancel_build(device_id: str, commit: str) -> dict:
+        def work(owner):
+            if type(commit) is not str or not _COMMIT.fullmatch(commit):
+                raise WorkspaceError("commit_invalid")
+            if ctx.proposer is None:
+                raise WorkspaceError("not_authorized")
+            return broker.release_build_cancel(commit, ctx.proposer.client)
+        return run("commander_cancel_stynpilot_build", device_id, work, write=True)
 
     @server.tool(name="stynpilot_release_status", title="Progress of a release build", annotations=READ_ONLY,
                  description=("state (not_started, building, ready, failed), and when finished: package SHA-256, size, test counts, whether "

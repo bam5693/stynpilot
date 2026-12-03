@@ -262,10 +262,15 @@ class BrokerService:
                                                                               message.get("challenge"), message.get("decision"),
                                                                               **kwargs)}
             if op == "release_prepare":
+                extra = {"client": message["client"]} if message.get("client") is not None else {}
                 if message.get("branch") is not None:
                     return {"ok": True, "result": self.executor.release_prepare(message.get("commit"), message.get("version"),
-                                                                                branch=message.get("branch"))}
-                return {"ok": True, "result": self.executor.release_prepare(message.get("commit"), message.get("version"))}
+                                                                                branch=message.get("branch"), **extra)}
+                return {"ok": True, "result": self.executor.release_prepare(message.get("commit"), message.get("version"),
+                                                                            **extra)}
+            if op == "release_build_cancel":
+                return {"ok": True, "result": self.executor.release_build_cancel(message.get("commit"),
+                                                                                 client=message.get("client"))}
             if op == "release_status":
                 return {"ok": True, "result": self.executor.release_status(message.get("commit"))}
             if op == "release_intent":
@@ -691,11 +696,16 @@ class BrokerClient:
     def release_abandon(self, request_id):
         return self._ask({"op": "release_abandon", "request_id": request_id}, 60)["result"]
 
-    def release_prepare(self, commit, version, branch=None):
+    def release_prepare(self, commit, version, branch=None, client=None):
         message = {"op": "release_prepare", "commit": commit, "version": version}
         if branch is not None:
             message["branch"] = branch
+        if client is not None:
+            message["client"] = client
         return self._ask(message, 60)["result"]
+
+    def release_build_cancel(self, commit, client):
+        return self._ask({"op": "release_build_cancel", "commit": commit, "client": client}, 150)["result"]
 
     def restore_preview(self, archive):
         return self._ask({"op": "restore_preview", "archive": archive}, 120)["result"]

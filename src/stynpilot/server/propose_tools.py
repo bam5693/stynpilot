@@ -41,6 +41,7 @@ REQUEST_TOOLS = ("commander_software_catalog", "commander_software_search", "com
 # The runner tools that change anything (request, edit files, run, cancel) need workspace.propose too.
 RUNNER_WRITE_TOOLS = frozenset({"commander_prepare_stynpilot_release", "commander_request_stynpilot_release",
                                 "commander_resume_stynpilot_release", "commander_abandon_stynpilot_release",
+                                "commander_cancel_stynpilot_build",
                                 "commander_request_passkey_enrollment", "commander_request_passkey_revocation",
                                 "commander_request_runner_setup", "commander_request_workspace_authorization",
                                 "commander_request_workspace_removal", "commander_request_project_access", "workspace_pull_project", "workspace_write", "workspace_edit", "workspace_edit_batch", "workspace_move",

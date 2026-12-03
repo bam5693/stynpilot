@@ -3136,11 +3136,30 @@ class Executor:
                 path, {"version": version}, self.upgrader.installed_version())
         return self.authority
 
-    def release_prepare(self, commit, version, branch=None):
+    def release_prepare(self, commit, version, branch=None, client=None):
         """GREEN: start building and verifying a release from an exact commit (background). Nothing is signed or published.
         Dev58: with ``branch`` the source is the owner's shared checkout itself (that branch must point at ``commit``),
-        so nothing has to be on GitHub before the owner's single release approval."""
-        return self._prepare_verification(commit, version, allow_current=False, branch=branch)
+        so nothing has to be on GitHub before the owner's single release approval. Dev62.1 ``client``: who asked (only
+        that assistant, or the owner, may cancel the build)."""
+        return self._prepare_verification(commit, version, allow_current=False, branch=branch, client=client)
+
+    def release_build_cancel(self, commit, client=None, by_owner=False):
+        """Dev62.1: stop a running release BUILD (never an approved release: see release_abandon). The assistant that
+        started it may cancel it; the owner may cancel any build."""
+        authority = self._need_authority()
+        try:
+            state = authority.status(commit)
+        except AuthorityError as refused:
+            raise ExecutionDenied(refused.code) from None
+        if not by_owner:
+            if type(client) is not str or not lab.CLIENT.fullmatch(client):
+                raise ExecutionDenied("runner_call_invalid")
+            if state.get("requested_by") != client:
+                raise ExecutionDenied("build_not_yours_to_cancel")
+        try:
+            return authority.cancel_build(commit, "owner" if by_owner else client)
+        except AuthorityError as refused:
+            raise ExecutionDenied(refused.code) from None
 
     def _local_release_source(self, commit, branch):
         from .. import repo_git
@@ -3156,7 +3175,7 @@ class Executor:
             raise ExecutionDenied(getattr(error, "code", None) or "release_source_export_failed") from None
         return {"branch": branch, "bundle": bundle}
 
-    def _prepare_verification(self, commit, version, *, allow_current, branch=None):
+    def _prepare_verification(self, commit, version, *, allow_current, branch=None, client=None):
         self._no_lab_activity()
         authority = self._need_authority()
         if self._pending_release():                       # a pending release's inputs must not change under it
@@ -3179,8 +3198,8 @@ class Executor:
                 if self._builds:
                     raise ExecutionDenied("another_build_is_running")
                 source = self._local_release_source(commit, branch) if branch is not None else None
-                thread = threading.Thread(target=self._build_in_background, args=(commit, version, installed, source),
-                                          daemon=True)
+                thread = threading.Thread(target=self._build_in_background,
+                                          args=(commit, version, installed, source, client), daemon=True)
                 self._builds[commit] = thread
                 thread.start()
         except UpgradeRefused as refused:
@@ -3189,12 +3208,13 @@ class Executor:
             raise ExecutionDenied(refused.code) from None
         return {"state": "building"}
 
-    def _build_in_background(self, commit, version, installed, source=None):
+    def _build_in_background(self, commit, version, installed, source=None, client=None):
         try:
+            extra = {"requested_by": client} if client else {}
             if source is None:
-                self.authority.prepare(commit, version, installed)
+                self.authority.prepare(commit, version, installed, **extra)
             else:
-                self.authority.prepare(commit, version, installed, source=source)
+                self.authority.prepare(commit, version, installed, source=source, **extra)
         except Exception:
             pass                                               # the record (written by prepare) says what happened
 
@@ -3390,7 +3410,7 @@ class Executor:
                 if tx["state"] in ("signed", "drafted", "uploaded"):
                     authority = self._need_authority()
                     try:
-                        private = authority.still_private(tx["manifest"])
+                        private = authority.still_private(tx["manifest"], tx.get("release_id"))
                     except Exception:                            # noqa: BLE001 - unknown is never "private"
                         raise ExecutionDenied("release_github_state_unknown_try_again_or_resume") from None
                     if not private:

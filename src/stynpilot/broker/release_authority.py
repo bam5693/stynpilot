@@ -31,6 +31,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -198,6 +199,12 @@ class Authority:
         self.fetch = fetch or default_fetch
         self.retain_lab_source = retain_lab_source
         self.last_phase = None
+        # Dev62.1 build cancellation: which build THIS process runs and the exact sandbox unit of its current step. The
+        # guard makes "check the cancel marker, then start a step" and "set the marker, then stop the step" exclusive, so a
+        # cancel can never slip between the check and the launch of a new step.
+        self._cancel_guard = threading.Lock()
+        self._active = None                     # commit being built here
+        self._unit = None                       # the sandbox unit of the step running now
         self.keyfile, self.tokenfile = self.root / "signing-ed25519.pem", self.root / "github-token"
 
     # -- console-provisioned secrets ------------------------------------------------------------------------------------
@@ -274,9 +281,12 @@ class Authority:
         rec = self._state(commit)
         if rec is None:
             return {"state": "not_started"}
-        return {k: rec[k] for k in ("state", "version", "why", "sha256", "size", "tests_passed", "tests_failed", "tests_skipped",
-                                    "reproducible", "commit", "started", "finished", "detail", "lab_source_sha256", "checkout_bundle_sha256",
-                                    "source") if k in rec}
+        out = {k: rec[k] for k in ("state", "version", "why", "sha256", "size", "tests_passed", "tests_failed", "tests_skipped",
+                                   "reproducible", "commit", "started", "finished", "detail", "lab_source_sha256", "checkout_bundle_sha256",
+                                   "source", "phase", "requested_by", "stopped_at", "cancelled_by") if k in rec}
+        if rec.get("state") == "building" and self._cancel_requested(commit):
+            out["cancel_requested"] = True
+        return out
 
     def prepare_check(self, commit, version):
         """Refuse an unusable request up front (before any background work)."""
@@ -302,7 +312,59 @@ class Authority:
             raise AuthorityError("another_build_is_running") from None
         return fd
 
-    def prepare(self, commit, version, installed_version, source=None):
+    # -- Dev62.1: cancelling a build ----------------------------------------------------------------------------------
+    CANCEL_FILE = "cancel-requested"
+
+    def _cancel_requested(self, commit):
+        return (self._dir(commit) / self.CANCEL_FILE).exists()
+
+    def _check_cancel(self, commit):
+        if self._cancel_requested(commit):
+            raise AuthorityError("build_cancelled")
+
+    def cancel_build(self, commit, by):
+        """Stop the build of ``commit``: durably mark it, then stop exactly the sandbox unit of the step running now and
+        verify it is gone. The build itself then ends as 'cancelled' at its next check, releasing its work area and lock as
+        usual. A finished build (ready or failed) is never touched; neither is any approved release transaction (builds
+        and releases are separate). After a restart of the installer, a build left 'building' with no builder holding the
+        build lock is closed as cancelled once its recorded step unit is verified stopped; if the lock is held by
+        something this process does not know, nothing is guessed (build_state_uncertain)."""
+        rec = self._state(commit) if type(commit) is str and _HEX40.fullmatch(commit) else None
+        if rec is None or rec.get("state") != "building":
+            raise AuthorityError("no_build_running_for_this_commit")
+        marker = self._dir(commit) / self.CANCEL_FILE
+        with self._cancel_guard:
+            if not marker.exists():
+                _write_private(marker, json.dumps({"by": by, "at": int(self.clock())}).encode(), replace=True)
+            ours, unit = self._active == commit, self._unit
+            if ours and unit:
+                self._stop_unit(unit)                                   # raises sandbox_did_not_stop if it won't
+        if ours:
+            return dict(self.status(commit), cancel_requested=True,
+                        note="Stopping: the build ends at its current step and cleans up.")
+        try:
+            lock = self._take_lock()
+        except AuthorityError:
+            raise AuthorityError("build_state_uncertain") from None
+        try:
+            rec = self._state(commit)
+            if rec is None or rec.get("state") != "building":
+                return self.status(commit)
+            if rec.get("unit"):
+                self._stop_unit(rec["unit"])                            # an orphan from before a restart: verify it stopped
+            rec.update(state="cancelled", why="cancelled_on_request", finished=self.clock(), cancelled_by=by)
+            self._save(commit, rec)
+        finally:
+            os.close(lock)
+        return self.status(commit)
+
+    def _note_step(self, commit, name, unit):
+        rec = self._state(commit)
+        if rec is not None and rec.get("state") == "building":
+            rec.update(phase=name, unit=unit)
+            self._save(commit, rec)
+
+    def prepare(self, commit, version, installed_version, source=None, requested_by=None):
         """Build and verify (synchronous; the installer runs it in the background). Records the outcome; raises nothing for a
         failed build - the record says why. Only one build runs at a time and only the most recent few are kept.
         Dev58 ``source`` = {"branch", "bundle"}: build from a full-history bundle of that branch of the owner's shared
@@ -310,15 +372,23 @@ class Authority:
         self.prepare_check(commit, version)
         lock = self._take_lock()
         try:
-            return self._prepare_locked(commit, version, source)
+            with self._cancel_guard:
+                self._active, self._unit = commit, None
+            try:
+                return self._prepare_locked(commit, version, source, requested_by)
+            finally:
+                with self._cancel_guard:
+                    self._active, self._unit = None, None
         finally:
             os.close(lock)
 
-    def _prepare_locked(self, commit, version, source=None):
+    def _prepare_locked(self, commit, version, source=None, requested_by=None):
         d = self._dir(commit)
-        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(d, ignore_errors=True)                     # (also removes an old cancel marker)
         d.mkdir(parents=True, mode=0o700)
         record = {"state": "building", "commit": commit, "version": version, "started": self.clock()}
+        if requested_by:
+            record["requested_by"] = requested_by
         if source is not None:
             bundle = source["bundle"]
             vault._write_atomic(d, "source.bundle", bundle)
@@ -328,10 +398,16 @@ class Authority:
         self.last_phase = None
         try:
             record.update(self._build(commit, version, d, source))
+            self._check_cancel(commit)                             # a cancel during the last step never yields "ready"
             record["state"] = "ready"
         except AuthorityError as failed:
-            record.update(state="failed", why=failed.code)
-            if self.last_phase and self.last_phase.get("code") != 0:
+            if failed.code == "build_cancelled" or self._cancel_requested(commit):
+                record.update(state="cancelled", why="cancelled_on_request")
+                if self.last_phase:
+                    record["stopped_at"] = self.last_phase.get("phase")
+            else:
+                record.update(state="failed", why=failed.code)
+            if record["state"] == "failed" and self.last_phase and self.last_phase.get("code") != 0:
                 record["detail"] = self.last_phase                  # the step that failed, its exit code and output tail
         except Exception as error:                       # a bug must never look like a good build
             record.update(state="failed", why="unexpected_%s" % type(error).__name__)
@@ -364,14 +440,28 @@ class Authority:
 
     def _phase_run(self, commit, name, argv, work, seconds, network, memory_mb, tasks, env):
         if self.sandbox:
-            job = hashlib.sha256(("%s|%s|%r" % (commit, name, self.clock())).encode()).hexdigest()[:24]
+            job = hashlib.sha256(("%s|%s|%r|%s" % (commit, name, self.clock(), secrets.token_hex(4))).encode()).hexdigest()[:24]
+            unit = "stynpilot-job-" + job + ".service"
+            with self._cancel_guard:                           # no step starts once a cancel is recorded
+                self._check_cancel(commit)
+                self._unit = unit
+                self._note_step(commit, name, unit)
             cmd = self.sandbox(job, argv, str(work), seconds=seconds, memory_mb=memory_mb, tasks=tasks, network=network)
             try:
-                return self.run(cmd, seconds + 30, cwd=None, env=None)
+                result = self.run(cmd, seconds + 30, cwd=None, env=None)
             finally:
-                self._stop_unit("stynpilot-job-" + job + ".service")                           # nothing may outlive the step
+                try:
+                    self._stop_unit(unit)                                                       # nothing may outlive the step
+                finally:
+                    with self._cancel_guard:
+                        self._unit = None
+            self._check_cancel(commit)                         # stopped by a cancel: its result means nothing
+            return result
+        self._check_cancel(commit)
         base = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0", "HOME": str(work)}
-        return self.run(self.build_prefix + argv, seconds, cwd=str(work), env=dict(base, **(env or {})))
+        result = self.run(self.build_prefix + argv, seconds, cwd=str(work), env=dict(base, **(env or {})))
+        self._check_cancel(commit)
+        return result
 
     def _stop_unit(self, name):
         """Stop the unit and VERIFY it is gone; a unit that will not stop fails the build rather than being ignored."""
@@ -833,13 +923,34 @@ class Authority:
             "body": "Built from commit %s and signed after owner approval.\n%s" % (commit, self._marker(rid))})
         return self._json(status, body, ok=(201,))["id"]
 
-    def still_private(self, manifest):
+    MAX_RELEASE_PAGES = 10
+
+    def still_private(self, manifest, release_id=None):
         """Dev62: is the release for this manifest's tag provably NOT public? True only when GitHub answers that the tag
-        does not exist and every release for it is still a draft. Any doubt (network, odd reply) raises: callers fail closed."""
+        does not exist, this transaction's own release (``release_id``, checked directly) is still a draft, and EVERY
+        release listed for the tag is a draft. Dev62.1 review: the listing is read page by page to the end; more pages
+        than we read, a network error or an odd reply raise, so callers fail closed."""
         tag = manifest["tag"]
         if self.tag_commit(tag) is not None:
             return False
-        return all(r.get("draft") is True for r in self._releases(tag))
+        if release_id is not None:
+            status, body = self._api("GET", "%s/releases/%d" % (self._base(), int(release_id)))
+            if status == 200:
+                if self._json(status, body).get("draft") is not True:
+                    return False
+            elif status != 404:                                   # 404: that draft no longer exists, so it is not public
+                raise AuthorityError("github_status_%d" % status)
+        for page in range(1, self.MAX_RELEASE_PAGES + 1):
+            url = "%s/releases?per_page=100" % self._base() + ("" if page == 1 else "&page=%d" % page)
+            status, body = self._api("GET", url)
+            listed = self._json(status, body)
+            if type(listed) is not list:
+                raise AuthorityError("github_reply_invalid")
+            if any(r.get("tag_name") == tag and r.get("draft") is not True for r in listed):
+                return False
+            if len(listed) < 100:
+                return True
+        raise AuthorityError("github_release_list_too_long_to_prove_private")
 
     def _assets(self, release_id):
         status, body = self._api("GET", "%s/releases/%d" % (self._base(), release_id))

@@ -908,7 +908,7 @@ class OneApprovalTests(tu.UpgradeTests):
     def test_an_unknown_github_state_refuses_and_a_private_draft_is_abandoned(self):
         tx = self._stalled_at("uploaded")
         real = self.executor.authority.still_private
-        self.executor.authority.still_private = lambda manifest: (_ for _ in ()).throw(OSError("offline"))
+        self.executor.authority.still_private = lambda manifest, release_id=None: (_ for _ in ()).throw(OSError("offline"))
         self.assertIn("github_state_unknown", self.expect_denied(self.executor.release_abandon, self.rid))
         self.executor.authority.still_private = real
         done = self.executor.release_abandon(self.rid)
@@ -916,6 +916,32 @@ class OneApprovalTests(tu.UpgradeTests):
         self.assertFalse(done["release_published"])
         self.assertNotIn("source_push", done)
         self.assertTrue(self.http.releases[tx["release_id"]]["draft"])
+
+    def test_privacy_is_proved_page_by_page_and_by_the_transactions_own_release(self):
+        tx = self._stalled_at("uploaded")
+        authority = self.executor.authority
+        real_http = authority.http
+        pages = []
+
+        def paged(method, url, headers, body, max_bytes=0):
+            if "/releases?per_page=100" in url:
+                pages.append(url)
+                if "&page=" not in url:                             # a full first page: there may be more
+                    filler = [{"tag_name": "v0.0.%d" % i, "draft": False} for i in range(100)]
+                    return 200, json.dumps(filler).encode()
+                return 200, json.dumps([{"tag_name": tx["manifest"]["tag"], "draft": False}]).encode()
+            return real_http(method, url, headers, body, max_bytes)
+        authority.http = paged
+        self.assertFalse(authority.still_private(tx["manifest"], tx["release_id"]))   # public on page 2
+        self.assertEqual(len(pages), 2)
+        authority.http = lambda method, url, headers, body, max_bytes=0: (
+            (200, json.dumps([{"tag_name": "x", "draft": True}] * 100).encode()) if "per_page" in url
+            else real_http(method, url, headers, body, max_bytes))
+        with self.assertRaisesRegex(AuthorityError, "too_long_to_prove_private"):
+            authority.still_private(tx["manifest"], tx["release_id"])
+        authority.http = real_http
+        self.http.releases[tx["release_id"]]["draft"] = False          # its own release is public (not yet tagged)
+        self.assertFalse(authority.still_private(tx["manifest"], tx["release_id"]))
 
     def test_a_source_push_is_reported_not_hidden(self):
         self.interrupted()

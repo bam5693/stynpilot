@@ -1305,7 +1305,13 @@ class JobRunner:
         from .selftest import run_selftest
         return run_selftest(self)
 
+    @staticmethod
+    def unit_accounting(unit, *, since):
+        from .. import unit_accounting
+        return unit_accounting.read(unit, since=since)
+
     def _pump(self, job_id, proc, seconds, local=False):
+        launched = time.time()
         folder = self.dir / "jobs" / job_id
         folder.mkdir(mode=0o700)
         out = os.open(folder / "out.log", os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -1359,7 +1365,20 @@ class JobRunner:
             if telemetry is not None:
                 telemetry.finish()
             # Do not launch repair in parallel with a possibly surviving job.
-            if not isinstance(self.backend, SystemdBackend) or self.backend.stopped(job_id, proc.pid):
+            quiesced = not isinstance(self.backend, SystemdBackend) or self.backend.stopped(job_id, proc.pid)
+            if telemetry is not None:
+                # Dev66: systemd's whole-lifetime totals, read only once the unit is confirmed stopped (proc.wait alone
+                # is not proof). Bounded; never changes the job's outcome.
+                try:
+                    if quiesced:
+                        accounting = self.unit_accounting("stynpilot-job-%s.service" % job_id, since=launched)
+                    else:
+                        accounting = {"source": "systemd_unit_resources", "complete": False,
+                                      "error": "unit_not_confirmed_stopped"}
+                    telemetry.attach_unit_accounting(accounting)
+                except Exception:
+                    pass
+            if quiesced:
                 self._repair(job_id, local)
         finally:
             timer.cancel()

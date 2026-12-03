@@ -328,6 +328,8 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         # how much it can use
         "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=%d%%" % cpu_quota,
         "KillMode=control-group", "TimeoutStopSec=5",
+        # Dev66: accounting only (no limit, no access): systemd records whole-lifetime CPU, memory peak and I/O totals.
+        "CPUAccounting=yes", "MemoryAccounting=yes", "IOAccounting=yes",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
     if coding is not None:
         relay, binary = coding

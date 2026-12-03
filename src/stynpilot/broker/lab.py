@@ -84,6 +84,7 @@ class SystemdLab:
                                   + str(folder / "dispatch") + ":/run/stynpilot-lab-dispatch"),
             "StandardOutput": "append:" + str(folder / "result"),
             "StandardError": "journal", "LimitFSIZE": "64M", "LimitCORE": "0",
+            "CPUAccounting": "yes", "MemoryAccounting": "yes", "IOAccounting": "yes",   # Dev66: totals only
         }
         command = ["/usr/bin/systemd-run", "--quiet", "--collect", "--service-type=exec", "--unit=" + name]
         command.extend("--property=" + key + "=" + value for key, value in props.items())
@@ -350,6 +351,11 @@ class LabJobs:
                 pass  # optional telemetry must never change launch or settlement
         return self._public(row)
 
+    @staticmethod
+    def unit_accounting(unit, *, since):
+        from .. import unit_accounting
+        return unit_accounting.read(unit, since=since)
+
     def _request_stop(self, row, reason):
         folder = self._folder(row["id"])
         (folder / "dispatch").unlink(missing_ok=True)
@@ -401,13 +407,17 @@ class LabJobs:
             if telemetry is not None:
                 try:
                     telemetry.finish()
+                    # Dev66: quiescence is proven above, so systemd's whole-lifetime record for the unit exists. It
+                    # gives the workload's real start-to-stop time, separate from the sampler's (later) settlement.
+                    telemetry.attach_unit_accounting(self.unit_accounting(_name(current),
+                                                                          since=row["started"]))
                     row["performance"] = telemetry.report()
                 except Exception:
                     row["performance"] = None
             if row.get("performance") is None:
                 try:
                     checkpoint = _read(folder / "performance-checkpoint.json", 16384)
-                    if isinstance(checkpoint, dict) and checkpoint.get("schema") == 1:
+                    if isinstance(checkpoint, dict) and checkpoint.get("schema") in (1, 2):
                         row["performance"] = {**checkpoint, "sampling_finished": False}
                 except (OSError, ValueError, vault.VaultError):
                     pass

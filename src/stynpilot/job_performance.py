@@ -80,6 +80,7 @@ class JobTelemetry:
         self.next_checkpoint = self.started
         self.checkpoint_failures = 0
         self.last_checkpoint_elapsed = None
+        self.unit_accounting = None
 
     def sample(self, *, terminal=False):
         if self.stop_event.is_set():
@@ -180,15 +181,41 @@ class JobTelemetry:
                 self.finished = ended
                 self.sampler_joined = self.thread is None or not self.thread.is_alive()
 
+    def attach_unit_accounting(self, accounting):
+        """Dev66: systemd's own whole-lifetime totals for the unit (see unit_accounting), recorded after the sampler has
+        frozen. Accepted once; samples are never changed by it."""
+        with self.lock:
+            if self.unit_accounting is None and isinstance(accounting, dict):
+                self.unit_accounting = dict(accounting)
+
+    def _totals(self):
+        acc = self.unit_accounting
+        if not acc or acc.get("complete") is not True:
+            return None
+        cpu = acc.get("cpu_usage_nsec")
+        return {"source": acc.get("source"), "cpu_seconds": round(cpu / 1e9, 6) if type(cpu) is int else None,
+                "memory_peak_bytes": acc.get("memory_peak_bytes"),
+                "memory_swap_peak_bytes": acc.get("memory_swap_peak_bytes"),
+                "io_read_bytes": acc.get("io_read_bytes"), "io_write_bytes": acc.get("io_write_bytes"),
+                "io_complete": acc.get("io_complete") is True,
+                "runtime_seconds": acc.get("unit_active_seconds"), "runtime_kind": acc.get("runtime_kind")}
+
     def report(self):
         with self.lock:
-            return {"schema": 1, "sample_interval_seconds": self.interval,
+            totals = self._totals()
+            return {"schema": 2, "sample_interval_seconds": self.interval,
                     "elapsed_seconds": max(0, (self.finished if self.finished is not None
                                                else self.clock()) - self.started),
                     "sampling_finished": self.finished is not None and self.sampler_joined is True,
                     "collection_frozen": self.finished is not None,
                     "elapsed_kind": "sampler_lifecycle_not_workload_runtime",
-                    "coverage_complete": False,  # no authoritative full-lifetime accounting yet
+                    # Totals are complete only when systemd's whole-lifetime record was read; the time series of
+                    # samples stays best-effort (first and last moments are never sampled) and says so.
+                    "coverage_complete": totals is not None,
+                    "totals": totals,
+                    "workload_runtime_seconds": totals["runtime_seconds"] if totals else None,
+                    "samples_coverage": "best_effort_interval_samples",
+                    "unit_accounting": self.unit_accounting,
                     "coverage": {"first_host_sample_seconds": self.first_host_elapsed,
                                  "last_host_sample_seconds": self.last_host_elapsed,
                                  "first_job_sample_seconds": self.first_job_elapsed,

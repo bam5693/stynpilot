@@ -2282,9 +2282,22 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             url = publishing.check_url(target, url)
         except publishing.PublishRefused as error:
             return {"ok": False, "error": error.code}
+
+        def source(_):                     # the approval binds the exact registered local repository
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            listed = broker.runner("publish_destinations", {"client": ctx.client, "project": project})
+            match = [d for d in listed.get("destinations", [])
+                     if d["destination"] == "local" and d["provider"] == publishing.LOCAL and not d.get("expired")]
+            if len(match) != 1:
+                raise RequestError("local_repository_not_registered")
+            return match[0]["url"]
+        found = run("mirror.request-copy", device_id, source, write=False)
+        if not found.get("ok"):
+            return found
         return _publish_request(device_id, "mirror.request-copy", "forgejo_mirror_add", "%s.%s" % (project, target),
-                                {"project": project, "target": target, "url": url, "interval_hours": interval_hours},
-                                "mirror-%s-%s" % (project, target))
+                                {"project": project, "target": target, "url": url, "interval_hours": interval_hours,
+                                 "source_url": found["result"]}, "mirror-%s-%s" % (project, target))
 
     def remove_mirror_copy(device_id, project, target):
         return _publish_request(device_id, "mirror.request-copy-remove", "forgejo_mirror_remove",

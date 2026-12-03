@@ -123,7 +123,7 @@ class ManifestTests(Base):
         tampered = dict(self.manifest, origin="forgejo-local:someone/else")
         with self.assertRaisesRegex(release.ReleaseError, "signature_not_trusted"):
             release.verify(tampered, self.signature, keys)
-        legacy = {k: v for k, v in self.manifest.items() if k != "origin"}            # old GitHub releases stay valid
+        legacy = {k: v for k, v in self.manifest.items() if k not in ("origin", "repository_id")}   # old GitHub shape
         release.validate_manifest(legacy)
         self.assertTrue(release.download_url(legacy).startswith("https://github.com/"))
         with self.assertRaisesRegex(release.ReleaseError, "origin_is_local"):
@@ -249,6 +249,20 @@ class DownloadTests(PublishTests):
         self.publish()
         data = release_local.download(self.state, self.manifest, http=self.forgejo)
         self.assertEqual(hashlib.sha256(data).hexdigest(), self.manifest["sha256"])
+
+    def test_installer_checks_the_signed_repository_id(self):
+        self.publish()
+        self.assertEqual(self.manifest["repository_id"], 7)
+        self.forgejo.repo_id = 8                                                     # same name, another repository
+        with self.assertRaisesRegex(release.ReleaseError, "not_the_signed_one"):
+            release_local.download(self.state, self.manifest, http=self.forgejo)
+        self.forgejo.repo_id, self.forgejo.private = 7, False
+        with self.assertRaisesRegex(release.ReleaseError, "not_private"):
+            release_local.download(self.state, self.manifest, http=self.forgejo)
+        legacy_local = {k: v for k, v in self.manifest.items() if k != "repository_id"}   # earlier local shape stays valid
+        release.validate_manifest(legacy_local)
+        with self.assertRaises(release.ReleaseError):
+            release.validate_manifest({k: v for k, v in self.manifest.items() if k != "origin"})  # id needs an origin
 
     def test_installer_refusals(self):
         rid = self.pub.draft(self.manifest, COMMIT, RID)

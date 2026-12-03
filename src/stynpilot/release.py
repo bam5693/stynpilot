@@ -67,8 +67,12 @@ def canonical(manifest):
 
 def validate_manifest(manifest):
     """The manifest, if and only if it has exactly the expected shape. Returns it unchanged."""
-    if type(manifest) is not dict or set(manifest) not in (_FIELDS, _FIELDS | {"origin"}):
+    if type(manifest) is not dict or set(manifest) not in (_FIELDS, _FIELDS | {"origin"},
+                                                           _FIELDS | {"origin", "repository_id"}):
         raise ReleaseError("manifest_invalid")
+    if "repository_id" in manifest and (type(manifest["repository_id"]) is not int
+                                        or not 0 < manifest["repository_id"] < 2 ** 53):
+        raise ReleaseError("manifest_invalid_repository_id")      # Dev64: Forgejo's own id of the signed origin
     if "origin" in manifest and (type(manifest["origin"]) is not str or _ORIGIN.fullmatch(manifest["origin"]) is None
                                  or any(p in (".", "..") or p.endswith(".") for p in local_origin_parts(manifest))):
         raise ReleaseError("manifest_invalid_origin")

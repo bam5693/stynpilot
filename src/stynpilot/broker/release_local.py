@@ -197,7 +197,8 @@ class LocalPublisher:
             raise AuthorityError("manifest_would_be_refused_%s" % str(error)[:40]) from None
 
     def manifest_for(self, intent, notes):
-        manifest = dict(self.authority.manifest_for(intent, notes), origin=self.origin)
+        rid = self.binding["repository_id"] if self.binding is not None else self.repository()["id"]
+        manifest = dict(self.authority.manifest_for(intent, notes), origin=self.origin, repository_id=rid)
         release.validate_manifest(manifest)
         return manifest
 
@@ -353,6 +354,10 @@ def download(state, manifest, *, http=None):
         owner, repo, token = registration(state)
         if not parts or (parts[0].lower(), parts[1].lower()) != (owner.lower(), repo.lower()):
             raise release.ReleaseError("release_origin_is_not_the_registered_local_repository")
+        if "repository_id" in manifest:          # the SAME private repository, not just the same name
+            live = LocalPublisher(None, state, http=http).repository()
+            if live["id"] != manifest["repository_id"]:
+                raise release.ReleaseError("local_release_repository_is_not_the_signed_one")
         base = "/api/v1/repos/%s/%s" % (_q(owner), _q(repo))
         status, body = http("GET", "%s/tags/%s" % (base, _q(manifest["tag"])), token)
         if status != 200 or (json.loads(body.decode()).get("commit") or {}).get("sha") != manifest["git_commit"]:

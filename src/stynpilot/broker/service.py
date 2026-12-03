@@ -464,6 +464,7 @@ class BrokerService:
         if getattr(self.executor, "dir", None) is not None and getattr(self.executor, "runs", None) is not None:
             threading.Thread(target=self._watch_power, args=(sock,), name="stynpilot-power", daemon=True).start()
             threading.Thread(target=self._watch_fans, args=(sock,), name="stynpilot-fans", daemon=True).start()
+            threading.Thread(target=self._watch_mirrors, args=(sock,), name="stynpilot-mirrors", daemon=True).start()
         last_repository_cleanup = 0
         slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         with selectors.DefaultSelector() as listeners:
@@ -526,6 +527,20 @@ class BrokerService:
         if outcome:
             logging.getLogger("stynpilot.power").warning("planned power change: %s", outcome)
         return outcome
+
+    def _watch_mirrors(self, sock, *, interval=None):
+        """Dev64-D: the only thing that makes Forgejo push the private GitHub/GitLab copies (its own timer and on-commit
+        pushes are off): checked pushes for changed or due projects, about every 5 minutes."""
+        from . import forgejo_mirrors
+        log = logging.getLogger("stynpilot.mirrors")
+        while sock.fileno() >= 0:
+            time.sleep(interval or forgejo_mirrors.SUPERVISE_SECONDS)
+            try:
+                for row in forgejo_mirrors.supervise(self.executor.dir):
+                    if not row.get("pushed") or row.get("removed_public_copies"):
+                        log.warning("private copy of %s: %s", row.get("project"), row.get("why") or row)
+            except Exception as error:                  # noqa: BLE001 - keep supervising; nothing is pushed on error
+                log.warning("mirror supervision error: %s", type(error).__name__)
 
     def _watch_fans(self, sock, *, interval=2.0):
         """Dev46: restore anything left from before a restart, then supervise every temporary fan change."""

@@ -19,14 +19,18 @@ GL_URL = "https://gitlab.com/cstivers56/stynpilot-copy.git"
 class FakeForgejo:
     def __init__(self):
         self.mirrors, self.calls, self.down = [], [], False
+        self.repo = {"id": 7, "full_name": "coty/stynpilot", "private": True, "updated_at": "t1"}
+        self.post_reply = None                       # e.g. (500, b"") to simulate an ambiguous create
 
     def __call__(self, method, path, token, body=None, content_type=None, max_bytes=2_000_000):
         from stynpilot.broker.release_authority import AuthorityError
         self.calls.append((method, path, json.loads(body) if body else None))
         if self.down:
             raise AuthorityError("local_forgejo_unreachable")
-        assert token == LOCAL_TOKEN and path.startswith("/api/v1/repos/coty/stynpilot/")
+        assert token == LOCAL_TOKEN and path.startswith("/api/v1/repos/coty/stynpilot")
         rest = path[len("/api/v1/repos/coty/stynpilot"):]
+        if rest == "" and method == "GET":
+            return 200, json.dumps(self.repo).encode()
         if rest.startswith("/push_mirrors?") and method == "GET":
             return 200, json.dumps(self.mirrors).encode()
         if rest == "/push_mirrors" and method == "POST":
@@ -35,7 +39,7 @@ class FakeForgejo:
                    "interval": data["interval"], "sync_on_commit": data["sync_on_commit"], "last_update": None,
                    "last_error": ""}
             self.mirrors.append(row)
-            return 201, json.dumps(row).encode()
+            return self.post_reply or (201, json.dumps(row).encode())
         m = re.fullmatch(r"/push_mirrors/(.+)", rest)
         if m and method == "DELETE":
             before = len(self.mirrors)
@@ -51,6 +55,8 @@ class FakeTargets:
 
     def __init__(self):
         self.repos = {"bam5693/stynpilot-copy": [True, True], "cstivers56/stynpilot-copy": [True, True]}
+        self.ids = {"bam5693/stynpilot-copy": 101, "cstivers56/stynpilot-copy": 202}
+        self.empty = {"bam5693/stynpilot-copy": True, "cstivers56/stynpilot-copy": True}
         self.down = False
 
     def __call__(self, target, path, token, timeout=30):
@@ -58,16 +64,20 @@ class FakeTargets:
             raise fm.MirrorError("mirror_target_unreachable")
         if target == "github":
             name = path[len("/repos/"):]
+            if name.endswith("/branches?per_page=1"):
+                name = name[:-len("/branches?per_page=1")]
+                return 200, ([] if self.empty[name] else [{"name": "main"}])
             if name not in self.repos:
                 return 404, None
             private, push = self.repos[name]
-            return 200, {"full_name": name, "private": private, "visibility": "private" if private else "public",
-                         "permissions": {"push": push}}
+            return 200, {"id": self.ids[name], "full_name": name, "private": private, "size": 0 if self.empty[name] else 5,
+                         "visibility": "private" if private else "public", "permissions": {"push": push}}
         name = path[len("/api/v4/projects/"):].replace("%2F", "/")
         if name not in self.repos:
             return 404, None
         private, push = self.repos[name]
-        return 200, {"path_with_namespace": name, "visibility": "private" if private else "public",
+        return 200, {"id": self.ids[name], "path_with_namespace": name, "empty_repo": self.empty[name],
+                     "visibility": "private" if private else "public",
                      "permissions": {"project_access": {"access_level": 40 if push else 20}}}
 
 
@@ -84,7 +94,7 @@ class Base(unittest.TestCase):
         p = {"kind": "runner", "action": action, "name": "stynpilot.%s" % target, "owner": "o", "device": "d",
              "client": "claude", "project": "stynpilot", "target": target, "expires_at": "2026-12-03T15:00:00Z"}
         if action == fm.ADD:
-            p.update(url=url, interval_hours=hours)
+            p.update(url=url, interval_hours=hours, source_url="http://127.0.0.1:3000/coty/stynpilot.git")
         return p
 
     def add(self, target="github", url=GH_URL, token=GH_TOKEN):
@@ -99,14 +109,16 @@ class RequestTests(Base):
                              ({"url": "http://github.com/a/b.git"}, "url_invalid"),
                              ({"interval_hours": 0}, "interval_invalid"), ({"interval_hours": 169}, "interval_invalid"),
                              ({"target": "pi", "name": "stynpilot.pi"}, "request_invalid"),
-                             ({"name": "other.github"}, "request_invalid"), ({"extra": 1}, "request_invalid")):
+                             ({"name": "other.github"}, "request_invalid"), ({"extra": 1}, "request_invalid"),
+                             ({"source_url": "http://127.0.0.1:3000/a/b/c.git"}, "source_invalid")):
             with self.subTest(change=change), self.assertRaisesRegex(fm.MirrorError, code):
                 fm.check(dict(self.payload(), **change))
 
     def test_phone_text(self):
         text = "\n".join(render_summary(self.payload()))
-        for needle in ("automatic private copy of project stynpilot on github", GH_URL, "every 8 hours", "PRIVATE",
-                       "stops automatically", "Nothing is ever deleted on this computer"):
+        for needle in ("automatic private copy of project stynpilot on github", GH_URL, "every 8 hours", "NEW, EMPTY",
+                       "copying to it stops at the next check; what was already copied stays there",
+                       "Nothing is ever deleted on this computer", "http://127.0.0.1:3000/coty/stynpilot.git"):
             self.assertIn(needle, text)
         self.assertIn("is not deleted", "\n".join(render_summary(self.payload(action=fm.REMOVE))))
 
@@ -114,10 +126,10 @@ class RequestTests(Base):
 class AddTests(Base):
     def test_a_private_target_gets_a_forgejo_push_mirror(self):
         done = self.add()
-        self.assertEqual((done["remote_name"], done["private_verified"]), ("remote_mirror_0", True))
+        self.assertEqual((done["remote_name"], done["private_verified"], done["supervised"]), ("remote_mirror_0", True, True))
         (method, path, body), = [c for c in self.forgejo.calls if c[0] == "POST"]
         self.assertEqual(body, {"remote_address": GH_URL, "remote_username": "x-access-token", "remote_password": GH_TOKEN,
-                                "interval": "8h0m0s", "sync_on_commit": True})
+                                "interval": "0", "sync_on_commit": False})           # Forgejo never pushes on its own
         path = self.state / fm.FOLDER / "stynpilot--github.json"
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.add("gitlab", GL_URL, GL_TOKEN)
@@ -130,6 +142,15 @@ class AddTests(Base):
         self.api.repos["bam5693/stynpilot-copy"] = [True, False]
         with self.assertRaisesRegex(fm.MirrorError, "cannot_push"):
             self.add()
+        self.api.repos["bam5693/stynpilot-copy"] = [True, True]
+        self.api.empty["bam5693/stynpilot-copy"] = False                       # an existing repository: never overwritten
+        with self.assertRaisesRegex(fm.MirrorError, "not_empty"):
+            self.add()
+        self.api.empty["bam5693/stynpilot-copy"] = True
+        self.forgejo.repo["private"] = False                                    # the source must be private too
+        with self.assertRaisesRegex(fm.MirrorError, "not_private"):
+            self.add()
+        self.forgejo.repo["private"] = True
         with self.assertRaisesRegex(fm.MirrorError, "token_does_not_match"):
             self.add(token=GL_TOKEN)
         self.api.down = True
@@ -155,9 +176,48 @@ class WatchTests(Base):
     def test_status_and_sync(self):
         self.add()
         (row,) = fm.status(self.state, api=self.api, http=self.forgejo)
-        self.assertEqual((row["private"], row["mirror"], row["interval"]), (True, "present", "8h0m0s"))
+        self.assertEqual((row["private"], row["mirror"], row["supervised"]), (True, "present", True))
         self.assertNotIn("token", json.dumps(row))
         self.assertTrue(fm.sync_now(self.state, "stynpilot", "github", api=self.api, http=self.forgejo)["sync_requested"])
+
+    def test_one_unknown_copy_holds_every_push_of_the_project(self):
+        self.add()
+        self.add("gitlab", GL_URL, GL_TOKEN)
+        self.api.ids["cstivers56/stynpilot-copy"] = 999                         # replaced by another repository
+        with self.assertRaisesRegex(fm.MirrorError, "no_push_gitlab_mirror_target_identity_changed"):
+            fm.sync_now(self.state, "stynpilot", "github", api=self.api, http=self.forgejo)
+        self.assertFalse(any(c[1].endswith("/push_mirrors-sync") for c in self.forgejo.calls))
+        self.api.ids["cstivers56/stynpilot-copy"] = 202
+        self.forgejo.repo["id"] = 70                                            # the source replaced
+        with self.assertRaisesRegex(fm.MirrorError, "source_repository_changed"):
+            fm.sync_now(self.state, "stynpilot", "github", api=self.api, http=self.forgejo)
+        self.assertFalse(any(c[1].endswith("/push_mirrors-sync") for c in self.forgejo.calls))
+
+    def test_supervisor_pushes_on_change_or_when_due_and_only_then(self):
+        self.add()
+        first = fm.supervise(self.state, api=self.api, http=self.forgejo, now=1000)     # never synced: due
+        self.assertTrue(first[0]["pushed"])
+        self.assertEqual(fm.supervise(self.state, api=self.api, http=self.forgejo, now=1300), [])   # nothing new
+        self.forgejo.repo["updated_at"] = "t2"                                   # a change: pushed at the next pass
+        self.assertTrue(fm.supervise(self.state, api=self.api, http=self.forgejo, now=1600)[0]["pushed"])
+        self.assertTrue(fm.supervise(self.state, api=self.api, http=self.forgejo, now=1600 + 8 * 3600)[0]["pushed"])
+        self.api.down = True
+        self.forgejo.repo["updated_at"] = "t3"
+        held = fm.supervise(self.state, api=self.api, http=self.forgejo, now=40000)
+        self.assertEqual(held[0]["pushed"], False)
+        self.assertEqual(sum(c[1].endswith("/push_mirrors-sync") for c in self.forgejo.calls), 3)
+
+    def test_ambiguous_create_is_reconciled_not_duplicated(self):
+        self.forgejo.post_reply = (500, b"")
+        done = self.add()
+        self.assertEqual(done["remote_name"], "remote_mirror_0")
+        self.assertEqual(len(self.forgejo.mirrors), 1)
+
+    def test_error_text_is_redacted(self):
+        text = fm.redact_error("push to https://x-access-token:github_pat_ABC@github.com/a/b.git failed; token=abc "
+                               + "f" * 40)
+        for secret in ("github_pat_ABC", "https://", "token=abc", "f" * 40):
+            self.assertNotIn(secret, text)
 
     def test_a_target_that_turned_public_loses_its_mirror_at_once(self):
         self.add()
@@ -166,6 +226,12 @@ class WatchTests(Base):
         self.assertEqual((row["private"], row["mirror"]), (False, "removed_target_became_public"))
         self.assertEqual(self.forgejo.mirrors, [])
         self.assertIsNone(fm.record(self.state, "stynpilot", "github"))
+
+    def test_public_is_public_even_without_push_rights(self):
+        self.add()
+        self.api.repos["bam5693/stynpilot-copy"] = [False, False]
+        (row,) = fm.status(self.state, api=self.api, http=self.forgejo)
+        self.assertEqual((row["private"], row["mirror"]), (False, "removed_target_became_public"))
 
     def test_sync_refuses_and_removes_a_public_target(self):
         self.add()
@@ -179,7 +245,7 @@ class WatchTests(Base):
         self.add()
         self.api.down = True
         (row,) = fm.status(self.state, api=self.api, http=self.forgejo)
-        self.assertEqual(row["private"], "unknown")
+        self.assertEqual((row["private"], row["pushes"]), ("unknown", "held_until_checks_pass"))
         self.assertEqual(len(self.forgejo.mirrors), 1)                         # not removed on a mere outage
         with self.assertRaises(fm.MirrorError):
             fm.sync_now(self.state, "stynpilot", "github", api=self.api, http=self.forgejo)
@@ -234,7 +300,7 @@ class ExecutorTests(t62.ExecutorFlowTests if t62 else unittest.TestCase):
         p = {"kind": "runner", "action": action, "name": "stynpilot.github", "owner": "owner", "device": t62.DEVICE,
              "client": "claude", "project": "stynpilot", "target": "github", "expires_at": self.expires()}
         if action == fm.ADD:
-            p.update(url=GH_URL, interval_hours=8)
+            p.update(url=GH_URL, interval_hours=8, source_url="http://127.0.0.1:3000/coty/stynpilot.git")
         return p
 
     def test_add_status_sync_remove(self):

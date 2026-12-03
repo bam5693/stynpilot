@@ -1090,6 +1090,8 @@ class Executor:
             return self._check_power_button_payload(payload)
         if action in ("publish_destination", "publish_destination_remove", "project_publish"):
             return self._check_publishing_payload(payload)
+        if action in ("forgejo_mirror_add", "forgejo_mirror_remove"):
+            return self._check_forgejo_mirror_payload(payload)
         if action == OWNER_STOP:
             return self._check_owner_stop(payload)
         if action in ("repository_mirror_sync", "mirror_destination"):
@@ -1516,6 +1518,29 @@ class Executor:
             raise ExecutionDenied("plan_invalid_or_expired")
         if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
             raise ExecutionDenied("publish_decision_unavailable")
+        return payload
+
+    def _check_forgejo_mirror_payload(self, payload):
+        """Dev64-D: a private GitHub/GitLab copy made by this computer's Forgejo (add: token typed on the phone)."""
+        from . import forgejo_mirrors
+        if (payload.get("owner") != self.owner or payload.get("device") != self.device
+                or not {"kind", "action", "name", "owner", "device", "expires_at"} <= set(payload)
+                or type(payload.get("client")) is not str or not lab.CLIENT.fullmatch(payload["client"])):
+            raise ExecutionDenied("forgejo_mirror_request_invalid")
+        try:
+            forgejo_mirrors.check(payload)
+        except forgejo_mirrors.MirrorError as error:
+            raise ExecutionDenied(error.code) from None
+        if self.passkeys is None:
+            raise ExecutionDenied("forgejo_mirror_unavailable")
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise ExecutionDenied("forgejo_mirror_request_invalid") from None
+        if not 0 < (expires - datetime.now(timezone.utc)).total_seconds() <= 3600:
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if self.runs.status(payload_hash(payload)[0])["state"] != "not_started":
+            raise ExecutionDenied("forgejo_mirror_decision_unavailable")
         return payload
 
     def _publish_source_allowed(self, payload):
@@ -1959,6 +1984,17 @@ class Executor:
                 result = {"ok": False, "stopped": "repository_credential_write_unverified"}
             self._record_result(rid, "done" if result["ok"] else "failed", result)
             return result
+        if payload["action"] == "forgejo_mirror_add":
+            from . import forgejo_mirrors
+            try:
+                result = {"ok": True, "action": payload["action"],
+                          **forgejo_mirrors.add(self.dir, forgejo_mirrors.check(payload), credential)}
+            except forgejo_mirrors.MirrorError as error:
+                result = {"ok": False, "action": payload["action"], "stopped": error.code}
+            except (OSError, vault.VaultError, ValueError):
+                result = {"ok": False, "action": payload["action"], "stopped": "forgejo_mirror_record_unverified"}
+            self._record_result(rid, "done" if result["ok"] else "failed", result)
+            return result
         if payload["action"] == "mirror_destination":
             from . import mirror
             try:
@@ -2114,6 +2150,13 @@ class Executor:
                 return {"ok": False, "action": action, "stopped": getattr(error, "code", "tool_install_failed"),
                         "changed_anything": False}
             return {"ok": True, "action": action, "tool": payload["name"], **done}
+        if action == "forgejo_mirror_remove":
+            from . import forgejo_mirrors
+            try:
+                return {"ok": True, "action": action, **forgejo_mirrors.remove(self.dir, payload["project"],
+                                                                              payload["target"])}
+            except forgejo_mirrors.MirrorError as error:
+                return {"ok": False, "action": action, "stopped": error.code}
         if action == "repository_mirror_sync":
             from . import mirror
             from .repo_push import Transport
@@ -2963,6 +3006,21 @@ class Executor:
             if not visible(path):
                 raise ExecutionDenied("workspace_not_authorized")
             return jobs.check_edit_idle(path)
+        if call in ("forgejo_mirrors", "forgejo_mirror_sync"):
+            # Dev64-D GREEN: status of the private GitHub/GitLab copies (privacy re-checked; a public target loses its
+            # mirror at once) and "push now" (after the same check). Nothing else can be changed from here.
+            from . import forgejo_mirrors, publishing
+            shape = ({"client"}, {"client", "project"}) if call == "forgejo_mirrors" else ({"client", "project", "target"},)
+            if set(args) not in shape or ("project" in args and not publishing.valid_project(args["project"])):
+                raise ExecutionDenied("runner_call_invalid")
+            try:
+                if call == "forgejo_mirrors":
+                    return {"mirrors": forgejo_mirrors.status(self.dir, args.get("project"))}
+                if args["target"] not in forgejo_mirrors.TARGETS:
+                    raise ExecutionDenied("runner_call_invalid")
+                return forgejo_mirrors.sync_now(self.dir, args["project"], args["target"])
+            except forgejo_mirrors.MirrorError as error:
+                raise ExecutionDenied(error.code) from None
         if call == "forgejo_local_check":
             # Dev64 GREEN: the loopback-only sandbox, no credential, proves its own confinement (repo_push.loopback_gate).
             from .repo_push import Transport

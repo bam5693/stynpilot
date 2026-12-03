@@ -232,9 +232,9 @@ class ApprovalFlow:
             required = "software_publisher_requires_passkey"
         if approve.get("elevated"):
             required = "elevated_install_requires_passkey"
-        if payload.get("action") in ("mirror_destination", "publish_destination"):
+        if payload.get("action") in ("mirror_destination", "publish_destination", "forgejo_mirror_add"):
             required = "repository_credential_requires_passkey"
-        if payload.get("action") in ("project_publish", "publish_destination_remove"):
+        if payload.get("action") in ("project_publish", "publish_destination_remove", "forgejo_mirror_remove"):
             required = "project_publish_requires_passkey"
         if payload.get("action") in ("local_ai_contain", "local_ai_contain_rollback"):
             required = "local_ai_containment_requires_passkey"
@@ -257,7 +257,7 @@ class ApprovalFlow:
                 "native_packages": approve.get("native_packages", []),
                 "repository_credential": payload.get("action") in gitlab_service.SECRET_ACTIONS,
                 "credential_provider": {gitlab_service.INSTALL: "gitlab", "mirror_destination": "forgejo",
-                                        "publish_destination": "publish"}.get(
+                                        "publish_destination": "publish", "forgejo_mirror_add": "publish"}.get(
                     payload.get("action"), "github"),
                 "passkey": passkey, "status_url": "/approve/status/" + request_id, "view": view, "csrf": csrf, "request_id": request_id, "kind": payload.get("kind", "install"),
                 "summary": list(approve["summary"]), "summary_sha256": approve["summary_sha256"],

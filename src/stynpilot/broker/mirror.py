@@ -41,7 +41,7 @@ def credential_validator(action):
     from .repo_push import credential_digest
     from .publishing import token_digest
     return {gitlab_service.INSTALL: gitlab_service.digest, DESTINATION: pi_digest,
-            "publish_destination": token_digest}.get(action, credential_digest)
+            "publish_destination": token_digest, "forgejo_mirror_add": token_digest}.get(action, credential_digest)
 
 
 class MirrorRefused(Exception):

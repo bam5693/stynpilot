@@ -310,6 +310,20 @@ class PublishDestinationRemove(EmptyInput):
     destination: DestinationName
 
 
+class MirrorCopies(EmptyInput):                       # Dev64-D
+    project: Optional[ProjectName] = None
+
+
+class MirrorCopyTarget(EmptyInput):
+    project: ProjectName
+    target: Literal["github", "gitlab"]
+
+
+class MirrorCopyRequest(MirrorCopyTarget):
+    url: str = Field(max_length=300, description="https://github.com/owner/repo.git or https://gitlab.com/group/repo.git")
+    interval_hours: StrictInt = Field(default=8, ge=1, le=168, description="Forgejo also pushes after every change")
+
+
 class PublishPush(EmptyInput):
     workspace: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     destination: DestinationName
@@ -680,7 +694,7 @@ READ_OPERATIONS = frozenset({
     "repository.deckplay-credential-status", "approvals.pending", "software.profile-status",
     "software.profile-history", "software.recovery-status", "automation.status", "software.discover-applications",
     "hardware.inventory", "services.discover-system", "services.system-status", "services.discover",
-    "monitor.alerts", "usb.devices", "games.status", "publish.destinations", "publish.local-check",
+    "monitor.alerts", "usb.devices", "games.status", "publish.destinations", "publish.local-check", "mirror.copies",
     "services.status", "services.profile-status", "software.safe-installs", "software.installed-any",
     "software.foreign-recovery-status", "toolchain.detect", "toolchain.profile", "screen.profile", "wol.profile",
     "fan.profile", "fan.status", "vm.profile", "vm.list", "containers.profile", "containers.engine-status",

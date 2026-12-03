@@ -380,6 +380,9 @@ def render_summary(payload):
                                           else "It may assign tasks only to itself."),
                     "The board only coordinates work: it grants no permission and runs nothing. Every action still "
                     "needs its own GREEN scope or your approval. You can revoke this identity at any time.", expires]
+        if payload.get("action") in ("forgejo_mirror_add", "forgejo_mirror_remove"):
+            from . import forgejo_mirrors
+            return forgejo_mirrors.summary(payload)
         if payload.get("action") == "mirror_destination":
             return ["Register the Raspberry Pi as DeckPlay's local mirror and backup destination: %s" % payload.get("url"),
                     "Enter a Forgejo access token for that repository only (repository read and write). The phone binds it "

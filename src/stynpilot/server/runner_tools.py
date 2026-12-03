@@ -2257,6 +2257,40 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         return _publish_request(device_id, "stop.request", "owner_stop", name,
                                 {"target_kind": target_kind, "target": target}, "stop-" + name)
 
+    # -- Dev64-D: private GitHub/GitLab copies made by this computer's Forgejo (built-in push mirrors) -------------
+    def mirror_copies(device_id, project=None):
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            args = {"client": ctx.client}
+            if project is not None:
+                args["project"] = project
+            return broker.runner("forgejo_mirrors", args)
+        return run("mirror.copies", device_id, work, write=False)
+
+    def mirror_copy_sync(device_id, project, target):
+        def work(_):
+            if ctx.client is None:
+                raise RequestError("not_authorized")
+            return broker.runner("forgejo_mirror_sync", {"client": ctx.client, "project": project, "target": target})
+        return run("mirror.copy-sync", device_id, work, write=True)
+
+    def request_mirror_copy(device_id, project, target, url, interval_hours=8):
+        """YELLOW: the owner approves with a passkey and pastes a token for the TARGET repository on the phone."""
+        from ..broker import publishing
+        try:
+            url = publishing.check_url(target, url)
+        except publishing.PublishRefused as error:
+            return {"ok": False, "error": error.code}
+        return _publish_request(device_id, "mirror.request-copy", "forgejo_mirror_add", "%s.%s" % (project, target),
+                                {"project": project, "target": target, "url": url, "interval_hours": interval_hours},
+                                "mirror-%s-%s" % (project, target))
+
+    def remove_mirror_copy(device_id, project, target):
+        return _publish_request(device_id, "mirror.request-copy-remove", "forgejo_mirror_remove",
+                                "%s.%s" % (project, target), {"project": project, "target": target},
+                                "unmirror-%s-%s" % (project, target))
+
     def project_fetch(device_id, project, destination, branch, expected="0" * 40):
         """GREEN for a member of the project: bring a branch of its registered repository into the caller's own private
         checkout as work/import-<destination>-<branch> (import a project, or sync it later). Returns the import job."""
@@ -3417,6 +3451,13 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                publish_destinations),
         capabilities.Operation("publish.local-check", 1, "GREEN", "health.read", capabilities.EmptyInput,
                                publish_local_check),
+        capabilities.Operation("mirror.copies", 1, "GREEN", "health.read", capabilities.MirrorCopies, mirror_copies),
+        capabilities.Operation("mirror.copy-sync", 1, "GREEN", "workspace.propose", capabilities.MirrorCopyTarget,
+                               mirror_copy_sync),
+        capabilities.Operation("mirror.request-copy", 1, "YELLOW", "workspace.propose", capabilities.MirrorCopyRequest,
+                               request_mirror_copy),
+        capabilities.Operation("mirror.request-copy-remove", 1, "YELLOW", "workspace.propose",
+                               capabilities.MirrorCopyTarget, remove_mirror_copy),
         capabilities.Operation("publish.request-destination", 1, "YELLOW", "workspace.propose",
                                capabilities.PublishDestinationRequest, request_publish_destination),
         capabilities.Operation("publish.remove-destination", 1, "YELLOW", "workspace.propose",

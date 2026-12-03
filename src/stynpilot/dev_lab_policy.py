@@ -27,6 +27,9 @@ SCENARIOS = MappingProxyType({
     "guest_power_recovery": ("guest", "power-case", "STYNPILOT_POWER_RECOVERY_OK"),
     # Dev43 re-review 3: installer-managed KVM guest running the candidate's claimed-path confinement check.
     "guest_claimed_paths": ("guest", "claimed-paths", "STYNPILOT_CLAIMED_PATHS_OK"),
+    # Dev64: this computer's own Forgejo binary in a disposable offline guest: local releases, supervised mirrors
+    # across real scheduler cycles, reviewed pull-request merges (tests/test_dev64_forgejo_drill.py).
+    "guest_forgejo_drill": ("guest", "forgejo-drill", "STYNPILOT_FORGEJO_DRILL_OK"),
 })
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CACHE_FILES = MappingProxyType({

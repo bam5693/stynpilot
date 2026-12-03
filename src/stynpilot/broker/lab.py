@@ -250,7 +250,8 @@ class LabJobs:
             raise LabError("lab_enrollment_required")
         dev_lab_policy.scenario_request(commit, scenario)
         guest = scenario != PROFILE
-        if guest and (scenario != "guest_claimed_paths" or self.guest is None):
+        from .lab_guest import GUEST_SCENARIOS
+        if guest and (scenario not in GUEST_SCENARIOS or self.guest is None):
             raise LabError("lab_scenario_not_implemented")
         image = None
         if guest:
@@ -308,7 +309,7 @@ class LabJobs:
                 from . import lab_guest
                 stage = "media"
                 lab_guest.media(source, commit, artifact_sha256, folder,
-                                cache_dir=self.root / "verified-prereqs")
+                                cache_dir=self.root / "verified-prereqs", scenario=scenario)
                 stage = "launch"
                 self.backend.start_guest(row, folder, image)
             else:
@@ -320,6 +321,7 @@ class LabJobs:
             code = "lab_start_" + stage + "_failed"
             if stage == "media" and isinstance(error, _guest_errors()) and error.code in (
                     "lab_guest_acl_download_timeout", "lab_guest_acl_archive_unverified",
+                    "lab_guest_forgejo_binary_unavailable", "lab_guest_drill_prerequisites_unverified",
                     "lab_source_digest_required", "lab_source_digest_mismatch"):
                 code = error.code
             elif isinstance(error, subprocess.TimeoutExpired):

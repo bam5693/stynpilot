@@ -18,6 +18,7 @@ import os
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import tarfile
 import threading
@@ -44,6 +45,13 @@ _ENTRY = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only';sys.p
 EXIT = {4: "lab_guest_fetch_egress_not_restricted", 5: "lab_guest_fetch_failed"}
 SCENARIO = "guest_claimed_paths"
 MARKER = dev_lab_policy.SCENARIOS[SCENARIO][2]
+# Dev64: the Forgejo drill runs THIS computer's installed Forgejo binary (exactly the version the owner uses; no new
+# download source) inside the offline guest, as an unprivileged guest user (Forgejo refuses to run as root).
+FORGEJO_SCENARIO = "guest_forgejo_drill"
+GUEST_SCENARIOS = frozenset({SCENARIO, FORGEJO_SCENARIO})
+FORGEJO_BINARY = Path("/usr/local/bin/forgejo")
+FORGEJO_MAX = 256 << 20
+DRILL_PACKAGES = ("python3-cryptography", "python3-cffi-backend")   # installed only if the image lacks them
 
 
 class GuestError(Exception):
@@ -287,9 +295,117 @@ runcmd:
 """
 
 
+FORGEJO_USER_DATA = """#cloud-config
+bootcmd:
+  - [systemctl, stop, --no-block, systemd-networkd-wait-online.service]
+runcmd:
+  - |
+    set -u
+    trap 'systemctl poweroff --no-block' EXIT
+    test "$(cat /sys/class/dmi/id/product_name)" = STYNPILOT-DISPOSABLE || exit 1
+    test "$(ls /sys/class/net)" = lo || exit 1
+    systemctl mask --runtime --now serial-getty@ttyS0.service || exit 1
+    mkdir -p /mnt/stynpilot-lab /srv/drill/candidate
+    mount -o ro,nosuid,nodev,noexec /dev/sr1 /mnt/stynpilot-lab || exit 1
+    cd /mnt/stynpilot-lab
+    test "$(cat commit)" = {commit} || exit 1
+    test "$(sed -n '1p' sha256sums)" = '{digest}  source.tar' || exit 1
+    test "$(sed -n '2p' sha256sums)" = '{forgejo_digest}  forgejo' || exit 1
+    sha256sum --strict -c sha256sums >/dev/ttyS0 || exit 1
+    echo "STYNPILOT_GUEST_CANDIDATE {commit} FORGEJO {forgejo_digest}" >/dev/ttyS0
+    python3 -c 'import cryptography' 2>/dev/null || /usr/bin/dpkg --install ./*.deb >/dev/ttyS0 2>&1 || exit 1
+    for tool in git runuser python3; do
+      command -v "$tool" >/dev/null || {{ echo "STYNPILOT_GUEST_MISSING $tool" >/dev/ttyS0; exit 1; }}
+    done
+    useradd --system --create-home --home-dir /srv/drill/home drill || exit 1
+    install -o root -g root -m 0755 forgejo /usr/local/bin/forgejo || exit 1
+    tar -C /srv/drill/candidate -xf source.tar || exit 1
+    chown -R drill: /srv/drill/candidate || exit 1
+    check_status=0
+    runuser -u drill -- env -i HOME=/srv/drill/home USER=drill PATH=/usr/bin:/bin LC_ALL=C.UTF-8 \\
+      STYNPILOT_FORGEJO_DRILL=1 STYNPILOT_FORGEJO_DRILL_CYCLE={cycle} FORGEJO_BIN=/usr/local/bin/forgejo \\
+      PYTHONPATH=/srv/drill/candidate/src \\
+      python3 -m unittest -v /srv/drill/candidate/tests/test_dev64_forgejo_drill.py \\
+      >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
+    cat /root/stynpilot-guest-check.log >/dev/ttyS0 || exit 1
+    grep -q '^Ran 4 tests' /root/stynpilot-guest-check.log || check_status=1
+    grep -q 'skipped' /root/stynpilot-guest-check.log && check_status=1
+    test "$check_status" -eq 0 && echo "{marker}" >/dev/ttyS0
+    exit "$check_status"
+"""
+DRILL_CYCLE_SECONDS = 150        # Forgejo's mirror cron is set to every minute in the guest: two full cycles + slack
+
+
+def forgejo_binary(path=FORGEJO_BINARY):
+    """The installed Forgejo binary, only if root-owned, not writable by others, a regular file of sane size."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise GuestError("lab_guest_forgejo_binary_unavailable") from None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022
+                or not 0 < st.st_size <= FORGEJO_MAX):
+            raise GuestError("lab_guest_forgejo_binary_unavailable")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read(FORGEJO_MAX + 1)
+    finally:
+        os.close(fd)
+    if len(data) != st.st_size:
+        raise GuestError("lab_guest_forgejo_binary_unavailable")
+    return data
+
+
+def _write_isos(work, folder, iso_tool, run):
+    for volume, name in (("cidata", "seed"), ("SPARTIFACT", "payload")):
+        run([iso_tool, "-quiet", "-output", str(folder / (name + ".iso")), "-volid", volume, "-joliet", "-rock",
+             str(work / name)], env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.chmod(folder / (name + ".iso"), 0o644)
+    shutil.rmtree(work)
+    return folder / "seed.iso", folder / "payload.iso"
+
+
+def _forgejo_media(source, commit, digest, folder, *, iso_tool, run, fetch_archive, cache_dir, read_forgejo):
+    dev_lab_policy.scenario_request(commit, FORGEJO_SCENARIO)
+    if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise GuestError("lab_source_digest_required")
+    if hashlib.sha256(source).hexdigest() != digest:
+        raise GuestError("lab_source_digest_mismatch")
+    forgejo = read_forgejo()
+    forgejo_digest = hashlib.sha256(forgejo).hexdigest()
+    work = folder / "media"
+    shutil.rmtree(work, ignore_errors=True)
+    (work / "seed").mkdir(parents=True, mode=0o700)
+    (work / "payload").mkdir(mode=0o700)
+    sums = ["%s  source.tar" % digest, "%s  forgejo" % forgejo_digest]
+    try:
+        prereq = work / "downloads"
+        prereq.mkdir(mode=0o700)
+        options = {} if cache_dir is None else {"cache_dir": cache_dir}
+        for name in DRILL_PACKAGES:
+            data = fetch_archive(name, prereq, max_bytes=8 << 20, **options)
+            (work / "payload" / (name + ".deb")).write_bytes(data)
+            sums.append("%s  %s.deb" % (hashlib.sha256(data).hexdigest(), name))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise GuestError("lab_guest_drill_prerequisites_unverified") from None
+    (work / "payload" / "source.tar").write_bytes(source)
+    (work / "payload" / "forgejo").write_bytes(forgejo)
+    (work / "payload" / "sha256sums").write_text("\n".join(sums) + "\n")
+    (work / "payload" / "commit").write_text(commit + "\n")
+    (work / "seed" / "meta-data").write_text("instance-id: stynpilot-%s\nlocal-hostname: stynpilot-guest\n" % commit[:12])
+    (work / "seed" / "user-data").write_text(FORGEJO_USER_DATA.format(
+        commit=commit, digest=digest, forgejo_digest=forgejo_digest, cycle=DRILL_CYCLE_SECONDS,
+        marker=dev_lab_policy.SCENARIOS[FORGEJO_SCENARIO][2]))
+    return _write_isos(work, folder, iso_tool, run)
+
+
 def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=subprocess.run,
-          fetch_archive=apt.fetch_verified_archive, cache_dir=None):
+          fetch_archive=apt.fetch_verified_archive, cache_dir=None, scenario=SCENARIO, read_forgejo=forgejo_binary):
     """Root builds the two read-only ISOs from fixed text and the already digest-verified source archive."""
+    if scenario == FORGEJO_SCENARIO:
+        return _forgejo_media(source, commit, digest, folder, iso_tool=iso_tool, run=run, fetch_archive=fetch_archive,
+                              cache_dir=cache_dir, read_forgejo=read_forgejo)
     dev_lab_policy.scenario_request(commit, SCENARIO)
     if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise GuestError("lab_source_digest_required")

@@ -10,9 +10,11 @@ fakes cannot prove:
 
 * release_local: draft -> upload 3 assets -> read back -> publish -> tag == commit; installer download by signed id;
 * forgejo_mirrors: Forgejo accepts interval "0" + sync_on_commit false, reports them back, and does NOT push on its
-  own (the second local repository stays empty) until StyNpilot asks; the live list check passes;
-* forgejo_manage: open a pull request from work/..., read it (head sha, mergeable), merge by head_commit_id.
+  own (the second local repository stays empty) across real mirror-scheduler cycles until StyNpilot asks;
+* forgejo_manage: open a pull request from work/..., read it (head sha, mergeable), merge by head_commit_id;
+* forgejo_review: the other assistant's review lets a pull request into a work/ integration branch.
 """
+import getpass
 import json
 import os
 import shutil
@@ -26,6 +28,9 @@ from pathlib import Path
 
 BIN = os.environ.get("FORGEJO_BIN", "/usr/local/bin/forgejo")
 ENABLED = os.environ.get("STYNPILOT_FORGEJO_DRILL") == "1" and os.access(BIN, os.X_OK)
+# How long a new commit must stay un-mirrored. In the guest lab (guest_forgejo_drill) Forgejo's mirror cron runs every
+# minute and this is 150 s: two full scheduler cycles. On a quick local run it defaults to 20 s.
+CYCLE = int(os.environ.get("STYNPILOT_FORGEJO_DRILL_CYCLE", "20"))
 
 
 def _free(port=3000):
@@ -42,10 +47,12 @@ class ForgejoDrill(unittest.TestCase):
         cls.root = Path(tempfile.mkdtemp(prefix="sp-forgejo-drill-"))
         (cls.root / "custom/conf").mkdir(parents=True)
         (cls.root / "custom/conf/app.ini").write_text(
+            "RUN_USER = %s\n"
             "[server]\nHTTP_ADDR = 127.0.0.1\nHTTP_PORT = 3000\nROOT_URL = http://127.0.0.1:3000/\nOFFLINE_MODE = true\n"
             "[database]\nDB_TYPE = sqlite3\nPATH = %s/forgejo.db\n[security]\nINSTALL_LOCK = true\n"
             "[repository]\nROOT = %s/repos\n[migrations]\nALLOW_LOCALNETWORKS = true\n[mirror]\nENABLED = true\n"
-            "MIN_INTERVAL = 10m\n[log]\nLEVEL = Warn\n" % (cls.root, cls.root))
+            "MIN_INTERVAL = 10m\n[cron.update_mirrors]\nENABLED = true\nRUN_AT_START = true\nSCHEDULE = @every 1m\n"
+            "[log]\nLEVEL = Warn\n" % (getpass.getuser(), cls.root, cls.root))
         env = dict(os.environ, FORGEJO_WORK_DIR=str(cls.root), FORGEJO_CUSTOM=str(cls.root / "custom"))
         cls.env = env
         run = lambda *a: subprocess.run([BIN, *a, "--config", str(cls.root / "custom/conf/app.ini")], env=env,
@@ -129,7 +136,7 @@ class ForgejoDrill(unittest.TestCase):
         self.assertIs(m.get("sync_on_commit"), False)
         self.api("POST", "/api/v1/repos/coty/stynpilot/contents/drill.txt",
                  {"content": "ZHJpbGwK", "message": "drill change", "branch": "main"})
-        time.sleep(20)
+        time.sleep(CYCLE)                    # Forgejo's own mirror scheduler gets its chances to push here
         copy = self.api("GET", "/api/v1/repos/coty/copy")
         self.assertTrue(copy.get("empty"), "Forgejo pushed on its own: keep mirrors INACTIVE")
         self.api("POST", "/api/v1/repos/coty/stynpilot/push_mirrors-sync")
@@ -157,6 +164,26 @@ class ForgejoDrill(unittest.TestCase):
         done = fm.merge(self.state, {"client": "claude", "project": "stynpilot", "number": opened["number"],
                                      "head_sha": pull["head_sha"], "base": "main", "title": "Drill"})
         self.assertTrue(done["merged"])
+
+    def test_4_reviewed_merge_into_an_integration_branch(self):
+        from stynpilot.broker import forgejo_manage as fm, forgejo_review as fr
+        for name, start in (("work/dev64-drill", "main"), ("work/chatgpt-drill", "main")):
+            self.api("POST", "/api/v1/repos/coty/stynpilot/branches", {"new_branch_name": name,
+                                                                         "old_branch_name": start})
+        self.api("POST", "/api/v1/repos/coty/stynpilot/contents/review.txt",
+                 {"content": "cmV2aWV3Cg==", "message": "review change", "branch": "work/chatgpt-drill"})
+        opened = fm.write(self.state, "stynpilot", "open_pull", {"head": "work/chatgpt-drill", "base": "work/dev64-drill",
+                                                                "title": "Reviewed"}, "chatgpt")["opened"]
+        self.assertTrue(fr.record_opened(self.state, "stynpilot", opened, "chatgpt"))
+        for _ in range(15):
+            if fm.read(self.state, "stynpilot", "pull", {"number": opened["number"]})["result"]["mergeable"] is not None:
+                break
+            time.sleep(1)
+        got = fr.review(self.state, "stynpilot", opened["number"], "claude", comment="drill review")
+        self.assertEqual(got["base_sha"], self.head("work/dev64-drill"))       # real /branches/work/... path
+        done = fr.merge_reviewed(self.state, "stynpilot", opened["number"], "chatgpt", is_member=lambda c: True)
+        self.assertTrue(done["merged"])
+        self.assertTrue(done["base_was_the_reviewed_commit"], done)           # real git/commits parents shape
 
 
 if __name__ == "__main__":

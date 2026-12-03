@@ -299,8 +299,8 @@ class PublishDestinations(EmptyInput):
 class PublishDestinationRequest(EmptyInput):
     project: ProjectName
     destination: DestinationName = Field(description="Short name, e.g. github or pi")
-    provider: Literal["github", "gitlab", "forgejo"]
-    url: str = Field(max_length=300, description="https://host/owner/repo.git")
+    provider: Literal["github", "gitlab", "forgejo", "forgejo-local"]
+    url: str = Field(max_length=300, description="https://host/owner/repo.git; forgejo-local: http://127.0.0.1:3000/owner/repo.git")
     routine: StrictBool = Field(default=False, description="Allow pushes of work/ and test/ branches without a fingerprint")
     days: StrictInt = Field(default=90, ge=1, le=365, description="How long this permission lasts (owner sees it)")
 

@@ -40,7 +40,12 @@ PROVIDERS = {
     "github": ("github.com", r"^github_pat_[A-Za-z0-9_]{20,244}$", "x-access-token"),
     "gitlab": ("gitlab.com", r"^glpat-[A-Za-z0-9_-]{16,244}(?:\.[A-Za-z0-9_-]{1,32}){0,2}$", "oauth2"),
     "forgejo": (None, r"^[0-9a-f]{40}$", "x-access-token"),
+    # Dev64: this computer's own Forgejo (the primary local repository server). Plain http, but ONLY to this exact
+    # loopback address; the push/fetch sandbox for it can reach nothing but loopback (repo_push.Transport).
+    "forgejo-local": ("127.0.0.1:3000", r"^[0-9a-f]{40}$", "x-access-token"),
 }
+LOCAL = "forgejo-local"
+LOCAL_ORIGIN = "http://127.0.0.1:3000/"
 # One pattern the approval page can check before sending (any of the three shapes); the installer re-checks the exact
 # provider pattern when it stores the token.
 TOKEN_PATTERN = ("^(?:github_pat_[A-Za-z0-9_]{20,244}|glpat-[A-Za-z0-9_-]{16,244}(?:\\.[A-Za-z0-9_-]{1,32}){0,2}"
@@ -77,7 +82,8 @@ def token_digest(token):
 def check_url(provider, url):
     if provider not in PROVIDERS or type(url) is not str or len(url) > 300:
         raise PublishRefused("publish_destination_invalid")
-    match = re.fullmatch(r"https://([^/@?#\s]+)/([^?#\s@]+?)(?:\.git)?", url)
+    scheme = "http" if provider == LOCAL else "https"           # the scheme is bound to the provider, never chosen
+    match = re.fullmatch(scheme + r"://([^/@?#\s]+)/([^?#\s@]+?)(?:\.git)?", url)
     if not match:
         raise PublishRefused("publish_destination_url_invalid")
     host, path = match.group(1), match.group(2)
@@ -88,7 +94,7 @@ def check_url(provider, url):
     if not 2 <= len(parts) <= (5 if provider == "gitlab" else 2) or not all(_SEGMENT.fullmatch(p) for p in parts) \
             or any(p in (".", "..") or p.endswith(".") for p in parts):
         raise PublishRefused("publish_destination_url_invalid")
-    return "https://%s/%s.git" % (host, path)
+    return "%s://%s/%s.git" % (scheme, host, path)
 
 
 def valid_project(project):
@@ -287,7 +293,8 @@ def destination_summary(payload):
     if payload.get("action") == REMOVE:
         return ["Remove the publishing destination '%s' of project %s (asked by %s). Its stored token is deleted."
                 % (payload["destination"], payload["project"], payload["client"])]
-    lines = ["Let project %s publish to %s: %s (asked by %s)." % (payload["project"], payload["provider"],
+    where = "this computer's own Forgejo" if payload["provider"] == LOCAL else payload["provider"]
+    lines = ["Let project %s publish to %s: %s (asked by %s)." % (payload["project"], where,
                                                                   payload["url"], payload["client"]),
              "Paste a token below that can push to THIS repository only. It is stored on this computer, readable "
              "only by StyNpilot's installer; no assistant ever sees it."]

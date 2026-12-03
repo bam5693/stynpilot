@@ -92,7 +92,8 @@ class Transport:
         vault._write_atomic(state, name, data["token"].encode("ascii") + b"\n")
         try:
             self._sandboxed(bundle, "publish", state / name,
-                            ["project", data["provider"], data["url"], branch, commit, expected])
+                            ["project", data["provider"], data["url"], branch, commit, expected],
+                            loopback_only=data["provider"] == publishing.LOCAL)
         finally:
             try:
                 (state / name).unlink()
@@ -111,7 +112,7 @@ class Transport:
         try:
             out = self._sandboxed(bundle=b"", credential_name="publish", credential_path=state / name,
                                   arguments=["fetch", data["provider"], data["url"], branch], capture=True,
-                                  seconds=660)
+                                  seconds=660, loopback_only=data["provider"] == publishing.LOCAL)
         finally:
             try:
                 (state / name).unlink()
@@ -164,8 +165,10 @@ class Transport:
             return {"ok": False, "error": "mirror_outcome_unverified", "destinations": {}, "unverified": True}
         return out
 
-    def _sandboxed(self, bundle, credential_name, credential_path, arguments, *, capture=False, seconds=130):
-        """``capture``/``seconds``: Dev62 fetches return their bundle on stdout and may take longer (bigger limits)."""
+    def _sandboxed(self, bundle, credential_name, credential_path, arguments, *, capture=False, seconds=130,
+                   loopback_only=False):
+        """``capture``/``seconds``: Dev62 fetches return their bundle on stdout and may take longer (bigger limits).
+        ``loopback_only``: Dev64 local Forgejo: the sandbox may reach this computer's loopback addresses and nothing else."""
         unit = "stynpilot-repo-push-" + secrets.token_hex(12)
         big = seconds > 130
         properties = (
@@ -178,7 +181,7 @@ class Transport:
             "TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=%s" % ("2G" if big else "128M"),
             "InaccessiblePaths=-/var/lib/stynpilot-installer -/run/stynpilot",
             "LoadCredential=%s:%s" % (credential_name, credential_path),
-        )
+        ) + (("IPAddressDeny=any", "IPAddressAllow=localhost") if loopback_only else ())
         command = ["/usr/bin/systemd-run", "--pipe", "--wait", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
         command.extend("--property=" + prop for prop in properties)
         command.extend(["--", "/usr/bin/python3", "-IB", "-c", _ENTRY, *arguments])

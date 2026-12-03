@@ -122,6 +122,8 @@ def push_bundle(bundle, branch, commit, expected, token, *, remote=repo_git.ORIG
             commands.extend(["-c", "protocol.https.allow=always", "-c", "protocol.file.allow=never",
                              "-c", "http.followRedirects=false", "-c", "credential.helper=",
                              "-c", "include.path=" + str(auth_config)])
+            if project is not None and project[0] == publishing.LOCAL:
+                commands.extend(["-c", "protocol.http.allow=always"])     # Dev64: loopback Forgejo only (checked above)
         def remote_head():
             entries = git("ls-remote", "--refs", "--", remote, ref).splitlines()
             if not entries:
@@ -173,6 +175,8 @@ def fetch_bundle(provider, remote, branch, token):
         commands = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
                     "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false", "-c", "credential.helper=",
                     "-c", "include.path=" + str(auth_config)]
+        if provider == publishing.LOCAL:
+            commands.extend(["-c", "protocol.http.allow=always"])         # Dev64: loopback Forgejo only (checked above)
 
         def git(*args, timeout=120):
             return subprocess.run(commands + list(args), cwd=folder, env=repo_git._ENV, stdin=subprocess.DEVNULL,

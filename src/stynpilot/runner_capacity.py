@@ -15,6 +15,43 @@ MAX_POOL = 6
 DESKTOP_RESERVE = 3 * GIB
 CPU_RESERVE = 2
 CPU_PER_JOB = 2
+IO_PAUSE_AVG10 = 25.0
+IO_RESUME_AVG10 = 10.0
+MEMORY_RESUME_AVG10 = 10.0
+
+
+class PressureGate:
+    """Hysteresis for new-job admission only; never changes running jobs.
+
+    Call under the runner admission lock. Preview is side-effect-free.
+    Missing optional PSI is tolerated until an observed stall latches the
+    gate; recovery then requires a valid low reading.
+    """
+
+    def __init__(self):
+        self._latched = set()
+
+    def check(self, facts, *, update=False):
+        next_latched = set(self._latched)
+        for key, high, low, reason in (
+            ("memory_pressure_avg10", 20.0, MEMORY_RESUME_AVG10, "host_memory_pressure"),
+            ("io_pressure_avg10", IO_PAUSE_AVG10, IO_RESUME_AVG10, "host_io_pressure"),
+        ):
+            value = facts.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:
+                # An unavailable optional kernel metric is not proof of a stall.
+                # An explicitly invalid reading is never treated as recovery.
+                if key in facts or reason in next_latched:
+                    next_latched.add(reason)
+                continue
+            if value > high:
+                next_latched.add(reason)
+            elif value <= low:
+                next_latched.discard(reason)
+        if update:
+            self._latched = next_latched
+        return next((r for r in ("host_memory_pressure", "host_io_pressure")
+                     if r in next_latched), None)
 
 
 def pool_names(base, slots):

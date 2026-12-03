@@ -31,6 +31,13 @@ class ResourceGateTests(unittest.TestCase):
         self.assertEqual(gate.check({"cpus": 4}), "host_resources_unreadable")
         self.assertEqual(gate.check(gate.snapshot(os.path.join(self.tmp.name, "missing"))), "host_resources_unreadable")
 
+    def test_optional_io_pressure_is_parsed(self):
+        self.proc()
+        root = Path(self.tmp.name)
+        self.assertNotIn("io_pressure_avg10", gate.snapshot(str(root), cpus=4))
+        (root / "pressure" / "io").write_text("some avg10=32.50 avg60=0 total=8\n")
+        self.assertEqual(gate.snapshot(str(root), cpus=4)["io_pressure_avg10"], 32.5)
+
     def test_live_snapshot_shape(self):
         facts = gate.snapshot()
         self.assertGreaterEqual(facts["cpus"], 1)

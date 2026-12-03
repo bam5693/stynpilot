@@ -36,6 +36,12 @@ def snapshot(root="/proc", cpus=None):
                 facts["memory_pressure_avg10"] = float(dict(p.split("=", 1) for p in line.split()[1:])["avg10"])
     except (OSError, ValueError, KeyError, IndexError):
         pass                                        # PSI is optional (older kernels): not a refusal by itself
+    try:
+        for line in _read(os.path.join(root, "pressure", "io")).splitlines():
+            if line.startswith("some "):
+                facts["io_pressure_avg10"] = float(dict(p.split("=", 1) for p in line.split()[1:])["avg10"])
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
     facts["cpus"] = cpus or os.cpu_count() or 1
     return facts
 

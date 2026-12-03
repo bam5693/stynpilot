@@ -219,6 +219,7 @@ class JobRunner:
         self._resource_admission = max_running > 2 and bool(
             getattr(backend or SystemdBackend(), "enforces_limits", False))
         self._user_of, self._info = {}, {}
+        self._pressure_gate = runner_capacity.PressureGate()
         owner = pwd.getpwuid(owner_uid)
         self.owner_name = owner.pw_name
         self.helper = helper or (SystemdHelper(owner.pw_name) if isinstance(backend or SystemdBackend(), SystemdBackend)
@@ -1146,9 +1147,10 @@ class JobRunner:
                     raise JobError("too_many_jobs_running")
                 if need_enrolled and self._resource_admission:
                     facts = resource_gate.snapshot()
+                    pressure_reason = self._pressure_gate.check(facts, update=True)
                     reason = runner_capacity.admission(
                         facts, [info.get("memory_mb", 0) for info in self._info.values()],
-                        limits["memory_mb"], slots=self.max_running)
+                        limits["memory_mb"], slots=self.max_running) or pressure_reason
                     if reason:
                         raise JobError(reason)
                     quota = runner_capacity.cpu_quota(
@@ -1256,6 +1258,8 @@ class JobRunner:
             memory = [info.get("memory_mb", 0) for info in self._info.values()]
             facts = resource_gate.snapshot()
             reason = runner_capacity.admission(facts, memory, 2048, slots=self.max_running)
+            if self._resource_admission and reason is None:
+                reason = self._pressure_gate.check(facts)
             return {"max_slots": self.max_running, "active_slots": len(memory),
                     "cpu_quota_percent_per_job": 200,
                     "adaptive_cpu_quota_percent_max": 400 if self._resource_admission else 200,

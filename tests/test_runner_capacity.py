@@ -33,6 +33,30 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(c.admission(self.facts(load=float("nan")), [], 512, slots=6),
                          "host_resources_unreadable")
 
+    def test_pressure_gate_hysteresis_and_preview(self):
+        gate = c.PressureGate()
+        self.assertIsNone(gate.check({}))
+        self.assertEqual(gate.check({"io_pressure_avg10": 26}), "host_io_pressure")
+        self.assertIsNone(gate.check({"io_pressure_avg10": 15}))
+        self.assertEqual(gate.check({"io_pressure_avg10": 26}, update=True), "host_io_pressure")
+        self.assertEqual(gate.check({"io_pressure_avg10": 15}, update=True), "host_io_pressure")
+        self.assertEqual(gate.check({}, update=True), "host_io_pressure")
+        self.assertIsNone(gate.check({"io_pressure_avg10": 9}))
+        self.assertEqual(gate.check({"io_pressure_avg10": 15}), "host_io_pressure")
+        self.assertIsNone(gate.check({"io_pressure_avg10": 9}, update=True))
+        self.assertIsNone(gate.check({"io_pressure_avg10": 15}))
+
+    def test_memory_and_io_pressure_are_independent(self):
+        gate = c.PressureGate()
+        self.assertEqual(gate.check({"memory_pressure_avg10": 21, "io_pressure_avg10": 30}, update=True),
+                         "host_memory_pressure")
+        self.assertEqual(gate.check({"memory_pressure_avg10": 15, "io_pressure_avg10": 0}, update=True),
+                         "host_memory_pressure")
+        self.assertIsNone(gate.check({"memory_pressure_avg10": 10}, update=True))
+        self.assertEqual(gate.check({"io_pressure_avg10": float("nan")}, update=True), "host_io_pressure")
+        self.assertEqual(gate.check({"io_pressure_avg10": -1}, update=True), "host_io_pressure")
+        self.assertIsNone(gate.check({"io_pressure_avg10": 0}, update=True))
+
     def test_every_identity_must_have_a_successful_bound_probe(self):
         names = c.pool_names("stynpilot-run", 6)
         ids = [[100+i, 200+i] for i in range(6)]

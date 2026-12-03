@@ -44,7 +44,7 @@ class ForgejoDrillMediaTests(unittest.TestCase):
         text = made["user-data"]
         for needle in ("STYNPILOT-DISPOSABLE", 'test "$(ls /sys/class/net)" = lo', "runuser -u drill",
                        "STYNPILOT_FORGEJO_DRILL_CYCLE=%d" % lab_guest.DRILL_CYCLE_SECONDS,
-                       "tests/test_dev64_forgejo_drill.py", "^Ran 4 tests", "STYNPILOT_FORGEJO_DRILL_OK",
+                       "python3 /srv/drill/candidate/tests/test_dev64_forgejo_drill.py -v", "^Ran 4 tests", "STYNPILOT_FORGEJO_DRILL_OK",
                        hashlib.sha256(FORGEJO).hexdigest()):
             self.assertIn(needle, text)
         self.assertIn(" \\\n", text)                     # shell line continuations survive formatting

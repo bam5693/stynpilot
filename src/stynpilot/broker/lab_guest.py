@@ -329,7 +329,7 @@ runcmd:
     runuser -u drill -- env -i HOME=/srv/drill/home USER=drill PATH=/usr/bin:/bin LC_ALL=C.UTF-8 \\
       STYNPILOT_FORGEJO_DRILL=1 STYNPILOT_FORGEJO_DRILL_CYCLE={cycle} FORGEJO_BIN=/usr/local/bin/forgejo \\
       PYTHONPATH=/srv/drill/candidate/src \\
-      python3 -m unittest -v /srv/drill/candidate/tests/test_dev64_forgejo_drill.py \\
+      python3 /srv/drill/candidate/tests/test_dev64_forgejo_drill.py -v \\
       >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
     cat /root/stynpilot-guest-check.log >/dev/ttyS0 || exit 1
     grep -q '^Ran 4 tests' /root/stynpilot-guest-check.log || check_status=1

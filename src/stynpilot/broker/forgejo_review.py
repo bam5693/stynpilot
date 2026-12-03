@@ -159,7 +159,7 @@ def record_opened(state, project, opened, client, *, http=None, clock=time.time)
 
 
 # -- review (GREEN, the other assistant) -------------------------------------------------------------------------------
-def review(state, project, number, reviewer, *, comment="", http=None, clock=time.time):
+def review(state, project, number, reviewer, *, head_sha, base_sha, comment="", http=None, clock=time.time):
     """Record that ``reviewer`` reviewed exactly this pull request as it is now. Refused for the author itself."""
     if type(comment) is not str or len(comment) > 4000:
         raise ReviewError("text_invalid")
@@ -178,7 +178,9 @@ def review(state, project, number, reviewer, *, comment="", http=None, clock=tim
         if live["head"] != author["head"] or type(live["head_sha"]) is not str or not _SHA.fullmatch(live["head_sha"]):
             raise _owner("pull_request_head_branch_changed")
         _eligible_target(project, live["base"], bound)
-        base_sha, protected = _branch(state, project, live["base"], http)
+        actual_base, protected = _branch(state, project, live["base"], http)
+        if live["head_sha"] != head_sha or actual_base != base_sha:
+            raise _owner("reviewed_commits_changed_before_recording")
         if protected is not False:
             raise _owner("target_branch_is_protected_or_unknown")
         data = {"project": project, "number": number, "author": author["author"], "reviewer": reviewer,

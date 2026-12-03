@@ -24,7 +24,7 @@ import urllib.parse
 from . import publishing
 
 MERGE = "forgejo_merge"
-MERGE_KEYS = frozenset({"client", "project", "number", "head_sha", "base", "title"})
+MERGE_KEYS = frozenset({"client", "project", "number", "head_sha", "base", "title", "url", "repository_id"})
 READS = ("repository", "branches", "pulls", "pull", "issues", "issue", "releases")
 WRITES = ("open_pull", "comment", "open_issue")
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -65,6 +65,23 @@ def _call(state, project, method, rest, body=None, http=None, ok=(200,)):
         return json.loads(reply.decode()) if reply else None
     except (ValueError, UnicodeDecodeError):
         raise ManageError("forgejo_reply_unreadable") from None
+
+
+def repository_binding(state, project, *, http=None):
+    owner, repo, _ = _local(state, project)
+    url = "http://127.0.0.1:3000/%s/%s.git" % (owner, repo)
+    info = _call(state, project, "GET", "", http=http)
+    if (type(info) is not dict or info.get("private") is not True
+            or str(info.get("full_name", "")).lower() != ("%s/%s" % (owner, repo)).lower()
+            or type(info.get("id")) is not int or info["id"] <= 0):
+        raise ManageError("local_repository_identity_or_privacy_unverified")
+    return {"url": url, "repository_id": info["id"]}
+
+
+def require_binding(state, body, *, http=None):
+    if repository_binding(state, body["project"], http=http) != {
+            "url": body["url"], "repository_id": body["repository_id"]}:
+        raise ManageError("local_repository_changed_since_approval")
 
 
 def _number(value):
@@ -133,7 +150,7 @@ def read(state, project, what, args=None, *, http=None):
         n = _number(args.get("number"))
         p = _call(state, project, "GET", "/pulls/%d" % n, http=http)
         out = dict(_pull_row(p), body=(p.get("body") or "")[:MAX_BODY],
-                   comments=_comments(state, project, n, http))
+                   comments=_comments(state, project, n, http), **repository_binding(state, project, http=http))
     elif what == "issues":
         out = [_issue_row(i) for i in _call(state, project, "GET", "/issues?type=issues&state=%s&limit=%d"
                                             % (state_filter, MAX_ITEMS), http=http)]
@@ -190,6 +207,9 @@ def check_merge(payload):
     _number(body["number"])
     _branch(body["base"])
     _title(body["title"])
+    if (type(body["url"]) is not str or not re.fullmatch(r"http://127\.0\.0\.1:3000/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.git", body["url"])
+            or type(body["repository_id"]) is not int or body["repository_id"] <= 0):
+        raise ManageError("merge_repository_binding_invalid")
     if type(body["head_sha"]) is not str or not _SHA.fullmatch(body["head_sha"]):
         raise ManageError("merge_request_invalid")
     return body
@@ -197,6 +217,7 @@ def check_merge(payload):
 
 def merge(state, body, *, http=None):
     """After the owner's passkey: merge exactly the approved head commit into exactly the approved branch."""
+    require_binding(state, body, http=http)
     n = body["number"]
     p = _call(state, body["project"], "GET", "/pulls/%d" % n, http=http)
     if p.get("state") != "open" or p.get("merged"):
@@ -207,6 +228,7 @@ def merge(state, body, *, http=None):
         raise ManageError("pull_request_target_changed_since_approval")
     if p.get("mergeable") is not True:
         raise ManageError("pull_request_not_mergeable_cleanly")
+    require_binding(state, body, http=http)
     _call(state, body["project"], "POST", "/pulls/%d/merge" % n,
           {"Do": "merge", "head_commit_id": body["head_sha"], "delete_branch_after_merge": False}, http=http, ok=(200, 204))
     after = _call(state, body["project"], "GET", "/pulls/%d" % n, http=http)
@@ -220,7 +242,8 @@ def merge_summary(payload):
     expires = "Expires %s UTC." % str(payload.get("expires_at")).replace("T", " ").rstrip("Z")
     return ["Merge pull request #%d of project %s on this computer's Forgejo (asked by %s): \"%s\"." % (
                 payload["number"], payload["project"], payload["client"], payload["title"]),
-            "It goes into branch %s, exactly at commit %s. If the pull request changed after this request, or cannot be "
+            "Repository: %s (ID %d)." % (payload["url"], payload["repository_id"]),
+            "It goes into branch %s, exactly at commit %s. If the pull request head or target changed, or cannot be "
             "merged without conflicts, nothing is merged. Branches are not deleted." % (payload["base"],
                                                                                      payload["head_sha"][:12]),
             "The title above was written by an assistant or person, not checked by StyNpilot.", expires]

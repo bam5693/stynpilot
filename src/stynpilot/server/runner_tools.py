@@ -2329,7 +2329,8 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                                  "args": {"number": number, "state": "open"}})["result"]
             if got.get("state") != "open" or got.get("merged"):
                 raise RequestError("pull_request_not_open")
-            return {"head_sha": got.get("head_sha"), "base": got.get("base"), "title": str(got.get("title") or "")[:200]}
+            return {"head_sha": got.get("head_sha"), "base": got.get("base"), "title": str(got.get("title") or "")[:200],
+                    "url": got.get("url"), "repository_id": got.get("repository_id")}
         found = run("forgejo.request-merge", device_id, lookup, write=False)
         if not found.get("ok"):
             return found
@@ -2337,13 +2338,13 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                                 {"project": project, "number": number, **found["result"]},
                                 "merge-%s-%d" % (project, number))
 
-    def forgejo_review(device_id, project, number, comment=""):
+    def forgejo_review(device_id, project, number, head_sha, base_sha, comment=""):
         """Dev64-F GREEN: record that the caller reviewed the OTHER assistant's pull request exactly as it is now."""
         def work(_):
             if ctx.client is None:
                 raise RequestError("not_authorized")
             return broker.runner("forgejo_review", {"client": ctx.client, "project": project, "number": number,
-                                                    "comment": comment})
+                                                    "head_sha": head_sha, "base_sha": base_sha, "comment": comment})
         return run("forgejo.review", device_id, work, write=True)
 
     def forgejo_merge_reviewed(device_id, project, number):

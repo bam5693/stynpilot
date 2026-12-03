@@ -1553,7 +1553,8 @@ class Executor:
                 or type(payload.get("client")) is not str or not lab.CLIENT.fullmatch(payload["client"])):
             raise ExecutionDenied("merge_request_invalid")
         try:
-            forgejo_manage.check_merge(payload)
+            body = forgejo_manage.check_merge(payload)
+            forgejo_manage.require_binding(self.dir, body)
         except forgejo_manage.ManageError as error:
             raise ExecutionDenied(error.code) from None
         if self.passkeys is None:
@@ -3142,7 +3143,7 @@ class Executor:
             # Dev64-F GREEN (owner decision 2026-12-03): the OTHER assistant's installer-recorded review lets a pull
             # request into an ordinary work/ or test/ integration branch (forgejo_review explains every condition).
             from . import forgejo_review
-            want = {"client", "project", "number", "comment"} if call == "forgejo_review" else {"client", "project",
+            want = {"client", "project", "number", "comment", "head_sha", "base_sha"} if call == "forgejo_review" else {"client", "project",
                                                                                                "number"}
             if set(args) != want or type(client) is not str or type(args["number"]) is not int:
                 raise ExecutionDenied("runner_call_invalid")
@@ -3157,7 +3158,7 @@ class Executor:
             try:
                 if call == "forgejo_review":
                     return forgejo_review.review(self.dir, args["project"], args["number"], client,
-                                                 comment=args["comment"])
+                                                 head_sha=args["head_sha"], base_sha=args["base_sha"], comment=args["comment"])
                 return forgejo_review.merge_reviewed(self.dir, args["project"], args["number"], client,
                                                      is_member=member)
             except forgejo_review.ReviewError as error:

@@ -162,7 +162,8 @@ class ForgejoDrill(unittest.TestCase):
             time.sleep(1)
         self.assertEqual(pull["head_sha"], self.head("work/claude-drill"))
         done = fm.merge(self.state, {"client": "claude", "project": "stynpilot", "number": opened["number"],
-                                     "head_sha": pull["head_sha"], "base": "main", "title": "Drill"})
+                                     "head_sha": pull["head_sha"], "base": "main", "title": "Drill",
+                                     "url": pull["url"], "repository_id": pull["repository_id"]})
         self.assertTrue(done["merged"])
 
     def test_4_reviewed_merge_into_an_integration_branch(self):
@@ -179,7 +180,8 @@ class ForgejoDrill(unittest.TestCase):
             if fm.read(self.state, "stynpilot", "pull", {"number": opened["number"]})["result"]["mergeable"] is not None:
                 break
             time.sleep(1)
-        got = fr.review(self.state, "stynpilot", opened["number"], "claude", comment="drill review")
+        got = fr.review(self.state, "stynpilot", opened["number"], "claude",
+                        head_sha=self.head("work/chatgpt-drill"), base_sha=self.head("work/dev64-drill"), comment="drill review")
         self.assertEqual(got["base_sha"], self.head("work/dev64-drill"))       # real /branches/work/... path
         done = fr.merge_reviewed(self.state, "stynpilot", opened["number"], "chatgpt", is_member=lambda c: True)
         self.assertTrue(done["merged"])

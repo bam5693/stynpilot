@@ -85,7 +85,7 @@ class Base(unittest.TestCase):
         return pr["number"]
 
     def review(self, n, reviewer="chatgpt"):
-        return fr.review(self.state, "stynpilot", n, reviewer, http=self.forgejo)
+        return fr.review(self.state, "stynpilot", n, reviewer, head_sha=HEAD, base_sha=BASE, http=self.forgejo)
 
     def merge(self, n, client="claude", **kw):
         return fr.merge_reviewed(self.state, "stynpilot", n, client, is_member=lambda c: c in self.members,
@@ -106,6 +106,14 @@ class ReviewedMergeTests(Base):
         (post,) = self.posts()
         self.assertEqual(post[2], {"Do": "merge", "head_commit_id": HEAD, "delete_branch_after_merge": False})
         self.assertIsNone(fr.review_record(self.state, "stynpilot", n))       # one review, one merge
+
+    def test_review_never_records_uninspected_commits(self):
+        n = self.opened()
+        for head, base in ((NEWER, BASE), (HEAD, NEWER)):
+            with self.subTest(head=head, base=base), self.assertRaisesRegex(fr.ReviewError, "reviewed_commits_changed"):
+                fr.review(self.state, "stynpilot", n, "chatgpt", head_sha=head, base_sha=base, http=self.forgejo)
+            self.assertIsNone(fr.review_record(self.state, "stynpilot", n))
+        self.assertEqual(self.posts(), [])
 
     def test_no_self_review_and_no_forged_author(self):
         n = self.opened()
@@ -212,9 +220,9 @@ class ExecutorTests(t62.ExecutorFlowTests if t62 else unittest.TestCase):
         self.assertTrue(opened["result"]["recorded_author"], opened)
         n = opened["result"]["opened"]["number"]
         self.assertIn("cannot_review_its_own", str(self.call("forgejo_review", client="claude", project="stynpilot",
-                                                             number=n, comment="")))
+                                                             number=n, head_sha=HEAD, base_sha=BASE, comment="")))
         self.assertTrue(self.call("forgejo_review", client="chatgpt", project="stynpilot", number=n,
-                                  comment="Looks right")["ok"])
+                                  head_sha=HEAD, base_sha=BASE, comment="Looks right")["ok"])
         done = self.call("forgejo_merge_reviewed", client="claude", project="stynpilot", number=n)
         self.assertTrue(done["ok"] and done["result"]["merged"], done)
 

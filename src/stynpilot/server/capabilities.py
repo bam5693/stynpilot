@@ -339,6 +339,8 @@ class ForgejoMergeRequest(EmptyInput):
 class ForgejoReview(EmptyInput):                       # Dev64-F
     project: ProjectName
     number: StrictInt = Field(ge=1)
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$", description="Exact reviewed head commit")
+    base_sha: str = Field(pattern=r"^[0-9a-f]{40}$", description="Exact reviewed target commit")
     comment: str = Field(default="", max_length=4000)
 
 

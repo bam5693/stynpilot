@@ -1,0 +1,84 @@
+import json
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from stynpilot.job_performance import JobTelemetry
+from stynpilot.broker.jobs import JobRunner, LocalBackend
+
+
+class Source:
+    def __init__(self, *samples):
+        self.samples = iter(samples)
+
+    def sample(self):
+        value = next(self.samples)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+class PerformanceTests(unittest.TestCase):
+    def test_summary_and_finish_are_stable(self):
+        now = [10]
+        t = JobTelemetry("a" * 32, host=Source({"memory_used_percent": 25}, {"memory_used_percent": 35}),
+                         job=Source({"memory_bytes": 100}, {"memory_bytes": 200, "cpu_busy_cores": 1.5}),
+                         clock=lambda: now[0])
+        t.sample()
+        now[0] = 15
+        t.sample()
+        t.finish()
+        now[0] = 20
+        t.finish()
+        t.sample()
+        result = t.report()
+        self.assertEqual(result["elapsed_seconds"], 5)
+        self.assertEqual(result["host"]["metrics"]["memory_used_percent"]["mean"], 30)
+        self.assertEqual(result["job"]["metrics"]["memory_bytes"]["peak"], 200)
+        self.assertEqual(result["job"]["metrics"]["cpu_busy_cores"]["missing"], 1)
+        self.assertEqual(result["job"]["samples"], 2)
+        self.assertTrue(result["sampling_finished"])
+        json.dumps(result, allow_nan=False)
+
+    def test_failures_are_missing_not_zero(self):
+        t = JobTelemetry("a" * 32, host=Source(OSError()), job=Source({"memory_bytes": 0}))
+        t.sample()
+        t.finish()
+        result = t.report()
+        self.assertEqual(result["sample_errors"], 1)
+        self.assertIsNone(result["host"]["metrics"]["cpu_busy_percent"]["mean"])
+        self.assertEqual(result["job"]["metrics"]["memory_bytes"]["mean"], 0)
+
+    def test_thread_stops_and_does_not_record_after_finish(self):
+        seen = threading.Event()
+
+        class Signal:
+            def sample(self):
+                seen.set()
+                return {}
+
+        t = JobTelemetry("a" * 32, host=Signal(), job=Source({}), interval=5)
+        t.start()
+        self.assertTrue(seen.wait(2))
+        t.finish()
+        t.thread.join(2)
+        self.assertFalse(t.thread.is_alive())
+        self.assertTrue(t.report()["sampling_finished"])
+
+    def test_old_rows_have_no_report_and_new_report_is_decoded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = JobRunner(Path(tmp) / "state", owner_uid=os.getuid(), home=tmp,
+                          backend=LocalBackend(), gate=False)
+            self.addCleanup(r._db.close)
+            ident = "c" * 32
+            r._db.execute("insert into jobs(id,workspace,recipe,argv,state,quiesced) values(?,?,?,?,?,1)",
+                          (ident, tmp, "pytest", "[]", "done"))
+            self.assertIsNone(r.status(ident)["performance"])
+            r._db.execute("update jobs set performance_json=? where id=?",
+                          ('{"schema":1}', ident))
+            self.assertEqual(r.status(ident)["performance"], {"schema": 1})
+            self.assertNotIn("performance_json", r.status(ident))
+            r._db.execute("update jobs set performance_json='bad' where id=?", (ident,))
+            self.assertIsNone(r.status(ident)["performance"])

@@ -34,6 +34,7 @@ from pathlib import Path
 
 from .. import managed_activity, redact, repo_git, resource_gate, runner, runner_capacity, safefs, vault
 from . import apt
+from ..job_performance import JobTelemetry
 from ..projects_helper import block_devices
 from .helper import MEASURE_TIMEOUT, SLACK, STOP_WAIT, HelperError, LocalHelper, SystemdHelper, checkout_unit
 from .lab import CLIENT, LabError, SystemdLab
@@ -263,6 +264,8 @@ class JobRunner:
         if "client" not in columns:
             # Dev54: which assistant started the job (for the owner's live runner view). Older rows stay NULL.
             self._db.execute("alter table jobs add column client text")
+        if "performance_json" not in columns:
+            self._db.execute("alter table jobs add column performance_json text")
         self._workspace_policy = self.dir / "deckplay-workspace-authority.json"
         # Older releases read this table. Keep it empty even if a legacy
         # runner database was carried forward. A new grant needs a passkey.
@@ -1329,6 +1332,14 @@ class JobRunner:
                         _kill_group(proc)                         # the local client process always dies, whatever happened above
                     return
         threading.Thread(target=watch, daemon=True, name="stynpilot-job-disk").start()
+        telemetry = None
+        if isinstance(self.backend, SystemdBackend):
+            try:
+                telemetry = JobTelemetry(job_id)
+                telemetry.start()
+            except Exception:
+                # Performance observations must never change a job's outcome.
+                telemetry = None
         try:
             while True:
                 chunk = proc.stdout.read1(8192)          # returns what is there now (live output), not after 8 KiB
@@ -1341,12 +1352,16 @@ class JobRunner:
                 if len(chunk) > max(room, 0):
                     truncated = 1                               # keep draining so the process never blocks on a full pipe
             code = proc.wait()
+            if telemetry is not None:
+                telemetry.finish()
             # Do not launch repair in parallel with a possibly surviving job.
             if not isinstance(self.backend, SystemdBackend) or self.backend.stopped(job_id, proc.pid):
                 self._repair(job_id, local)
         finally:
             timer.cancel()
             stop_watch.set()
+            if telemetry is not None:
+                telemetry.finish()
             os.close(out)
             proc.stdout.close()
         with self._lock:
@@ -1356,6 +1371,13 @@ class JobRunner:
                 state = "done" if code == 0 else ("disk_limit" if disk_full.is_set() else ("timeout" if timed_out.is_set() else "failed"))
             self._db.execute("update jobs set state=?, exit_code=?, ended=?, truncated=? where id=?",
                              (state, code, int(self.clock()), truncated, job_id))
+            if telemetry is not None:
+                try:
+                    self._db.execute("update jobs set performance_json=? where id=?",
+                                     (json.dumps(telemetry.report(), allow_nan=False), job_id))
+                except Exception:
+                    # A missing optional report must not retain a runner slot.
+                    pass
             self._live.pop(job_id, None)
             self._user_of.pop(job_id, None)
             self._info.pop(job_id, None)
@@ -1410,6 +1432,11 @@ class JobRunner:
             raise JobError("unknown_job")
         d = dict(row)
         d["argv"] = json.loads(d["argv"])
+        raw_performance = d.pop("performance_json", None)
+        try:
+            d["performance"] = json.loads(raw_performance) if raw_performance else None
+        except (TypeError, ValueError):
+            d["performance"] = None
         d["stopped"] = d["state"] != "running" and self.stopped(job_id)
         return d
 

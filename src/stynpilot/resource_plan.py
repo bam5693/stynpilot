@@ -280,6 +280,8 @@ for _tunable in (
     Tunable("accounting.journal_wait_seconds", "float", 0.6, "s", (0.1, 10.0), (0.2, 3.0), category="telemetry"),
     # The owner's rule: retries stop within five minutes in total. That ceiling is a hard invariant.
     Tunable("connection.retry_total_seconds", "int", 300, "s", (10, 300), (30, 300), category="connection"),
+    Tunable("workspace.lease_seconds", "int", 1800, "s", (300, 86400), (600, 14400), category="workspace",
+            doc="How long a workspace claim lasts without renewal before another project member may take it over."),
     Tunable("board.lease_seconds", "int", 600, "s", (120, 7200), (300, 3600), category="assistants",
             doc="Task lease length; a lapsed lease only pauses a cloud assistant's task."),
 ):

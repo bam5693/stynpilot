@@ -183,6 +183,19 @@ class BoardTask(EmptyInput):
     task_id: str = Field(min_length=1, max_length=64)
 
 
+class PoolWorkspace(EmptyInput):
+    workspace_name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+class PoolCheckpoint(PoolWorkspace):
+    head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    dirty: list[str] = Field(default_factory=list, max_length=500)
+
+
+class BoardTakeover(BoardTask):
+    note: str = Field(default="", max_length=300)
+
+
 class PolicyDescribe(EmptyInput):
     category: str = Field(default="", max_length=32)
 

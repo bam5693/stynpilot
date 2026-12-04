@@ -3272,6 +3272,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         board_op("board.finish", capabilities.BoardFinish, "finish"),
         board_op("board.withdraw", capabilities.BoardTask, "withdraw"),
         board_op("board.resume", capabilities.BoardResume, "resume"),
+        board_op("board.takeover", capabilities.BoardTakeover, "takeover"),
         board_op("board.instruct", capabilities.BoardInstruct, "instruct"),
         board_op("board.ack", capabilities.BoardAck, "ack"),
         board_op("board.list", capabilities.BoardProject, "list"),
@@ -3302,6 +3303,18 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("policy.request-envelope", device_id, work, write=True)
 
+    def pool_op(name, model, call, write):
+        """Dev67 workspace pool: the caller's verified identity is the occupant; reads show only its projects."""
+        def handler(device_id, **arguments):
+            def work(owner):
+                client = ctx.proposer.client if write else getattr(ctx, "client", None)
+                if client is None:
+                    return _error("client_not_enrolled_or_revoked")
+                return broker.runner(call, {"client": client, **arguments})
+            return run(name, device_id, work, write=write)
+        return capabilities.Operation(name, 1, "GREEN", "workspace.propose" if write else "health.read", model,
+                                      handler)
+
     def adapter_catalog_view(device_id):
         """Dev67 GREEN read: the reviewed read-only adapter catalog (definitions to grant with adapter.request-profile)."""
         def work(_):
@@ -3318,6 +3331,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         policy_op("policy.history", capabilities.PolicyHistory, "policy_history", False),
         policy_op("policy.ledger", capabilities.EmptyInput, "policy_ledger", False),
         policy_op("system.capabilities", capabilities.EmptyInput, "policy_inventory", False),
+        pool_op("workspace.pool", capabilities.EmptyInput, "pool_status", False),
+        pool_op("workspace.claim", capabilities.PoolWorkspace, "pool_claim", True),
+        pool_op("workspace.release", capabilities.PoolWorkspace, "pool_release", True),
+        pool_op("workspace.checkpoint", capabilities.PoolCheckpoint, "pool_checkpoint", True),
         policy_op("policy.preview", capabilities.PolicyPreview, "policy_preview", False),
         policy_op("policy.apply", capabilities.PolicyApply, "policy_apply", True),
         policy_op("policy.reset", capabilities.PolicyReset, "policy_reset", True),

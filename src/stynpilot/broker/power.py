@@ -53,7 +53,7 @@ FENCED_CALLS = frozenset({
     "fan_status", "fan_restore", "screen_profile", "screen_record", "foreign_list", "safe_install_profile",
     "power_status", "power_cancel", "publish_destinations",
     "policy_describe", "policy_preview", "policy_history", "policy_ledger",
-    "policy_inventory"})      # Dev67 runtime policy reads
+    "policy_inventory", "pool_status"})      # Dev67 runtime policy reads
 
 
 class PowerError(Exception):

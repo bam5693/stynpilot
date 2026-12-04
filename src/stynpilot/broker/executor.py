@@ -3002,7 +3002,7 @@ class Executor:
                 if project is not None and project not in repo_git.project_workspaces.PROJECTS:
                     return self._private_floor_ready(project=True) and jobs.workspace_allowed(path, client)
                 return jobs.workspace_allowed(path, client)
-            if jobs.pool_holder(path) is not None:
+            if getattr(jobs, "pool_holder", lambda _path: None)(path) is not None:
                 return jobs.workspace_allowed(path, client)  # Dev67: an imported shared checkout has one holder
             return (name != "deckplay-hq"
                     or (jobs.workspace_allowed(path, client) and self._private_floor_ready()))

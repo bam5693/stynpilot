@@ -73,7 +73,17 @@ def _ceiling(raw):
     return None if raw.strip() == b"max" else number(raw)
 
 
-def evaluate_limits(values):
+def ceilings():
+    """Dev67: hardware-scaled ceilings (machine RAM minus 2 GiB, its CPUs); the reviewed fixed values if unknown."""
+    try:
+        from . import resource_plan
+        return resource_plan.local_ai_ceilings()
+    except Exception:                                       # noqa: BLE001 - fall back to the reviewed fixed ceilings
+        return None
+
+
+def evaluate_limits(values, limits=None):
+    limits = limits or {"high": MAX_HIGH, "memory": MAX_MEMORY, "cpu": MAX_CPU, "tasks": MAX_TASKS}
     high = _ceiling(values["memory.high"])
     memory = _ceiling(values["memory.max"])
     swap = _ceiling(values["memory.swap.max"])
@@ -84,11 +94,11 @@ def evaluate_limits(values):
     if not period:
         raise ValueError("invalid CPU period")
     checks = {
-        "memory_high": high is not None and memory is not None and 0 < high <= min(MAX_HIGH, memory),
-        "memory_max": memory is not None and 0 < memory <= MAX_MEMORY,
+        "memory_high": high is not None and memory is not None and 0 < high <= min(limits["high"], memory),
+        "memory_max": memory is not None and 0 < memory <= limits["memory"],
         "swap_disabled": swap == 0,
-        "cpu_quota": quota is not None and 0 < quota <= MAX_CPU * period,
-        "tasks_max": tasks is not None and 0 < tasks <= MAX_TASKS,
+        "cpu_quota": quota is not None and 0 < quota <= limits["cpu"] * period,
+        "tasks_max": tasks is not None and 0 < tasks <= limits["tasks"],
     }
     return checks, {"memory_high_bytes": high, "memory_max_bytes": memory,
                     "memory_swap_max_bytes": swap, "memory_current_bytes": current,
@@ -130,7 +140,7 @@ def inspect(*, run=command, read=read_bounded, uid=None, inventory=local_ai.mode
         root = Path("/sys/fs/cgroup" + cgroup)
         names = ("memory.high", "memory.max", "memory.swap.max",
                  "pids.max", "cpu.max", "memory.current")
-        limits, observed = evaluate_limits({name: read(root / name, 128) for name in names})
+        limits, observed = evaluate_limits({name: read(root / name, 128) for name in names}, ceilings())
         checks.update(limits)
         report["limits"] = observed
         # Inspect only these fixed environment settings, never return raw environment.

@@ -110,7 +110,52 @@ def _guest_vcpus(f):
 
 def _ai_memory(f):
     got = _need(f, "memory_total_mb")
-    return None if got is None else max(2048, _round_down(got[0] // 4, 256))
+    if got is None:
+        return None
+    # 9/32 of the installed RAM (MemTotal rounded up to whole 8 GiB, since firmware and graphics keep some): exactly
+    # the reviewed 9 GiB on the owner's 32 GB Ryzen, scaling with upgrades. Readiness still caps it at RAM - 2 GiB.
+    installed = -(-got[0] // 8192) * 8192
+    return max(2048, _round_down(installed * 9 // 32, 256))
+
+
+def _ai_cores(f):
+    got = _need(f, "cpus")
+    return None if got is None else max(2, min(16, got[0] // 6))
+
+
+LOCAL_AI_TASKS = 128
+
+
+def local_ai_limits(policy, f=None):
+    """Dev67: the local model service's limits from policy + measured facts (replaces the fixed 7G/9G/400%)."""
+    f = facts() if f is None else f
+    memory = int(policy.effective("local_ai.memory_mb", f))
+    cores = int(policy.effective("local_ai.cpu_cores", f))
+    return {"memory_max_mb": memory, "memory_high_mb": max(1024, _round_down(memory * 7 // 9, 256)),
+            "cpu_cores": cores, "tasks_max": LOCAL_AI_TASKS}
+
+
+def _size(mib):
+    return "%dG" % (mib // 1024) if mib % 1024 == 0 else "%dM" % mib
+
+
+def local_ai_properties(limits):
+    """Whole GiB are written as G, so the Ryzen's auto values (7G/9G/400%) equal the reviewed fixed LIMITS exactly."""
+    return ("MemoryHigh=" + _size(limits["memory_high_mb"]), "MemoryMax=" + _size(limits["memory_max_mb"]),
+            "MemorySwapMax=0", "CPUQuota=%d%%" % (limits["cpu_cores"] * 100), "TasksMax=%d" % limits["tasks_max"])
+
+
+def local_ai_ceilings(f=None):
+    """Readiness/launch ceilings in bytes and cores: never more than the machine minus 2 GiB (memory) or its CPUs.
+    Unknown facts fall back to the reviewed fixed ceilings (9G/4 cores), never to something larger."""
+    f = facts() if f is None else f
+    got = _need(f, "memory_total_mb", "cpus")
+    if got is None or got[0] <= 4096 or got[1] < 1:
+        return {"memory": 9216 * MIB, "high": 7168 * MIB, "cpu": 4, "tasks": LOCAL_AI_TASKS}
+    total, cpus = got
+    memory = min(65536, total - 2048)
+    # At most half the CPUs (at least the reviewed 4) so the model can never take the whole machine.
+    return {"memory": memory * MIB, "high": memory * MIB, "cpu": min(32, max(4, cpus // 2)), "tasks": LOCAL_AI_TASKS}
 
 
 for _tunable in (
@@ -131,7 +176,10 @@ for _tunable in (
     Tunable("lab.guest_vcpus", "int", AUTO, "vCPUs", (1, 64), (2, 8), category="lab", auto=_guest_vcpus,
             fallback=2, applies="next_start", doc="Disposable guest vCPUs for sized scenarios."),
     Tunable("local_ai.memory_mb", "int", AUTO, "MiB", (1024, 1 << 20), (2048, 16384), category="local_ai",
-            auto=_ai_memory, fallback=2048, applies="next_start", doc="Memory budget for the local model runtime."),
+            auto=_ai_memory, fallback=9216, applies="next_start",
+            doc="MemoryMax of the local model service (MemoryHigh is 7/9 of it); also its ledger reservation."),
+    Tunable("local_ai.cpu_cores", "int", AUTO, "cores", (1, 64), (1, 8), category="local_ai", auto=_ai_cores,
+            fallback=4, applies="next_start", doc="CPU quota of the local model service, in whole cores."),
     Tunable("pressure.memory_pause_avg10", "float", 20.0, "% stall", (1.0, 90.0), (5.0, 50.0), category="pressure",
             doc="Refuse new work above this memory pressure (resume below the resume threshold)."),
     Tunable("pressure.memory_resume_avg10", "float", 10.0, "% stall", (0.0, 90.0), (1.0, 40.0), category="pressure"),

@@ -137,7 +137,8 @@ def restorable(before):
 def contained(uid, read=local_ai_readiness.read_bounded):
     group = inference_settlement.service_cgroup(uid)
     try:
-        checks, observed = local_ai_readiness.evaluate_limits({name: read(group / name, 128) for name in _CONTROLS})
+        checks, observed = local_ai_readiness.evaluate_limits({name: read(group / name, 128) for name in _CONTROLS},
+                                                              local_ai_readiness.ceilings())
     except (OSError, ValueError, KeyError):
         raise ActivityError("local_ai_containment_unverified") from None
     return all(checks.values()), observed
@@ -172,7 +173,7 @@ def _put_back(uid, before, back, systemctl, read):
         raise ActivityError("local_ai_containment_rollback_unverified")
 
 
-def apply(uid, *, persist, systemctl=owner_systemctl, read=local_ai_readiness.read_bounded):
+def apply(uid, *, persist, systemctl=owner_systemctl, read=local_ai_readiness.read_bounded, limits=None):
     """Apply the fixed limits live. ``persist(before)`` must durably record the current values BEFORE anything is
     changed (review S2), so they survive a crash and can be put back by a later approved rollback. Any failure after
     the change was dispatched, of any type, triggers the put-back; a put-back that cannot be proven on the real
@@ -186,7 +187,13 @@ def apply(uid, *, persist, systemctl=owner_systemctl, read=local_ai_readiness.re
     back = restorable(before)                          # refuse up front if we could not undo it
     persist(before)                                    # durable before the first change
     try:
-        systemctl(uid, ["set-property", UNIT, *LIMITS])
+        # Dev67: ``limits`` (resource_plan.local_ai_limits) replaces the fixed values; None keeps the reviewed LIMITS.
+        if limits is None:
+            wanted = LIMITS
+        else:
+            from . import resource_plan
+            wanted = resource_plan.local_ai_properties(limits)
+        systemctl(uid, ["set-property", UNIT, *wanted])
         ok, observed = contained(uid, read)
         if ok and show(uid, systemctl)["ActiveState"] == "active":
             return {"limits": observed, "before": before}

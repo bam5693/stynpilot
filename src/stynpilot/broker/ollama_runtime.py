@@ -237,22 +237,59 @@ def remove_policy(state):
     return True
 
 
-def start_argv(executable):
+def start_argv(executable, limits=None):
+    """``limits`` (Dev67, resource_plan.local_ai_limits) sizes the unit; None keeps the reviewed fixed LIMITS."""
+    if limits is None:
+        properties = LIMITS
+    else:
+        from .. import resource_plan
+        properties = resource_plan.local_ai_properties(limits)
     argv = ["/usr/bin/systemd-run", "--user", "--unit=" + UNIT, "--description=StyNpilot local Ollama",
             "--property=KillMode=control-group", "--property=TimeoutStopSec=30",
             "--property=UnsetEnvironment=" + UNSET]
-    argv += ["--property=" + limit for limit in LIMITS]
+    argv += ["--property=" + limit for limit in properties]
     argv += ["--setenv=%s=%s" % (key.decode(), value.decode()) for key, value in sorted(ENV_REQUIRED.items())]
     return argv + ["--", executable, "serve"]
 
 
-def launch_allowed(argv, *, root=RUNTIME_ROOT):
-    """Exactly one fixed argv per root-held runtime; nothing else may be launched through the owner helper."""
-    if type(argv) is not list or len(argv) < 3 or argv[-1] != "serve":
+_SIZED = re.compile(r"--property=MemoryHigh=([1-9][0-9]{0,6})([MG])\0--property=MemoryMax=([1-9][0-9]{0,6})([MG])\0"
+                    r"--property=MemorySwapMax=0\0--property=CPUQuota=([1-9][0-9]{0,3})00%\0"
+                    r"--property=TasksMax=([1-9][0-9]{0,3})\Z")
+
+
+def sized_limits(argv, *, ceilings=None):
+    """The policy-sized limits inside a launch argv, or None unless every one parses exactly and stays inside the
+    hardware ceilings (memory <= RAM - 2 GiB, high <= max, cores <= CPUs, swap off, tasks <= 128)."""
+    props = [a for a in argv if re.match(r"--property=(MemoryHigh|MemoryMax|MemorySwapMax|CPUQuota|TasksMax)=", a)]
+    found = _SIZED.fullmatch("\0".join(props)) if len(props) == 5 else None
+    if found is None:
+        return None
+    raw_high, unit_high, raw_memory, unit_memory, raw_cores, raw_tasks = found.groups()
+    high = int(raw_high) * (1024 if unit_high == "G" else 1)
+    memory = int(raw_memory) * (1024 if unit_memory == "G" else 1)
+    cores, tasks = int(raw_cores), int(raw_tasks)
+    if ceilings is None:
+        from .. import resource_plan
+        ceilings = resource_plan.local_ai_ceilings()
+    if not (high <= memory and memory << 20 <= ceilings["memory"] and high << 20 <= ceilings["high"]
+            and cores <= ceilings["cpu"] and tasks <= ceilings["tasks"]):
+        return None
+    return {"memory_max_mb": memory, "memory_high_mb": high, "cpu_cores": cores, "tasks_max": tasks}
+
+
+def launch_allowed(argv, *, root=RUNTIME_ROOT, ceilings=None):
+    """Exactly one fixed argv shape per root-held runtime; nothing else may be launched through the owner helper.
+    Dev67: the five limit values may be policy-sized, each bounded by the hardware ceilings; the rest is exact."""
+    if type(argv) is not list or len(argv) < 3 or argv[-1] != "serve" or any(type(a) is not str for a in argv):
         return False
     exe = argv[-2]
     match = re.fullmatch(re.escape(str(root)) + r"/([0-9a-f]{64})/bin/ollama", exe)
-    return match is not None and argv == start_argv(exe)
+    if match is None:
+        return False
+    if argv == start_argv(exe):
+        return True
+    limits = sized_limits(argv, ceilings=ceilings)
+    return limits is not None and argv == start_argv(exe, limits)
 
 
 def unit_state(show):
@@ -268,7 +305,7 @@ SHOW = ["show", "--no-pager", "--property=LoadState,ActiveState", UNIT]
 
 
 def start(policy, *, systemctl, launch, identity, claim_held, paused, root=RUNTIME_ROOT,
-          sleep=time.sleep, wait=10.0):
+          sleep=time.sleep, wait=10.0, limits=None):
     """Start the fixed unit from the approved root-held runtime and prove what actually runs.
 
     ``systemctl(argv)``/``launch(argv)`` run as the owner; ``identity()`` returns the running unit's MainPID
@@ -291,7 +328,7 @@ def start(policy, *, systemctl, launch, identity, claim_held, paused, root=RUNTI
         _deny("local_ai_runtime_stopping")
     if state["load"] == "loaded" and state["active"] == "failed":
         systemctl(["reset-failed", UNIT])
-    argv = start_argv(exe)
+    argv = start_argv(exe, limits)
     if not launch_allowed(argv, root=root):
         _deny("local_ai_runtime_invalid")
     launch(argv)

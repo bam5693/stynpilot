@@ -1705,14 +1705,41 @@ class Executor:
     def _runtime_start(self):
         from . import ollama_runtime
         from .. import local_ai_containment
+        from .. import resource_plan
         with self.runs._tx() as db:
             paused = automation_policy.current(db)["paused"]
-        return ollama_runtime.start(
-            ollama_runtime.read_policy(self.dir),
-            systemctl=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv),
-            launch=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv, launch=True),
-            identity=self._runtime_identity, claim_held=managed_activity.held(self.dir), paused=paused,
-            root=self._runtime_root)
+        # Dev67: sized from runtime policy + the measured machine (no fixed 7G/9G/400%), and booked in the ONE
+        # reservation ledger shared with runner jobs and lab guests. A long-running service keeps its booking until
+        # the next start re-books it, so a stale booking can only refuse more work, never overcommit the machine.
+        facts = (getattr(self, "resource_facts", None) or resource_plan.facts)()
+        limits = resource_plan.local_ai_limits(self.policy_store(), facts)
+        book = resource_plan.ledger_for(self.dir / "runtime-policy.json")
+        approved = ollama_runtime.read_policy(self.dir)
+        booked = None
+        if approved is not None and not paused:            # unapproved or paused: start() refuses with its own reason
+            book.release("local_ai", "ollama")
+            try:
+                book.reserve("local_ai", "ollama", cpus=limits["cpu_cores"], memory_mb=limits["memory_max_mb"],
+                             f=facts)
+                booked = True
+            except resource_plan.LedgerError as error:
+                booked = error.code
+        try:
+            if booked not in (None, True):
+                # Only a NEW launch is refused for budget; an already running managed service is still reported.
+                state = ollama_runtime.unit_state(local_ai_containment.owner_systemctl(self.owner_uid, ollama_runtime.SHOW))
+                if state["active"] not in ("active", "activating", "reloading"):
+                    raise managed_activity.ActivityError("local_ai_" + booked)
+            return ollama_runtime.start(
+                approved,
+                systemctl=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv),
+                launch=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv, launch=True),
+                identity=self._runtime_identity, claim_held=managed_activity.held(self.dir), paused=paused,
+                root=self._runtime_root, limits=limits)
+        except Exception:
+            if booked is True:
+                book.release("local_ai", "ollama")
+            raise
 
     def _local_ai_runtime(self, payload):
         from . import ollama_runtime
@@ -1765,7 +1792,9 @@ class Executor:
             if payload["action"] == UNCONTAIN:
                 before = self._containment_before(payload["contain_request"])
                 return {"ok": True, "action": UNCONTAIN, **containment.roll_back(self.owner_uid, before)}
-            done = containment.apply(self.owner_uid, persist=persist)
+            from .. import resource_plan
+            done = containment.apply(self.owner_uid, persist=persist,
+                                     limits=resource_plan.local_ai_limits(self.policy_store()))
         except managed_activity.ActivityError as error:
             if error.code in ("local_ai_containment_not_applied_restored", "local_ai_service_not_running",
                               "local_ai_containment_rollback_invalid", "local_ai_containment_record_failed",

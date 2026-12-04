@@ -1,0 +1,13 @@
+{
+  "name": "dev68-smoke-acceptance",
+  "packages": ["jq"],
+  "steps": [
+    {"name": "guest facts", "run": "nproc; grep MemTotal /proc/meminfo; df -h /; systemctl --version | head -1; id"},
+    {"name": "verified package installed", "run": "echo '{\"a\": 1}' | jq -e .a"},
+    {"name": "system management", "run": "useradd -m smokeuser && systemd-run --wait --uid=smokeuser /bin/true && userdel -r smokeuser", "timeout": 120},
+    {"name": "service lifecycle", "run": "systemd-run --unit=smoke-svc sleep 300 && systemctl is-active smoke-svc && systemctl stop smoke-svc && ! systemctl is-active smoke-svc", "timeout": 120},
+    {"name": "failure is detected", "run": "exit 3", "expect": "fail"},
+    {"name": "recovery after failure", "run": "python3 -c 'print(\"recovered\")'"},
+    {"name": "candidate code measures the guest", "run": "PYTHONPATH=src python3 -I -c 'import sys; sys.path.insert(0, \"src\"); import stynpilot.resource_plan as r; f = r.facts(); print(f); sys.exit(0 if f.get(\"cpus\", 0) >= 2 else 1)'", "timeout": 120}
+  ]
+}

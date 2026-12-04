@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -50,7 +51,11 @@ MARKER = dev_lab_policy.SCENARIOS[SCENARIO][2]
 FORGEJO_SCENARIO = "guest_forgejo_drill"
 RELEASE_SCENARIO = "guest_release_rollback"
 PERFORMANCE_SCENARIO = "guest_job_performance"      # Dev66 (broker.lab_performance)
-GUEST_SCENARIOS = frozenset({SCENARIO, FORGEJO_SCENARIO, RELEASE_SCENARIO, PERFORMANCE_SCENARIO})
+AUDIT_SCENARIO = "guest_audit"                      # Dev68 SMOKE: general disposable audit guest
+GUEST_SCENARIOS = frozenset({SCENARIO, FORGEJO_SCENARIO, RELEASE_SCENARIO, PERFORMANCE_SCENARIO, AUDIT_SCENARIO})
+AUDIT_PLAN = "audit/plan.json"
+AUDIT_PLAN_MAX = 64 << 10
+AUDIT_MAX_STEPS = 64
 MAX_DEPENDENCIES = 160                       # packages of the guest-side dependency closure
 MAX_DEPENDENCY_BYTES = 160 << 20
 MAX_PACKAGE = 64 << 20
@@ -570,6 +575,129 @@ def _release_media(source, commit, digest, folder, *, package, iso_tool, run, fe
     return _write_isos(work, folder, iso_tool, run)
 
 
+AUDIT_USER_DATA = """#cloud-config
+bootcmd:
+  - [systemctl, stop, --no-block, systemd-networkd-wait-online.service]
+runcmd:
+  - |
+    set -u
+    trap 'systemctl poweroff --no-block' EXIT
+    test "$(cat /sys/class/dmi/id/product_name)" = STYNPILOT-DISPOSABLE || exit 1
+    test "$(ls /sys/class/net)" = lo || exit 1
+    systemctl mask --runtime --now serial-getty@ttyS0.service || exit 1
+    mkdir -p /mnt/stynpilot-lab /srv/audit/candidate /srv/audit/media
+    mount -o ro,nosuid,nodev,noexec /dev/sr1 /mnt/stynpilot-lab || exit 1
+    cd /mnt/stynpilot-lab
+    test "$(cat commit)" = {commit} || exit 1
+    test "$(sed -n '1p' sha256sums)" = '{digest}  source.tar' || exit 1
+    sha256sum --strict -c sha256sums >/dev/ttyS0 || exit 1
+    echo "STYNPILOT_GUEST_CANDIDATE {commit} AUDIT" >/dev/ttyS0
+    echo "STYNPILOT_AUDIT_GUEST vcpus=$(nproc) memory_kb=$(awk '/MemTotal/{{print $2}}' /proc/meminfo) root_kb=$(df -k / | awk 'NR==2{{print $2}}')" >/dev/ttyS0
+    if test -s deps/roots; then
+      cp -r deps /srv/audit/media/ || exit 1
+      echo "deb [trusted=yes] file:/srv/audit/media/deps ./" >/srv/audit/media/lab.list
+      LAB="-o Dir::Etc::sourcelist=/srv/audit/media/lab.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0"
+      apt-get $LAB -q update >/dev/ttyS0 2>&1 || exit 1
+      apt-get $LAB -q -y --no-install-recommends -o Dpkg::Options::=--force-confold install $(cat deps/roots) \\
+        >/dev/ttyS0 2>&1 || {{ echo "STYNPILOT_GUEST_DEPENDENCIES_UNSATISFIED" >/dev/ttyS0; exit 1; }}
+    fi
+    tar -C /srv/audit/candidate -xf source.tar || exit 1
+    check_status=0
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 HOME=/root \\
+      python3 -I /srv/audit/candidate/tools/dev/audit_guest.py /srv/audit/candidate/audit/plan.json \\
+      >/root/stynpilot-guest-check.log 2>&1 || check_status=$?
+    cat /root/stynpilot-guest-check.log >/dev/ttyS0 || exit 1
+    test "$check_status" -eq 0 && grep -q '^{marker}$' /root/stynpilot-guest-check.log || check_status=1
+    exit "$check_status"
+"""
+_AUDIT_STEP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:-]{0,63}\Z")
+
+
+def audit_plan(source):
+    """Dev68 SMOKE: the candidate's typed audit plan, read from the verified source archive and validated here before
+    anything is staged. {"name"?, "packages"?: [Ubuntu package names], "steps": [{"name", "run", "timeout"?,
+    "expect"?: "pass"|"fail"}]}. Steps run only inside the disposable guest (tools/dev/audit_guest.py)."""
+    import io
+    try:
+        with tarfile.open(fileobj=io.BytesIO(source), mode="r:") as archive:
+            member = archive.getmember(AUDIT_PLAN)
+            if not member.isreg() or not 0 < member.size <= AUDIT_PLAN_MAX:
+                raise GuestError("lab_audit_plan_invalid")
+            raw = archive.extractfile(member).read(AUDIT_PLAN_MAX + 1)
+    except KeyError:
+        raise GuestError("lab_audit_plan_missing") from None
+    except (tarfile.TarError, OSError, EOFError):
+        raise GuestError("lab_audit_plan_invalid") from None
+    try:
+        plan = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise GuestError("lab_audit_plan_invalid") from None
+    packages, steps = (plan.get("packages", []), plan.get("steps")) if type(plan) is dict else (None, None)
+    if (type(plan) is not dict or set(plan) - {"name", "packages", "steps"} or type(packages) is not list
+            or len(packages) > 64 or not all(type(p) is str and apt._PKG.fullmatch(p) for p in packages)
+            or type(steps) is not list or not 1 <= len(steps) <= AUDIT_MAX_STEPS):
+        raise GuestError("lab_audit_plan_invalid")
+    for step in steps:
+        if (type(step) is not dict or set(step) - {"name", "run", "timeout", "expect"}
+                or type(step.get("name")) is not str or not _AUDIT_STEP_NAME.fullmatch(step["name"])
+                or type(step.get("run")) is not str or not 0 < len(step["run"]) <= 4000
+                or ("timeout" in step and (type(step["timeout"]) is not int or not 1 <= step["timeout"] <= 3600))
+                or step.get("expect", "pass") not in ("pass", "fail")):
+            raise GuestError("lab_audit_plan_invalid")
+    return plan
+
+
+def _audit_media(source, commit, digest, folder, *, iso_tool, run, fetch_archive, cache_dir, closure):
+    dev_lab_policy.scenario_request(commit, AUDIT_SCENARIO)
+    if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise GuestError("lab_source_digest_required")
+    if hashlib.sha256(source).hexdigest() != digest:
+        raise GuestError("lab_source_digest_mismatch")
+    plan = audit_plan(source)
+    work = folder / "media"
+    shutil.rmtree(work, ignore_errors=True)
+    (work / "seed").mkdir(parents=True, mode=0o700)
+    (work / "payload" / "deps").mkdir(parents=True, mode=0o700)
+    sums, roots = ["%s  source.tar" % digest], sorted(set(plan.get("packages", [])))
+    total, index = 0, []
+    if roots:
+        try:
+            prereq = work / "downloads"
+            prereq.mkdir(mode=0o700)
+            options = {} if cache_dir is None else {"cache_dir": cache_dir}
+            for name in closure(roots):
+                blob = fetch_archive(name, prereq, max_bytes=32 << 20, **options)
+                total += len(blob)
+                if total > MAX_DEPENDENCY_BYTES:
+                    raise GuestError("lab_guest_package_dependencies_too_large")
+                path = work / "payload" / "deps" / (name + ".deb")
+                path.write_bytes(blob)
+                blob_digest = hashlib.sha256(blob).hexdigest()
+                sums.append("%s  deps/%s.deb" % (blob_digest, name))
+                control = run(["/usr/bin/dpkg-deb", "-f", str(path)], env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                              timeout=60, check=True, capture_output=True, text=True).stdout.strip()
+                if not control.startswith("Package: ") or "\n\n" in control:
+                    raise GuestError("lab_guest_drill_prerequisites_unverified")
+                index.append("%s\nFilename: ./%s.deb\nSize: %d\nSHA256: %s\n" % (control, name, len(blob), blob_digest))
+        except GuestError:
+            raise
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            raise GuestError("lab_guest_drill_prerequisites_unverified") from None
+        shutil.rmtree(prereq, ignore_errors=True)
+    deps = work / "payload" / "deps"
+    (deps / "Packages").write_text("\n".join(index))
+    (deps / "roots").write_text((" ".join(roots) + "\n") if roots else "")
+    for name in ("Packages", "roots"):
+        sums.append("%s  deps/%s" % (hashlib.sha256((deps / name).read_bytes()).hexdigest(), name))
+    (work / "payload" / "source.tar").write_bytes(source)
+    (work / "payload" / "sha256sums").write_text("\n".join(sums) + "\n")
+    (work / "payload" / "commit").write_text(commit + "\n")
+    (work / "seed" / "meta-data").write_text("instance-id: stynpilot-%s\nlocal-hostname: stynpilot-guest\n" % commit[:12])
+    (work / "seed" / "user-data").write_text(AUDIT_USER_DATA.format(
+        commit=commit, digest=digest, marker=dev_lab_policy.SCENARIOS[AUDIT_SCENARIO][2]))
+    return _write_isos(work, folder, iso_tool, run)
+
+
 def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=subprocess.run,
           fetch_archive=apt.fetch_verified_archive, cache_dir=None, scenario=SCENARIO, read_forgejo=forgejo_binary,
           package=None, closure=dependency_closure):
@@ -578,6 +706,9 @@ def media(source, commit, digest, folder, *, iso_tool=TOOLS["iso_tool"], run=sub
         return _release_media(source, commit, digest, folder, package=package, iso_tool=iso_tool, run=run,
                               fetch_archive=fetch_archive, cache_dir=cache_dir, read_forgejo=read_forgejo,
                               closure=closure)
+    if scenario == AUDIT_SCENARIO:
+        return _audit_media(source, commit, digest, folder, iso_tool=iso_tool, run=run, fetch_archive=fetch_archive,
+                            cache_dir=cache_dir, closure=closure)
     if scenario == PERFORMANCE_SCENARIO:
         from . import lab_performance
         return lab_performance.media(source, commit, digest, folder, iso_tool=iso_tool, run=run,
@@ -629,10 +760,10 @@ _GUEST_WORKER = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only
 # Dev68: the claimed-paths confinement qualification is sized too. Its in-guest check admits real confined probes
 # through the guest's own resource ledger, which keeps a CPU reserve: a 2-vCPU guest has a CPU budget of zero and
 # refuses every probe (host_cpu_budget_full) - a sizing refusal, never evidence about confinement.
-SIZED_SCENARIOS = frozenset({PERFORMANCE_SCENARIO, SCENARIO})
+SIZED_SCENARIOS = frozenset({PERFORMANCE_SCENARIO, SCENARIO, AUDIT_SCENARIO})
 # The least each sized scenario's workload needs (vCPUs, MiB). The policy size shrinks to the host's current headroom
 # but never below this; below it the start is refused precisely (resource_plan.GuestTooSmall).
-SCENARIO_MINIMUMS = {PERFORMANCE_SCENARIO: (4, 4096), SCENARIO: (4, 4096)}
+SCENARIO_MINIMUMS = {PERFORMANCE_SCENARIO: (4, 4096), SCENARIO: (4, 4096), AUDIT_SCENARIO: (2, 3072)}
 BASE_PROFILE = {"memory_mb": GUEST_MEMORY_MIB, "vcpus": 2}
 DISK_GB = 16                                   # the base overlay size (unchanged for every unsized guest)
 

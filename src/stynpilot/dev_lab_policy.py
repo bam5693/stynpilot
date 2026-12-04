@@ -36,6 +36,9 @@ SCENARIOS = MappingProxyType({
     # Dev66: real systemd job units in the guest: whole-lifetime accounting, light/cancelled/concurrent jobs and the
     # sampler's monitoring overhead (tests/test_dev66_performance_real.py).
     "guest_job_performance": ("guest", "job-performance", "STYNPILOT_JOB_PERFORMANCE_OK"),
+    # Dev68 SMOKE: a general disposable AUDIT guest: the candidate's own typed audit plan (audit/plan.json) with
+    # verified Ubuntu packages installed offline, commands/tests/services run as root INSIDE the throwaway guest only.
+    "guest_audit": ("guest", "audit", "STYNPILOT_AUDIT_OK"),
 })
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CACHE_FILES = MappingProxyType({

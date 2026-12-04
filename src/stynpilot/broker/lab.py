@@ -408,7 +408,7 @@ class LabJobs:
                     "lab_guest_acl_download_timeout", "lab_guest_acl_archive_unverified",
                     "lab_guest_forgejo_binary_unavailable", "lab_guest_drill_prerequisites_unverified",
                     "lab_guest_package_dependencies_unresolved", "lab_guest_package_dependencies_too_large",
-                    "lab_guest_package_invalid",
+                    "lab_guest_package_invalid", "lab_audit_plan_missing", "lab_audit_plan_invalid",
                     "lab_source_digest_required", "lab_source_digest_mismatch"):
                 code = error.code
             elif isinstance(error, subprocess.TimeoutExpired):

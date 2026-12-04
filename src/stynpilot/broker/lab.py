@@ -283,17 +283,25 @@ class LabJobs:
             raise LabError("managed_activity_busy")
         profile = None
         if guest:
-            from .lab_guest import SIZED_SCENARIOS
+            from .lab_guest import SCENARIO_MINIMUMS, SIZED_SCENARIOS
             if scenario in SIZED_SCENARIOS:
                 # Dev67: sized from runtime policy and the measured host (no hardcoded size); the host must keep the
                 # guest plus QEMU overhead plus the desktop reserve available.
+                # Dev68: shrunk to the current headroom, never below the scenario's minimum (precise refusal).
                 from .. import resource_plan
-                profile = resource_plan.lab_guest_profile(self.policy, self.facts())
+                try:
+                    profile = resource_plan.lab_guest_profile(self.policy, self.facts(),
+                                                              minimum=SCENARIO_MINIMUMS.get(scenario))
+                except resource_plan.LedgerError as error:
+                    raise LabError(error.code) from None
         available = self.memory()
         disk = os.statvfs(self.root)
         needed = (profile["host_min_available_mb"] << 20) if profile else (MIN_MEMORY if guest else 3 << 30)
+        # Dev68: a larger guest overlay needs that much more host disk (the base 22 GiB covers a 16 GiB overlay).
+        disk_needed = ((22 + max(0, profile.get("disk_gb", 16) - 16)) << 30) if profile else (
+            (22 << 30) if guest else (512 << 20))
         if (available is None or available < needed
-                or disk.f_bavail * disk.f_frsize < ((22 << 30) if guest else (512 << 20)) or disk.f_favail < 1024):
+                or disk.f_bavail * disk.f_frsize < disk_needed or disk.f_favail < 1024):
             raise LabError("lab_insufficient_headroom")
         if isinstance(self.backend, SystemdLab):
             # Dev66: a VM run is the heaviest workload; under sustained host memory/I-O pressure its start is refused
@@ -349,6 +357,8 @@ class LabJobs:
                 row["seconds"] = seconds
         if profile:
             row["guest_profile"] = {"memory_mb": profile["memory_mb"], "vcpus": profile["vcpus"]}
+            if "disk_gb" in profile:
+                row["guest_profile"]["disk_gb"] = profile["disk_gb"]
         try:
             weights = {"cpu": int(self.policy.effective("resources.cpu_weight")),
                        "io": int(self.policy.effective("resources.io_weight"))}
@@ -367,7 +377,7 @@ class LabJobs:
                 self._ledger().release("lab", job)          # a concurrent reconcile may have adopted it; book properly
                 # Disk: the same 22 GiB a guest run already requires free (512 MiB for the baseline check).
                 self._ledger().reserve("lab", job, cpus=profile["vcpus"] if profile else 2, memory_mb=memory,
-                                       disk_mb=22528 if guest else 512, f=self.facts())
+                                       disk_mb=(disk_needed >> 20) if guest else 512, f=self.facts())
             except resource_plan.LedgerError as error:
                 row["start_error"] = error.code
                 self._request_stop(row, "start_failed")
@@ -451,7 +461,8 @@ class LabJobs:
             from .lab_guest import GUEST_MEMORY_MIB
             memory = int(profile.get("memory_mb", GUEST_MEMORY_MIB if row["scenario"] != PROFILE else 1024)) + 1024
             self._ledger().adopt("lab", current, cpus=int(profile.get("vcpus", 2)), memory_mb=memory,
-                                 disk_mb=22528 if row["scenario"] != PROFILE else 512)
+                                 disk_mb=(22528 + 1024 * max(0, int(profile.get("disk_gb", 16)) - 16))
+                                 if row["scenario"] != PROFILE else 512)
         if not row.get("requested_stop"):
             if startup or row["state"] == "starting" or self.clock() >= row["deadline"]:
                 reason = "timeout" if self.clock() >= row["deadline"] else "interrupted"

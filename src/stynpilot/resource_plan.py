@@ -268,6 +268,8 @@ for _tunable in (
             doc="Disposable guest RAM for scenarios that need more than the base 3 GiB."),
     Tunable("lab.guest_vcpus", "int", AUTO, "vCPUs", (1, 64), (2, 8), category="lab", auto=_guest_vcpus,
             fallback=2, applies="next_start", doc="Disposable guest vCPUs for sized scenarios."),
+    Tunable("lab.guest_disk_gb", "int", 16, "GiB", (8, 1024), (16, 256), category="lab", applies="next_start",
+            doc="Dev68: disk size of a sized disposable guest's throwaway overlay (also its host disk booking)."),
     Tunable("lab.guest_seconds", "int", 1800, "s", (600, 14400), (900, 7200), category="lab", applies="next_start",
             doc="Time limit of a disposable guest run (the short baseline lab check keeps its fixed 11 minutes)."),
     Tunable("local_ai.memory_mb", "int", AUTO, "MiB", (1024, 1 << 20), (2048, 16384), category="local_ai",
@@ -421,16 +423,45 @@ def ledger_for(policy_path):
         return _LEDGERS[key]
 
 
-def lab_guest_profile(policy, f=None):
+class GuestTooSmall(LedgerError):
+    """Dev68: the host cannot currently give a guest even its scenario minimum (a precise, retryable refusal)."""
+
+
+def lab_guest_profile(policy, f=None, minimum=None):
     """Sizing for a resource-sized disposable guest scenario, from policy and current facts. The host must have the
     guest's memory plus the desktop reserve available; the enclosing unit caps memory at guest + 1 GiB of QEMU overhead
-    and CPU at the guest's vCPUs."""
+    and CPU at the guest's vCPUs.
+
+    Dev68: ``minimum`` = (vcpus, memory_mb) the scenario's workload needs. The wanted (policy) size shrinks to what the
+    machine can give right now (available memory minus the desktop reserve and QEMU overhead; CPUs minus the CPU
+    reserve) but never below that minimum: below it the start is refused with a precise code instead of booting a
+    guest that is bound to fail its own admission checks. Without ``minimum`` the Dev67 behaviour is unchanged."""
     f = facts() if f is None else f
     memory = policy.effective("lab.guest_memory_mb", f)
     vcpus = policy.effective("lab.guest_vcpus", f)
+    reserve = policy.effective("resources.desktop_reserve_mb", f)
     cpus = f.get("cpus")
     if type(cpus) is int:
         vcpus = max(1, min(vcpus, cpus - policy.effective("resources.cpu_reserve_cores", f)))
-    return {"memory_mb": memory, "vcpus": vcpus, "unit_memory_max_mb": memory + 1024,
-            "cpu_quota_percent": 100 * vcpus,
-            "host_min_available_mb": memory + 1024 + policy.effective("resources.desktop_reserve_mb", f)}
+    disk_gb = 16
+    if minimum is not None:
+        min_vcpus, min_memory = minimum
+        available = f.get("memory_available_mb")
+        # Unknown availability: no shrinking here; the caller's own available-memory check (host_min_available_mb)
+        # still refuses a start that does not fit.
+        if type(available) is int:
+            memory = min(memory, _round_down(available - reserve - 1024, 256))
+        if vcpus < min_vcpus:
+            raise GuestTooSmall("lab_guest_host_cpus_below_scenario_minimum")
+        if memory < min_memory:
+            raise GuestTooSmall("lab_guest_host_memory_below_scenario_minimum")
+        try:
+            disk_gb = int(policy.effective("lab.guest_disk_gb", f))
+        except Exception:                                   # noqa: BLE001 - the reviewed 16 GiB
+            disk_gb = 16
+    out = {"memory_mb": memory, "vcpus": vcpus, "unit_memory_max_mb": memory + 1024,
+           "cpu_quota_percent": 100 * vcpus,
+           "host_min_available_mb": memory + 1024 + reserve}
+    if disk_gb != 16:
+        out["disk_gb"] = disk_gb
+    return out

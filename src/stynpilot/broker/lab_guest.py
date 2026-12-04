@@ -626,8 +626,15 @@ _GUEST_WORKER = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only
 
 # Dev67: scenarios whose in-guest workload needs production-sized reserves get a guest sized from runtime policy and the
 # measured host (resource_plan.lab_guest_profile); every other scenario keeps the base guest exactly as before.
-SIZED_SCENARIOS = frozenset({PERFORMANCE_SCENARIO})
+# Dev68: the claimed-paths confinement qualification is sized too. Its in-guest check admits real confined probes
+# through the guest's own resource ledger, which keeps a CPU reserve: a 2-vCPU guest has a CPU budget of zero and
+# refuses every probe (host_cpu_budget_full) - a sizing refusal, never evidence about confinement.
+SIZED_SCENARIOS = frozenset({PERFORMANCE_SCENARIO, SCENARIO})
+# The least each sized scenario's workload needs (vCPUs, MiB). The policy size shrinks to the host's current headroom
+# but never below this; below it the start is refused precisely (resource_plan.GuestTooSmall).
+SCENARIO_MINIMUMS = {PERFORMANCE_SCENARIO: (4, 4096), SCENARIO: (4, 4096)}
 BASE_PROFILE = {"memory_mb": GUEST_MEMORY_MIB, "vcpus": 2}
+DISK_GB = 16                                   # the base overlay size (unchanged for every unsized guest)
 
 
 def _profile(row):
@@ -636,9 +643,16 @@ def _profile(row):
         return dict(BASE_PROFILE)
     memory, vcpus = profile.get("memory_mb"), profile.get("vcpus")
     if type(memory) is not int or type(vcpus) is not int or not 2048 <= memory <= 65536 or memory % 256 \
-            or not 1 <= vcpus <= 64:
+            or not 1 <= vcpus <= 64 or set(profile) - {"memory_mb", "vcpus", "disk_gb"}:
         raise GuestError("lab_guest_profile_invalid")
-    return {"memory_mb": memory, "vcpus": vcpus}
+    out = {"memory_mb": memory, "vcpus": vcpus}
+    if "disk_gb" in profile:
+        disk = profile["disk_gb"]
+        if type(disk) is not int or not 8 <= disk <= 1024:
+            raise GuestError("lab_guest_profile_invalid")
+        if disk != DISK_GB:
+            out["disk_gb"] = disk
+    return out
 
 
 def with_weights(properties, row):
@@ -684,6 +698,8 @@ def guest_command(row, folder, image, seconds, unit):
     command += ["/usr/bin/python3", "-IB", "-c", _GUEST_WORKER, row["commit"], row["scenario"], str(seconds - 60)]
     if profile != BASE_PROFILE:                    # base guests keep the exact previous worker arguments
         command += [str(profile["memory_mb"]), str(profile["vcpus"])]
+        if "disk_gb" in profile:                   # Dev68: only a non-default overlay size adds an argument
+            command.append(str(profile["disk_gb"]))
     return command
 
 

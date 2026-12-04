@@ -32,7 +32,7 @@ RETRY = frozenset(("too_many_jobs_running", "workspace_busy_with_job",
                    # Dev67: the shared reservation ledger is temporarily full (other jobs, a lab guest or the
                    # local AI hold it); queued work waits for a booking to be released instead of being refused.
                    "host_memory_budget_full", "host_cpu_budget_full", "host_disk_budget_full",
-                   "host_temperature_high", "host_io_pressure"))
+                   "host_temperature_high", "host_io_pressure", "local_ai_state_unverified"))
 ID = re.compile(r"[0-9a-f]{32}\Z")
 CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}\Z")

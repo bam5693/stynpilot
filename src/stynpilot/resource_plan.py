@@ -308,6 +308,27 @@ class Ledger:
     def __init__(self, policy, *, measure=facts):
         self.policy, self.measure, self._lock = policy, measure, threading.Lock()
         self._held = {}
+        self._probe, self._probed, self._probe_lock = None, False, threading.Lock()
+
+    def set_probe(self, probe):
+        """Review 18c5208: a startup reconciliation (the installer registers one that books a surviving local AI
+        service). It must succeed once before ANY admission; until it does, every admission is refused."""
+        with self._probe_lock:
+            self._probe, self._probed = probe, False
+
+    def _reconciled(self):
+        if self._probe is None or self._probed:
+            return
+        with self._probe_lock:
+            if self._probed or self._probe is None:
+                return
+            try:
+                ok = self._probe()
+            except Exception:                               # noqa: BLE001 - doubt refuses admission
+                ok = False
+            if ok is not True:
+                raise LedgerError("local_ai_state_unverified")
+            self._probed = True
 
     def budget(self, f=None):
         f = self.measure() if f is None else f
@@ -327,6 +348,7 @@ class Ledger:
         if (type(cpus) is not int or type(memory_mb) is not int or type(disk_mb) is not int or cpus < 1
                 or memory_mb < 1 or disk_mb < 0):
             raise LedgerError("bad_reservation")
+        self._reconciled()                                   # survivors are counted before anything new is admitted
         with self._lock:
             if (family, owner_id) in self._held:
                 raise LedgerError("already_reserved")

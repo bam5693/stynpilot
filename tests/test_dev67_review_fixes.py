@@ -29,12 +29,18 @@ class LocalAIBookingTests(unittest.TestCase):
         self.stub = SimpleNamespace(dir=self.dir, owner_uid=1000, runs=SimpleNamespace(_tx=tx), _runtime_root=None,
                                     resource_facts=lambda: dict(RYZEN), policy_store=lambda: store,
                                     _runtime_identity=lambda: None,
-                                    _local_ai_measured=executor.Executor._local_ai_measured)
+                                    _local_ai_measured=executor.Executor._local_ai_measured,
+                                    _local_ai_stopped=executor.Executor._local_ai_stopped)
         self.book = resource_plan.ledger_for(self.dir / 'runtime-policy.json')
 
         def systemctl(uid, argv, launch=False, **_):
+            if self.state.get('broken'):
+                raise managed_activity.ActivityError('local_ai_containment_unverified')
             if argv == ollama_runtime.SHOW:
                 return 'LoadState=loaded\nActiveState=%s\n' % self.state['active']
+            if '--property=MainPID' in argv:
+                idle = self.state['active'] in ('inactive', 'failed') and not self.state.get('orphan')
+                return 'MainPID=%s\n' % ('0' if idle else '4242')
             return self.state['measured']
         def start(policy, **kwargs):
             self.started.append(kwargs['limits'])
@@ -77,7 +83,7 @@ class LocalAIBookingTests(unittest.TestCase):
         self.book.release('local_ai', 'ollama')
         self.state['measured'] = 'MemoryMax=infinity\nCPUQuotaPerSecUSec=infinity\n'
         self.run_start()
-        self.assertEqual(self.held(), [(12, 31800 - 2048)])                 # unknown: conservative ceilings
+        self.assertEqual(self.held(), [(24, 31800)])                        # unknown/unbounded: the whole machine
 
     def test_budget_full_refuses_a_new_launch_and_launches_nothing(self):
         self.book.reserve('lab', 'big', cpus=2, memory_mb=25000, f=RYZEN)
@@ -96,6 +102,53 @@ class LocalAIBookingTests(unittest.TestCase):
         with self.assertRaises(managed_activity.ActivityError):
             self.run_start()
         self.assertEqual(self.held(), [(4, 9216)])
+
+
+class StartupReconciliationTests(LocalAIBookingTests):
+    """Review 18c5208: survivors are booked before ANY admission, independent of approval, pause or a start request."""
+    def setUp(self):
+        super().setUp()
+        self.stub._reconcile_local_ai = lambda: executor.Executor._reconcile_local_ai(self.stub)
+        self.stub._local_ai_stopped = executor.Executor._local_ai_stopped
+        self.book.set_probe(self.stub._reconcile_local_ai)
+
+    def test_survivor_booked_before_the_first_runner_or_lab_admission(self):
+        self.state['active'] = 'active'                                     # revoked or paused: no start request
+        with patch.object(ollama_runtime, 'read_policy', lambda d: None):
+            self.book.reserve('runner', 'job1', cpus=2, memory_mb=2048, f=RYZEN)
+        self.assertEqual(self.held(), [(4, 9216)])                          # measured from the unit
+        with self.assertRaises(resource_plan.LedgerError):
+            self.book.reserve('lab', 'big', cpus=2, memory_mb=21000, f=RYZEN)
+
+    def test_unknown_state_or_size_keeps_admission_shut_until_known(self):
+        self.state['broken'] = True
+        for _ in range(2):
+            with self.assertRaises(resource_plan.LedgerError) as caught:
+                self.book.reserve('runner', 'job1', cpus=2, memory_mb=2048, f=RYZEN)
+            self.assertEqual(caught.exception.code, 'local_ai_state_unverified')
+        self.state.update(broken=False, active='inactive', orphan=True)    # inactive but a process remains
+        with self.assertRaises(resource_plan.LedgerError):
+            self.book.reserve('runner', 'job1', cpus=2, memory_mb=2048, f=RYZEN)
+        self.state['orphan'] = False
+        self.book.reserve('runner', 'job1', cpus=2, memory_mb=2048, f=RYZEN)   # proven stopped: admission opens
+        self.assertEqual(self.held(), [])
+        self.stub.resource_facts = lambda: {}
+        self.assertIsNone(executor.Executor._local_ai_measured(lambda argv: 'MemoryMax=infinity\n', {}))
+
+    def test_concurrent_starts_book_once(self):
+        import threading
+        errors = []
+        def go():
+            try:
+                self.run_start()
+            except Exception as error:                                      # noqa: BLE001
+                errors.append(error)
+        threads = [threading.Thread(target=go) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((errors, self.held(), len(self.started)), ([], [(4, 9216)], 4))
 
 
 class LaunchCeilingTests(unittest.TestCase):

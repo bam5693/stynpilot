@@ -107,6 +107,9 @@ POLICY_CALLS = {"policy_describe": ("client", "category"), "policy_history": ("c
                 "policy_reset": ("client", "keys", "expected_version", "reason"),
                 "policy_rollback": ("client", "to_version", "expected_version", "reason")}
 
+# Review 18c5208: every local AI booking decision (startup reconciliation, admission, failure settlement) is serialized.
+_LOCAL_AI_LOCK = threading.RLock()
+
 # Dev67 workspace pool: status is a read; claim/release/checkpoint are GREEN for project members (never widen access).
 POOL_CALLS = {"pool_status": ("client",), "pool_claim": ("client", "workspace_name"),
               "pool_release": ("client", "workspace_name"),
@@ -402,6 +405,11 @@ class Executor:
         self.upgrader = Upgrader(self, keys=release_keys, fetch=fetch_release, launch=launch_worker,
                                  options=upgrade_options)
         self.jobs = jobs
+        if os.geteuid() == 0 and getattr(self, "owner_uid", None) is not None:
+            # Review 18c5208: before the shared ledger admits anything after a restart, a surviving local AI service
+            # is found and booked (whatever its approval or pause state), or admission stays closed.
+            from .. import resource_plan
+            resource_plan.ledger_for(self.dir / "runtime-policy.json").set_probe(self._reconcile_local_ai)
         from . import private_floor
         self._install_private_floor = private_floor.install
         self._private_floor_ready = private_floor.ready
@@ -1721,47 +1729,90 @@ class Executor:
         book = resource_plan.ledger_for(self.dir / "runtime-policy.json")
         approved = ollama_runtime.read_policy(self.dir)
         systemctl = lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv)  # noqa: E731
-        booked = False
-        if approved is not None and not paused:            # unapproved or paused: start() refuses with its own reason
-            # Review 6506a3e: a running service keeps the booking it was admitted with (a smaller policy never shrinks
-            # what a live process may use). One found running after a restart is adopted with its MEASURED limits, or
-            # with the machine's ceilings when they cannot be read (conservative: new work waits). Only a proven-stopped
-            # service has its old booking released and a NEW launch admitted, all or nothing.
-            state = ollama_runtime.unit_state(systemctl(ollama_runtime.SHOW))
-            if state["active"] in ("active", "activating", "reloading", "deactivating"):
-                if not book.holds("local_ai", "ollama"):
-                    measured = self._local_ai_measured(systemctl, facts)
-                    book.adopt("local_ai", "ollama", cpus=measured["cpu_cores"], memory_mb=measured["memory_max_mb"])
-            else:
-                book.release("local_ai", "ollama")
-                try:
-                    book.reserve("local_ai", "ollama", cpus=limits["cpu_cores"], memory_mb=limits["memory_max_mb"],
-                                 f=facts)
-                except resource_plan.LedgerError as error:
-                    raise managed_activity.ActivityError("local_ai_" + error.code) from None
-                booked = True
+        with _LOCAL_AI_LOCK:                                 # one booking decision at a time (review 18c5208)
+            booked = False
+            if approved is not None and not paused:        # unapproved or paused: start() refuses with its own reason
+                # A running service keeps the booking it was admitted with (a smaller policy never shrinks what a live
+                # process may use); one found running unbooked is adopted with its MEASURED limits, or as the whole
+                # machine when they are unknown or unbounded. Only a PROVEN-stopped service (inactive AND no main
+                # process) has its old booking released and a NEW launch admitted, all or nothing.
+                stopped = self._local_ai_stopped(systemctl)
+                if stopped is None:
+                    raise managed_activity.ActivityError("local_ai_state_unverified")
+                if not stopped:
+                    if not book.holds("local_ai", "ollama"):
+                        measured = self._local_ai_measured(systemctl, facts)
+                        if measured is None:
+                            raise managed_activity.ActivityError("local_ai_state_unverified")
+                        book.adopt("local_ai", "ollama", cpus=measured["cpu_cores"],
+                                   memory_mb=measured["memory_max_mb"])
+                else:
+                    book.release("local_ai", "ollama")
+                    try:
+                        book.reserve("local_ai", "ollama", cpus=limits["cpu_cores"],
+                                     memory_mb=limits["memory_max_mb"], f=facts)
+                    except resource_plan.LedgerError as error:
+                        raise managed_activity.ActivityError("local_ai_" + error.code) from None
+                    booked = True
+            try:
+                return ollama_runtime.start(
+                    approved, systemctl=systemctl,
+                    launch=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv, launch=True),
+                    identity=self._runtime_identity, claim_held=managed_activity.held(self.dir), paused=paused,
+                    root=self._runtime_root, limits=limits)
+            except Exception:
+                if booked and self._local_ai_stopped(systemctl) is True:
+                    book.release("local_ai", "ollama")       # proven stopped; otherwise keep it (conservative)
+                raise
+
+    def _reconcile_local_ai(self):
+        """Startup probe of the shared ledger: book a surviving local AI service before any admission, whether or not
+        it is approved, paused or was started by an earlier installer run. True when settled, False when unknown."""
+        from .. import local_ai_containment, resource_plan
+        with _LOCAL_AI_LOCK:
+            book = resource_plan.ledger_for(self.dir / "runtime-policy.json")
+            if book.holds("local_ai", "ollama"):
+                return True
+            systemctl = lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv)  # noqa: E731
+            stopped = self._local_ai_stopped(systemctl)
+            if stopped is None:
+                return False
+            if stopped:
+                return True
+            facts = (getattr(self, "resource_facts", None) or resource_plan.facts)()
+            measured = self._local_ai_measured(systemctl, facts)
+            if measured is None:
+                return False
+            book.adopt("local_ai", "ollama", cpus=measured["cpu_cores"], memory_mb=measured["memory_max_mb"])
+            return True
+
+    @staticmethod
+    def _local_ai_stopped(systemctl):
+        """True only when the fixed unit is proven stopped (inactive/failed/not loaded AND no main process), False when it
+        runs or is changing state, None when that cannot be established."""
+        from . import ollama_runtime
         try:
-            return ollama_runtime.start(
-                approved, systemctl=systemctl,
-                launch=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv, launch=True),
-                identity=self._runtime_identity, claim_held=managed_activity.held(self.dir), paused=paused,
-                root=self._runtime_root, limits=limits)
-        except Exception:
-            if booked:
-                try:
-                    after = ollama_runtime.unit_state(systemctl(ollama_runtime.SHOW))
-                    if after["active"] in ("inactive", "failed"):
-                        book.release("local_ai", "ollama")   # proven not running; otherwise keep it (conservative)
-                except Exception:                           # noqa: BLE001 - unknown state keeps the booking
-                    pass
-            raise
+            state = ollama_runtime.unit_state(systemctl(ollama_runtime.SHOW))
+            fields = dict(line.split("=", 1) for line in systemctl(
+                ["show", "--no-pager", "--property=MainPID", ollama_runtime.UNIT]).splitlines() if "=" in line)
+        except Exception:                                   # noqa: BLE001 - unknown is not proof
+            return None
+        pid = fields.get("MainPID", "").strip()
+        if not re.fullmatch(r"[0-9]{1,10}", pid):
+            return None
+        if state["active"] in ("inactive", "failed"):
+            return True if pid == "0" else None
+        return False
 
     @staticmethod
     def _local_ai_measured(systemctl, facts):
-        """The running unit's real MemoryMax and CPU quota; the machine's local AI ceilings when unreadable."""
-        from .. import resource_plan
-        ceiling = resource_plan.local_ai_ceilings(facts)
-        fallback = {"memory_max_mb": max(1, ceiling["memory"] >> 20), "cpu_cores": max(1, ceiling["cpu"])}
+        """The running unit's real MemoryMax and CPU quota. Review 18c5208: unknown or unbounded limits count as the WHOLE
+        machine (a survivor may be uncontained), and None when even the machine size is unknown (admission stays shut)."""
+        total, cpus = facts.get("memory_total_mb"), facts.get("cpus")
+        if type(total) is not int or type(cpus) is not int or total < 1 or cpus < 1:
+            fallback = None
+        else:
+            fallback = {"memory_max_mb": total, "cpu_cores": cpus}
         try:
             fields = dict(line.split("=", 1) for line in systemctl(
                 ["show", "--no-pager", "--property=MemoryMax,CPUQuotaPerSecUSec", "stynpilot-local-ollama.service"]

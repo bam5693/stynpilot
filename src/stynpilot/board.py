@@ -804,6 +804,9 @@ class Board:
             if db.execute("SELECT 1 FROM tasks WHERE parent_task_id=? AND task_kind='review' AND assignee=?",
                           (row["task_id"], client_id)).fetchone():
                 raise Denied("reviewer_cannot_take_over_reviewed_work")
+            if db.execute("SELECT 1 FROM claim_holds WHERE task_id=?", (row["task_id"],)).fetchone():
+                # Review 6506a3e: the old holder's worker is not proven stopped; its claims stay frozen until it is.
+                raise Denied("claims_held_until_worker_stops")
             if db.execute("SELECT COUNT(*) FROM tasks WHERE assignee=? AND state IN ('queued','running')",
                           (client_id,)).fetchone()[0] >= me["max_open"]:
                 raise Denied("too_many_open_tasks")

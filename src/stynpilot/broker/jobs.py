@@ -593,36 +593,49 @@ class JobRunner:
     # A pooled workspace has exactly one holder; only the holder may write or run in it (others keep Dev55 read-all).
     # Vacant (released, or the holder's lease lapsed with no job running) means any project member may claim it, GREEN.
     # Workspaces never put in the pool keep the reviewed per-name rules unchanged.
-    _POOL = "workspace-pool.json"
+    # Review 6506a3e: the pool lives in the runner's own database (same durability as enrolment and job rows), so a
+    # pooled workspace can never silently fall back to per-name rules because a separate file went missing.
+    def _pool_table(self):
+        self._db.execute("create table if not exists workspace_pool(name text primary key, record text not null)")
 
     def _pool_read(self):
-        try:
-            data = json.loads(vault._read_private(self.dir / self._POOL, 1 << 20))
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError, vault.VaultError):
-            raise JobError("workspace_pool_untrusted") from None
-        if type(data) is not dict or any(type(v) is not dict for v in data.values()):
-            raise JobError("workspace_pool_untrusted")
-        return data
+        with self._lock:
+            self._pool_table()
+            rows = self._db.execute("select name, record from workspace_pool").fetchall()
+        out = {}
+        for row in rows:
+            try:
+                record = json.loads(row["record"])
+            except ValueError:
+                record = None
+            if type(record) is not dict:
+                raise JobError("workspace_pool_untrusted")
+            out[row["name"]] = record
+        return out
 
     def _pool_write(self, data):
-        try:
-            vault._write_atomic(self.dir, self._POOL, json.dumps(data, sort_keys=True).encode())
-        except (OSError, vault.VaultError):
-            raise JobError("workspace_pool_write_unverified") from None
+        with self._lock:
+            self._pool_table()
+            for name, record in data.items():
+                self._db.execute("insert into workspace_pool(name, record) values(?, ?) on conflict(name) do update "
+                                 "set record=excluded.record", (name, json.dumps(record, sort_keys=True)))
 
     def pool_holder(self, path):
-        """The client holding a pooled workspace, '' for a pooled workspace nobody holds, None if it is not pooled."""
-        if getattr(self, "dir", None) is None or not os.path.lexists(Path(self.dir) / self._POOL):
-            return None                                  # nothing was ever pooled: the reviewed per-name rules apply
-        try:
-            row = self._pool_read().get(os.path.basename(path))
-        except JobError:
-            return ""                                    # damaged pool file: nobody writes until it is repaired
+        """The client holding a pooled workspace, '' for a pooled workspace nobody holds (or an unreadable record:
+        nobody writes), None if it was never pooled."""
+        if getattr(self, "_db", None) is None:
+            return None                                  # a runner without state (tests' partial stand-ins)
+        with self._lock:
+            self._pool_table()
+            row = self._db.execute("select record from workspace_pool where name=?",
+                                   (os.path.basename(path),)).fetchone()
         if row is None:
             return None
-        return row.get("holder") or ""
+        try:
+            record = json.loads(row["record"])
+        except ValueError:
+            return ""
+        return (record.get("holder") or "") if type(record) is dict else ""
 
     @staticmethod
     def _pool_project(name):
@@ -669,6 +682,13 @@ class JobRunner:
             raise JobError("workspace_not_authorized")
         return path, project
 
+    def _pool_quiet(self, path):
+        """Caller holds _ws_lock (and the edit fence): refuse unless every job of the workspace is PROVEN stopped."""
+        try:
+            self._exclusion(path, "workspace-pool", {"writable": True})
+        except JobError:
+            raise JobError("workspace_busy_with_job") from None
+
     def _pool_running(self, path):
         with self._lock:
             return self._db.execute("select count(*) from jobs where workspace=? and (state='running' or "
@@ -697,6 +717,7 @@ class JobRunner:
                         "checkpoint": (rec or {}).get("checkpoint"), "previous_holder": (rec or {}).get("previous_holder")})
         return {"workspaces": out, "lease_seconds": self._pool_lease_seconds()}
 
+    @_fenced
     def pool_claim(self, client, name):
         """Knock and enter: claim (or renew) a vacant workspace. Never enters an occupied one, never while a job of the
         previous holder still runs. The previous holder is fenced at once (its writes and runs are refused)."""
@@ -715,17 +736,12 @@ class JobRunner:
                 raise JobError("workspace_occupied")
             previous = holder
             if rec is None and name != repo_git.WORKSPACE and not repo_git.checkout_allowed(name, client):
-                # Importing someone's never-pooled private checkout: its named owner may be mid-work. Only when no
-                # job ran there for a whole lease period (and none runs now) is it treated as vacant.
-                with self._lock:
-                    last = self._db.execute("select max(max(coalesce(ended, 0), coalesce(created, 0))) from jobs "
-                                            "where workspace=?",
-                                            (path,)).fetchone()[0]
-                if last is not None and now - last < lease:
-                    raise JobError("workspace_occupied")
-                previous = "named-owner"
-            if self._pool_running(path):
-                raise JobError("workspace_busy_with_job")
+                # Review 6506a3e: silence is not a verified release. Someone's never-pooled private checkout enters the
+                # pool only when its named owner claims it (and later releases it, or lets its lease lapse).
+                raise JobError("workspace_not_pooled_owner_must_claim_first")
+            # Proven quiescence, exactly as for an exclusive job admission: EVERY job of this workspace not yet proven
+            # stopped (running, failed, cancelled, lost, repairing) blocks the handover; the backend is asked again.
+            self._pool_quiet(path)
             history = ((rec or {}).get("history") or [])[-19:] + [{"holder": client, "at": now, "from": previous}]
             pool[name] = {"holder": client, "lease_id": secrets.token_hex(16), "since": now, "expires": now + lease,
                           "project": project, "previous_holder": previous,
@@ -736,6 +752,7 @@ class JobRunner:
                 "previous_holder": previous, "checkpoint": row["checkpoint"],
                 "next": "Run git-status here first; unfinished work of the previous holder is preserved in place."}
 
+    @_fenced
     def pool_release(self, client, name):
         """Leave: the workspace becomes vacant for any project member. Refused while one of your jobs runs there."""
         path, _ = self._pool_target(client, name)
@@ -744,13 +761,13 @@ class JobRunner:
             rec = pool.get(name)
             if rec is None or rec.get("holder") != client:
                 raise JobError("workspace_not_held_by_you")
-            if self._pool_running(path):
-                raise JobError("workspace_busy_with_job")
+            self._pool_quiet(path)                       # proven stopped, not just a label
             rec["holder"], rec["expires"] = None, self.clock()
             rec["history"] = (rec.get("history") or [])[-19:] + [{"released_by": client, "at": self.clock()}]
             self._pool_write(pool)
         return {"workspace": name, "state": "vacant"}
 
+    @_fenced
     def pool_checkpoint(self, client, name, head, dirty):
         """The holder records where work stands (commit and unfinished files) for whoever enters next."""
         self._pool_target(client, name)
@@ -1320,6 +1337,11 @@ class JobRunner:
             self.ensure_user()
             if need_enrolled:
                 self.require_ready()
+            if (need_enrolled and type(client) is str and self.pool_holder(real) is not None
+                    and not self.workspace_allowed(real, client)):
+                # Review 6506a3e: re-checked under the same admission lock and edit fence as pool claim/release, so a
+                # job of a writer that was just fenced out can never start after the handover.
+                raise JobError("workspace_not_held_by_you")
             if need_enrolled and os.path.basename(real) == repo_git.DECKPLAY_WORKSPACE:
                 claim = managed_activity.current(self.dir)
                 if claim and claim["kind"] == "deckplay_checkout":
@@ -1374,7 +1396,8 @@ class JobRunner:
                     if reason:
                         raise JobError(reason)
                     quota = runner_capacity.cpu_quota(
-                        facts, [info.get("cpu_quota", 200) for info in self._info.values()], label)
+                        facts, [info.get("cpu_quota", 200) for info in self._info.values()], label,
+                        max_cores=self._policy_value("runner.max_job_cores", 4))
                     if quota is None:
                         raise JobError("host_cpu_busy")
                     limits = dict(limits, cpu_quota=quota)
@@ -1567,14 +1590,25 @@ class JobRunner:
         # Short: light jobs fall below systemd's reporting threshold and must not hold their result back long.
         return unit_accounting.read(unit, since=since, wait=0.6, interval=0.1)
 
-    def _thermal_guard(self, job_id, stop, *, run=None, temperature=None, interval=5.0):
+    def _thermal_guard(self, job_id, stop, *, admitted=200, run=None, temperature=None, interval=5.0):
         """Dev67 live thermal throttle for ONE running job: above the pause temperature its CPU limit drops to one core
         (systemctl set-property --runtime, this unit only); at or below the resume temperature the exact recorded limit
         comes back. It only ever lowers a limit the job already had, and gives up quietly on any doubt."""
         from .. import resource_gate
         run = run or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=5, env=_ENV, check=False))
         temperature = temperature or resource_gate.cpu_temperature
-        unit, original = "stynpilot-job-%s.service" % job_id, None
+        import math
+        unit, original, invocation = "stynpilot-job-%s.service" % job_id, None, None
+
+        def observe():
+            shown = run(["systemctl", "show", "--property=CPUQuotaPerSecUSec,InvocationID", unit])
+            fields = dict(line.split("=", 1) for line in (shown.stdout or "").splitlines() if "=" in line)
+            found = re.fullmatch(r"([0-9]{1,4}(?:\.[0-9]{1,6})?)s", fields.get("CPUQuotaPerSecUSec", "").strip())
+            ident = fields.get("InvocationID", "").strip()
+            if shown.returncode or not found or not re.fullmatch(r"[0-9a-f]{32}", ident):
+                return None, None
+            return int(round(float(found.group(1)) * 100)), ident
+
         while not stop.wait(interval):
             try:
                 pause = float(self._policy_value("pressure.temperature_pause_c", 90.0))
@@ -1582,21 +1616,22 @@ class JobRunner:
                 if not 40 <= resume < pause <= 105:
                     pause, resume = 90.0, 80.0
                 hot = temperature()
-                if hot is None:
-                    continue
+                if type(hot) not in (int, float) or not math.isfinite(hot) or not 0 < hot < 150:
+                    continue                                  # no finite sensor evidence: change nothing
                 if original is None and hot > pause:
-                    shown = run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit])
-                    found = re.fullmatch(r"([0-9]{1,4}(?:\.[0-9]{1,6})?)s", (shown.stdout or "").strip())
-                    if shown.returncode or not found:
+                    # Review 6506a3e: lower only the quota this job was ADMITTED with, on this exact unit run.
+                    current, ident = observe()
+                    if current is None or current != admitted or current <= 100:
                         continue
-                    current = int(round(float(found.group(1)) * 100))
-                    if current <= 100:
-                        continue                              # already at one core or less: nothing to lower
                     if not run(["systemctl", "set-property", "--runtime", unit, "CPUQuota=100%"]).returncode:
-                        original = current
+                        original, invocation = admitted, ident
                 elif original is not None and hot <= resume:
+                    current, ident = observe()
+                    if ident != invocation or current != 100:
+                        original = invocation = None          # another run or someone else's change: hands off
+                        continue
                     if not run(["systemctl", "set-property", "--runtime", unit, "CPUQuota=%d%%" % original]).returncode:
-                        original = None
+                        original = invocation = None
             except Exception:                                   # noqa: BLE001 - a guard never changes a job's outcome
                 continue
         return original
@@ -1634,8 +1669,9 @@ class JobRunner:
                     return
         threading.Thread(target=watch, daemon=True, name="stynpilot-job-disk").start()
         if isinstance(self.backend, SystemdBackend):
-            threading.Thread(target=self._thermal_guard, args=(job_id, stop_watch), daemon=True,
-                             name="stynpilot-job-thermal").start()
+            admitted = (self._info.get(job_id) or {}).get("cpu_quota", 200)
+            threading.Thread(target=self._thermal_guard, args=(job_id, stop_watch), kwargs={"admitted": admitted},
+                             daemon=True, name="stynpilot-job-thermal").start()
         telemetry, quiesced = None, False
         if isinstance(self.backend, SystemdBackend):
             try:

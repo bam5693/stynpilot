@@ -1720,31 +1720,60 @@ class Executor:
         limits = resource_plan.local_ai_limits(self.policy_store(), facts)
         book = resource_plan.ledger_for(self.dir / "runtime-policy.json")
         approved = ollama_runtime.read_policy(self.dir)
-        booked = None
+        systemctl = lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv)  # noqa: E731
+        booked = False
         if approved is not None and not paused:            # unapproved or paused: start() refuses with its own reason
-            book.release("local_ai", "ollama")
-            try:
-                book.reserve("local_ai", "ollama", cpus=limits["cpu_cores"], memory_mb=limits["memory_max_mb"],
-                             f=facts)
+            # Review 6506a3e: a running service keeps the booking it was admitted with (a smaller policy never shrinks
+            # what a live process may use). One found running after a restart is adopted with its MEASURED limits, or
+            # with the machine's ceilings when they cannot be read (conservative: new work waits). Only a proven-stopped
+            # service has its old booking released and a NEW launch admitted, all or nothing.
+            state = ollama_runtime.unit_state(systemctl(ollama_runtime.SHOW))
+            if state["active"] in ("active", "activating", "reloading", "deactivating"):
+                if not book.holds("local_ai", "ollama"):
+                    measured = self._local_ai_measured(systemctl, facts)
+                    book.adopt("local_ai", "ollama", cpus=measured["cpu_cores"], memory_mb=measured["memory_max_mb"])
+            else:
+                book.release("local_ai", "ollama")
+                try:
+                    book.reserve("local_ai", "ollama", cpus=limits["cpu_cores"], memory_mb=limits["memory_max_mb"],
+                                 f=facts)
+                except resource_plan.LedgerError as error:
+                    raise managed_activity.ActivityError("local_ai_" + error.code) from None
                 booked = True
-            except resource_plan.LedgerError as error:
-                booked = error.code
         try:
-            if booked not in (None, True):
-                # Only a NEW launch is refused for budget; an already running managed service is still reported.
-                state = ollama_runtime.unit_state(local_ai_containment.owner_systemctl(self.owner_uid, ollama_runtime.SHOW))
-                if state["active"] not in ("active", "activating", "reloading"):
-                    raise managed_activity.ActivityError("local_ai_" + booked)
             return ollama_runtime.start(
-                approved,
-                systemctl=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv),
+                approved, systemctl=systemctl,
                 launch=lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv, launch=True),
                 identity=self._runtime_identity, claim_held=managed_activity.held(self.dir), paused=paused,
                 root=self._runtime_root, limits=limits)
         except Exception:
-            if booked is True:
-                book.release("local_ai", "ollama")
+            if booked:
+                try:
+                    after = ollama_runtime.unit_state(systemctl(ollama_runtime.SHOW))
+                    if after["active"] in ("inactive", "failed"):
+                        book.release("local_ai", "ollama")   # proven not running; otherwise keep it (conservative)
+                except Exception:                           # noqa: BLE001 - unknown state keeps the booking
+                    pass
             raise
+
+    @staticmethod
+    def _local_ai_measured(systemctl, facts):
+        """The running unit's real MemoryMax and CPU quota; the machine's local AI ceilings when unreadable."""
+        from .. import resource_plan
+        ceiling = resource_plan.local_ai_ceilings(facts)
+        fallback = {"memory_max_mb": max(1, ceiling["memory"] >> 20), "cpu_cores": max(1, ceiling["cpu"])}
+        try:
+            fields = dict(line.split("=", 1) for line in systemctl(
+                ["show", "--no-pager", "--property=MemoryMax,CPUQuotaPerSecUSec", "stynpilot-local-ollama.service"]
+            ).splitlines() if "=" in line)
+            memory = fields.get("MemoryMax", "")
+            quota = re.fullmatch(r"([0-9]{1,4}(?:\.[0-9]{1,6})?)s", fields.get("CPUQuotaPerSecUSec", ""))
+            if not re.fullmatch(r"[0-9]{1,20}", memory) or quota is None:
+                return fallback
+            return {"memory_max_mb": max(1, -(-int(memory) // (1 << 20))),
+                    "cpu_cores": max(1, -(-int(float(quota.group(1)) * 100) // 100))}
+        except Exception:                                   # noqa: BLE001 - unreadable => conservative ceilings
+            return fallback
 
     def _local_ai_runtime(self, payload):
         from . import ollama_runtime

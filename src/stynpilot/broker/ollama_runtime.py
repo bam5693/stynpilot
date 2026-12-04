@@ -286,8 +286,8 @@ def launch_allowed(argv, *, root=RUNTIME_ROOT, ceilings=None):
     match = re.fullmatch(re.escape(str(root)) + r"/([0-9a-f]{64})/bin/ollama", exe)
     if match is None:
         return False
-    if argv == start_argv(exe):
-        return True
+    # Review 6506a3e: no shortcut for the reviewed fixed argv; its five values are checked against the current
+    # hardware ceilings like any other (unknown facts fall back to exactly the reviewed 7G/9G/4-core ceilings).
     limits = sized_limits(argv, ceilings=ceilings)
     return limits is not None and argv == start_argv(exe, limits)
 

@@ -1144,7 +1144,7 @@ class JobRunner:
             with self._lock:
                 if self._db.execute("select 1 from jobs where id=?", (job_id,)).fetchone():
                     raise JobError("job_id_in_use")
-                if len(self._live) >= self.max_running:
+                if len(self._live) >= self._slots():
                     raise JobError("too_many_jobs_running")
                 pressure_reason = None
                 if need_enrolled and self._pressure_admission:
@@ -1158,7 +1158,7 @@ class JobRunner:
                     facts = resource_gate.snapshot()
                     reason = runner_capacity.admission(
                         facts, [info.get("memory_mb", 0) for info in self._info.values()],
-                        limits["memory_mb"], slots=self.max_running) or pressure_reason
+                        limits["memory_mb"], slots=self._slots()) or pressure_reason
                     if reason:
                         raise JobError(reason)
                     quota = runner_capacity.cpu_quota(
@@ -1266,13 +1266,14 @@ class JobRunner:
             memory = [info.get("memory_mb", 0) for info in self._info.values()]
             facts = resource_gate.snapshot()
             # Dev66 review: the preview applies exactly the checks a real start applies (side-effect free).
-            reason = (runner_capacity.admission(facts, memory, 2048, slots=self.max_running)
+            slots = self._slots()
+            reason = (runner_capacity.admission(facts, memory, 2048, slots=slots)
                       if self._resource_admission else None)
-            if reason is None and len(memory) >= self.max_running:
+            if reason is None and len(memory) >= slots:
                 reason = "too_many_jobs_running"
             if reason is None and self._pressure_admission:
                 reason = self._pressure_gate.check(facts)
-            return {"max_slots": self.max_running, "active_slots": len(memory),
+            return {"max_slots": slots, "provisioned_slots": self.max_running, "active_slots": len(memory),
                     "cpu_quota_percent_per_job": 200,
                     "adaptive_cpu_quota_percent_max": 400 if self._resource_admission else 200,
                     "reserved_cpu_quota_percent": sum(info.get("cpu_quota", 200) for info in self._info.values()),
@@ -1328,6 +1329,12 @@ class JobRunner:
             return store.effective(key, resource_plan.facts())
         except Exception:                                   # noqa: BLE001 - never weaker than the compiled default
             return fallback
+
+    def _slots(self):
+        """Dev67: concurrent job slots = runtime policy runner.max_slots (auto from hardware, inside the owner's
+        envelope), never more than the run accounts provisioned at setup (``max_running``)."""
+        wanted = self._policy_value("runner.max_slots", self.max_running)
+        return max(1, min(self.max_running, wanted)) if type(wanted) is int else self.max_running
 
     def _pressure_thresholds(self):
         return tuple(self._policy_value(key, None) for key in (

@@ -39,6 +39,19 @@ class RunnerPolicyTests(unittest.TestCase):
         self.assertEqual(runner._pressure_thresholds()[0], 35.0)
         self.assertEqual(runner._policy_value('telemetry.interval_seconds', 5.0), 10.0)
 
+    def test_slots_follow_policy_but_never_exceed_provisioned_accounts(self):
+        root = Path(tempfile.mkdtemp())
+        os.chmod(root, 0o700)
+        runner = JobRunner(root / 'state', owner_uid=os.geteuid(), home=str(root), backend=LocalBackend(),
+                           max_running=6)
+        self.addCleanup(runner._db.close)
+        store = runtime_policy.PolicyStore(Path(runner.dir) / 'runtime-policy.json')
+        store.apply({'runner.max_slots': 3}, actor='claude', expected_version=0)
+        self.assertEqual(runner._slots(), 3)
+        store.apply({'runner.max_slots': 8}, actor='claude', expected_version=1)
+        self.assertEqual(runner._slots(), 6)                        # bounded by the six provisioned run accounts
+        self.assertEqual(runner.capacity_status()['provisioned_slots'], 6)
+
 
 if __name__ == '__main__':
     unittest.main()

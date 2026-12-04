@@ -183,6 +183,35 @@ class BoardTask(EmptyInput):
     task_id: str = Field(min_length=1, max_length=64)
 
 
+class PolicyDescribe(EmptyInput):
+    category: str = Field(default="", max_length=32)
+
+
+class PolicyHistory(EmptyInput):
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class PolicyPreview(EmptyInput):
+    changes: dict[str, bool | int | float | str] = Field(min_length=1, max_length=32)
+
+
+class PolicyApply(PolicyPreview):
+    expected_version: int = Field(ge=0)
+    reason: str = Field(default="", max_length=300)
+
+
+class PolicyReset(EmptyInput):
+    keys: list[str] = Field(min_length=1, max_length=32)
+    expected_version: int = Field(ge=0)
+    reason: str = Field(default="", max_length=300)
+
+
+class PolicyRollback(EmptyInput):
+    to_version: int = Field(ge=0)
+    expected_version: int = Field(ge=0)
+    reason: str = Field(default="", max_length=300)
+
+
 class BoardResume(BoardTask):
     note: str = Field(default="", max_length=300)
     assignee_client_id: str = Field(default="", max_length=128)

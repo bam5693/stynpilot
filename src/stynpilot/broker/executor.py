@@ -98,6 +98,15 @@ def _best_effort(function, *args):
         logging.getLogger("stynpilot.installer").warning("diagnostic record not written: %s", function.__name__)
 
 
+# Dev67: runtime policy calls (see runtime_policy / resource_plan). Reads and previews change nothing; apply, reset and
+# rollback are GREEN only inside the owner-approved envelope (all or nothing); widening the envelope is never one of them.
+POLICY_CALLS = {"policy_describe": ("client", "category"), "policy_history": ("client", "limit"),
+                "policy_preview": ("client", "changes"),
+                "policy_apply": ("client", "changes", "expected_version", "reason"),
+                "policy_reset": ("client", "keys", "expected_version", "reason"),
+                "policy_rollback": ("client", "to_version", "expected_version", "reason")}
+
+
 class ExecutionDenied(Exception):
     def __init__(self, code):
         super().__init__(code)
@@ -2423,6 +2432,8 @@ class Executor:
             if call == "software_profile_history":
                 return self.software_profiles.history(client)
             return {**self.software_profiles.status(client), "apt_policy": apt.policy_fingerprint(self.run)}
+        if call in POLICY_CALLS:
+            return self._policy_call(call, args)
         if call in lab.CALLS:
             return self._lab_call(call, args)
         if call in archive_jobs.CALLS:
@@ -2664,6 +2675,42 @@ class Executor:
             return method(*(args[key] for key in keys))
         except (OSError, repository_auth.AuthorizationError, vault.VaultError) as error:
             raise ExecutionDenied(getattr(error, "code", "repository_state_untrusted")) from None
+
+    def policy_store(self):
+        from .. import resource_plan, runtime_policy           # noqa: F401 - importing registers the tunables
+        return runtime_policy.PolicyStore(self.dir / "runtime-policy.json")
+
+    def _policy_call(self, call, args):
+        from .. import resource_plan, runtime_policy
+        keys = POLICY_CALLS[call]
+        client = args.get("client")
+        if set(args) != set(keys) or type(client) is not str or not runtime_policy.ACTOR.fullmatch(client):
+            raise ExecutionDenied("policy_request_invalid")
+        store, facts = self.policy_store(), resource_plan.facts()
+        try:
+            if call == "policy_describe":
+                category = args["category"]
+                if type(category) is not str or len(category) > 32:
+                    raise ExecutionDenied("policy_request_invalid")
+                return {**store.describe(facts, category=category or None),
+                        "facts": {k: v for k, v in facts.items() if k != "load1"}}
+            if call == "policy_history":
+                return store.history(args["limit"] if type(args["limit"]) is int else 50)
+            if call == "policy_preview":
+                return store.preview(args["changes"], facts)
+            if call == "policy_apply":
+                return store.apply(args["changes"], actor=client, expected_version=args["expected_version"],
+                                   reason=args["reason"], facts=facts)
+            if call == "policy_reset":
+                return store.reset(args["keys"], actor=client, expected_version=args["expected_version"],
+                                   reason=args["reason"], facts=facts)
+            return store.rollback(args["to_version"], actor=client, expected_version=args["expected_version"],
+                                  reason=args["reason"], facts=facts)
+        except runtime_policy.PolicyError as error:
+            # Refusals carry their reasons (which keys need the owner, which break an invariant); nothing changed.
+            return {"ok": False, "error": error.code, "detail": error.detail, "changed_nothing": True}
+        except (OSError, ValueError, TypeError):
+            raise ExecutionDenied("policy_unavailable") from None
 
     def _lab_call(self, call, args):
         if self.lab is None or self.passkeys is None:

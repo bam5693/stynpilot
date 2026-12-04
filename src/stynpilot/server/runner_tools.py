@@ -3277,6 +3277,23 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         board_op("board.list", capabilities.BoardProject, "list"),
         board_op("board.summary", capabilities.BoardSummary, "summary"))
 
+    def policy_op(name, model, call, write):
+        """Dev67 runtime policy operations through the existing invoke tool (no new connector or tool)."""
+        def handler(device_id, **arguments):
+            def work(owner):
+                client = ctx.proposer.client if write else "stynpilot-status"
+                return broker.runner(call, {"client": client, **arguments})
+            return run(name, device_id, work, write=write)
+        return capabilities.Operation(name, 1, "GREEN", "workspace.propose" if write else "health.read", model,
+                                      handler)
+    policy_ops = (
+        policy_op("policy.describe", capabilities.PolicyDescribe, "policy_describe", False),
+        policy_op("policy.history", capabilities.PolicyHistory, "policy_history", False),
+        policy_op("policy.preview", capabilities.PolicyPreview, "policy_preview", False),
+        policy_op("policy.apply", capabilities.PolicyApply, "policy_apply", True),
+        policy_op("policy.reset", capabilities.PolicyReset, "policy_reset", True),
+        policy_op("policy.rollback", capabilities.PolicyRollback, "policy_rollback", True))
+
     operations = (
         capabilities.Operation("runner.status", 1, "GREEN", "health.read", capabilities.EmptyInput, runner_status),
         capabilities.Operation("runner.slots", 1, "GREEN", "health.read", capabilities.EmptyInput, runner_slots),
@@ -3652,6 +3669,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
            capabilities.Operation("repository.archive-unshare", 1, "GREEN", "workspace.propose",
                                   capabilities.ArchiveUnshareInput, archive_unshare)) if archive_store is not None else ()),
         *board_ops,
+        *policy_ops,
     )
 
     capabilities.register(server, operations=operations, run=run, bearer=bearer, router=router)

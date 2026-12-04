@@ -1564,6 +1564,40 @@ class JobRunner:
         # Short: light jobs fall below systemd's reporting threshold and must not hold their result back long.
         return unit_accounting.read(unit, since=since, wait=0.6, interval=0.1)
 
+    def _thermal_guard(self, job_id, stop, *, run=None, temperature=None, interval=5.0):
+        """Dev67 live thermal throttle for ONE running job: above the pause temperature its CPU limit drops to one core
+        (systemctl set-property --runtime, this unit only); at or below the resume temperature the exact recorded limit
+        comes back. It only ever lowers a limit the job already had, and gives up quietly on any doubt."""
+        from .. import resource_gate
+        run = run or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=5, env=_ENV, check=False))
+        temperature = temperature or resource_gate.cpu_temperature
+        unit, original = "stynpilot-job-%s.service" % job_id, None
+        while not stop.wait(interval):
+            try:
+                pause = float(self._policy_value("pressure.temperature_pause_c", 90.0))
+                resume = float(self._policy_value("pressure.temperature_resume_c", 80.0))
+                if not 40 <= resume < pause <= 105:
+                    pause, resume = 90.0, 80.0
+                hot = temperature()
+                if hot is None:
+                    continue
+                if original is None and hot > pause:
+                    shown = run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit])
+                    found = re.fullmatch(r"([0-9]{1,4}(?:\.[0-9]{1,6})?)s", (shown.stdout or "").strip())
+                    if shown.returncode or not found:
+                        continue
+                    current = int(round(float(found.group(1)) * 100))
+                    if current <= 100:
+                        continue                              # already at one core or less: nothing to lower
+                    if not run(["systemctl", "set-property", "--runtime", unit, "CPUQuota=100%"]).returncode:
+                        original = current
+                elif original is not None and hot <= resume:
+                    if not run(["systemctl", "set-property", "--runtime", unit, "CPUQuota=%d%%" % original]).returncode:
+                        original = None
+            except Exception:                                   # noqa: BLE001 - a guard never changes a job's outcome
+                continue
+        return original
+
     def _pump(self, job_id, proc, seconds, local=False):
         launched = time.time()
         folder = self.dir / "jobs" / job_id
@@ -1596,6 +1630,9 @@ class JobRunner:
                         _kill_group(proc)                         # the local client process always dies, whatever happened above
                     return
         threading.Thread(target=watch, daemon=True, name="stynpilot-job-disk").start()
+        if isinstance(self.backend, SystemdBackend):
+            threading.Thread(target=self._thermal_guard, args=(job_id, stop_watch), daemon=True,
+                             name="stynpilot-job-thermal").start()
         telemetry, quiesced = None, False
         if isinstance(self.backend, SystemdBackend):
             try:

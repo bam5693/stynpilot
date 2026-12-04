@@ -53,6 +53,9 @@ _FIELDS = {"schema", "package", "version", "tag", "asset", "sha256", "size", "gi
 # Dev64: a release published to this computer's own Forgejo carries a SIGNED origin naming the owner-registered local
 # repository. Manifests without it are GitHub releases exactly as before (old releases stay valid).
 _ORIGIN = re.compile(r"forgejo-local:([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9][A-Za-z0-9._-]{0,99})\Z")
+# Dev68: a release kept on THIS computer by its own installer (broker/release_direct). Fetched only from the
+# installer's root-only folder, never from the network; no Git host is involved.
+DIRECT_ORIGIN = "direct-local:this-computer"
 
 
 class ReleaseError(Exception):
@@ -73,8 +76,11 @@ def validate_manifest(manifest):
     if "repository_id" in manifest and (type(manifest["repository_id"]) is not int
                                         or not 0 < manifest["repository_id"] < 2 ** 53):
         raise ReleaseError("manifest_invalid_repository_id")      # Dev64: Forgejo's own id of the signed origin
-    if "origin" in manifest and (type(manifest["origin"]) is not str or _ORIGIN.fullmatch(manifest["origin"]) is None
-                                 or any(p in (".", "..") or p.endswith(".") for p in local_origin_parts(manifest))):
+    if manifest.get("origin") == DIRECT_ORIGIN:
+        if "repository_id" in manifest:
+            raise ReleaseError("manifest_invalid_origin")             # Dev68: a direct release names no repository
+    elif "origin" in manifest and (type(manifest["origin"]) is not str or _ORIGIN.fullmatch(manifest["origin"]) is None
+                                   or any(p in (".", "..") or p.endswith(".") for p in local_origin_parts(manifest))):
         raise ReleaseError("manifest_invalid_origin")
 
     def text(name, regex):
@@ -108,6 +114,11 @@ def local_origin_parts(manifest):
     """(owner, repository) of a Dev64 local-Forgejo release, or () for a GitHub release."""
     match = _ORIGIN.fullmatch(manifest.get("origin") or "") if type(manifest.get("origin", "")) is str else None
     return match.groups() if match else ()
+
+
+def is_direct(manifest):
+    """Dev68: is this a release kept on this computer by its own installer (no Git host)?"""
+    return type(manifest) is dict and manifest.get("origin") == DIRECT_ORIGIN
 
 
 def local_origin(owner, repository):

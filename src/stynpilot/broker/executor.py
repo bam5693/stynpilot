@@ -3720,11 +3720,16 @@ class Executor:
         """What the owner would be asked to approve, derived ONLY from the installer's own verified build record.
         Dev58 ``push`` = {"branch", "expected_remote"}: the same approval first pushes that exact commit (non-forced).
         Dev64-C ``host`` = "forgejo-local": publish to (and push to) this computer's own Forgejo instead of GitHub."""
-        from . import release_local
+        from . import release_direct, release_local
         authority = self._need_authority()
-        if host not in (None, "", "github", release_local.HOST):
+        if host not in (None, "", "github", release_local.HOST, release_direct.HOST):
             raise ExecutionDenied("release_host_invalid")
         local = host == release_local.HOST
+        # Dev68 SMOKE: host='direct-local' keeps the signed release on this computer and installs it from there. No Git
+        # host is involved and nothing is pushed (mirroring is a separate, optional operation).
+        direct = host == release_direct.HOST
+        if direct and push is not None:
+            raise ExecutionDenied("direct_install_does_not_push_mirror_separately")
         try:
             if local:
                 binding = release_local.current_binding(self.dir)   # Dev64-C review-4: the exact repository, bound
@@ -3738,11 +3743,15 @@ class Executor:
             raise ExecutionDenied(refused.code) from None
         if local:
             out.update(host=release_local.HOST, local=binding)
+        if direct:
+            out.update(host=release_direct.HOST)
         return out
 
     def _publisher(self, intent):
         """Dev64-C: where an approved release is published. GitHub (the authority itself) unless the intent says local."""
-        from . import release_local
+        from . import release_direct, release_local
+        if intent.get("host") == release_direct.HOST:
+            return release_direct.DirectPublisher(self._need_authority(), self.dir)   # Dev68: kept on this computer
         if intent.get("host") == release_local.HOST:
             try:                                  # bound: the registration AND the live repository must still be the approved one
                 return release_local.LocalPublisher(self._need_authority(), self.dir, binding=intent.get("local"))
@@ -3764,8 +3773,12 @@ class Executor:
         if type(want) is not dict:
             raise ExecutionDenied("plan_invalid_or_expired")
         push = want.get("push")
-        from . import release_local
-        if ("host" in want or "local" in want) and (want.get("host") != release_local.HOST or "local" not in want):
+        from . import release_direct, release_local
+        direct = want.get("host") == release_direct.HOST
+        if direct and ("local" in want or push is not None):
+            raise ExecutionDenied("plan_invalid_or_expired")
+        if (not direct and ("host" in want or "local" in want)
+                and (want.get("host") != release_local.HOST or "local" not in want)):
             raise ExecutionDenied("plan_invalid_or_expired")
         try:
             if push is None:
@@ -3777,7 +3790,9 @@ class Executor:
                                         push={"branch": push.get("branch"), "expected_remote": push.get("expected_remote")})
         except AuthorityError as refused:
             raise ExecutionDenied(refused.code) from None
-        if "host" in want:
+        if direct:
+            have.update(host=release_direct.HOST)
+        elif "host" in want:
             try:                                              # the CURRENT registration and live repository, before anything is spent
                 owner, repo, _ = release_local.registration(self.dir)
                 if (type(want["local"]) is not dict or want["local"].get("url")
@@ -3932,7 +3947,8 @@ class Executor:
                 tx = self._tx_load(rid)                          # again, under the lock
                 if tx is None or tx["state"] not in self.ABANDONABLE or self.runs.status(rid)["state"] != "running":
                     raise ExecutionDenied("nothing_to_abandon")
-                where = "local" if tx["intent"].get("host") == "forgejo-local" else "github"     # Dev64-C wording
+                where = ("local" if tx["intent"].get("host") in ("forgejo-local", "direct-local")   # Dev64-C/Dev68 wording
+                         else "github")
                 remote = "no_%s_release_was_created" % where
                 if tx["state"] in ("signed", "drafted", "uploaded"):
                     try:

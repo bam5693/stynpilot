@@ -241,6 +241,15 @@ def render_summary(payload):
             lines.insert(4, "Exact repository: %s (Forgejo repository id %s). If it is replaced or re-registered as a "
                             "different repository before or during the release, nothing more is done."
                             % (str(bound.get("url")), str(bound.get("repository_id"))))
+        if i.get("host") == "direct-local":
+            # Dev68 SMOKE: no Git host. The signed release stays in the installer's own folder on this computer.
+            lines[0] = "Install a new StyNpilot release, version %s, directly on this computer, in ONE approval." % str(
+                i.get("version"))
+            lines[3] = lines[3].replace(
+                "publishes it to the StyNpilot project's GitHub releases",
+                "keeps the signed release in the installer's own protected folder on THIS computer (nothing is uploaded "
+                "to GitHub, GitLab or Forgejo)")
+            lines[4] = lines[4].replace(" and the GitHub access never leave", " never leaves")
         push = i.get("push")
         if isinstance(push, dict):
             lines.insert(1, "Built from this computer's own StyNpilot checkout (branch %s). Approving also pushes that exact "

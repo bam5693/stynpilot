@@ -159,7 +159,11 @@ class Upgrader:
 
     # -- 2. the package ---------------------------------------------------------------------------------
     def download(self, manifest, dest):
-        if release.local_origin_parts(manifest):
+        if release.is_direct(manifest):
+            # Dev68: a release this computer's installer keeps itself (no network, no Git host).
+            from .release_direct import download as direct_download
+            data = (getattr(self, "direct_fetch", None) or direct_download)(self.ex.dir, manifest)
+        elif release.local_origin_parts(manifest):
             # Dev64-C: a release on this computer's own Forgejo (the SIGNED origin names the owner-registered repository).
             from .release_local import download as local_download
             data = (self.local_fetch or local_download)(self.ex.dir, manifest)

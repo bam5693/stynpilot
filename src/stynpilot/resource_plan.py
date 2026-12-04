@@ -90,12 +90,14 @@ def _desktop_reserve(f):
     got = _need(f, "memory_total_mb")
     if got is None:
         return None
-    return max(3072, _round_down(got[0] // 8, 256))          # 1/8 of RAM, at least 3 GiB, for the owner's desktop
+    # Owner decision (Dec 3): a dedicated development machine, used to the full; the pressure gate (not a fixed cap)
+    # backs work off when the machine gets slow. 1/16 of RAM, at least 2 GiB, keeps the system and StyNpilot alive.
+    return max(2048, _round_down(got[0] // 16, 256))
 
 
 def _cpu_reserve(f):
     got = _need(f, "cpus")
-    return None if got is None else max(2, got[0] // 8)
+    return None if got is None else max(2, got[0] // 16)    # 2 of 24 threads on the Ryzen
 
 
 def _guest_memory(f):
@@ -159,7 +161,7 @@ def local_ai_ceilings(f=None):
 
 
 for _tunable in (
-    Tunable("resources.desktop_reserve_mb", "int", AUTO, "MiB", (2048, 1 << 20), (3072, 65536),
+    Tunable("resources.desktop_reserve_mb", "int", AUTO, "MiB", (2048, 1 << 20), (2048, 65536),
             category="resources", auto=_desktop_reserve, fallback=4096,
             doc="Memory always left for the owner's desktop; no family may reserve into it."),
     Tunable("resources.cpu_reserve_cores", "int", AUTO, "cores", (1, 256), (2, 16), category="resources",

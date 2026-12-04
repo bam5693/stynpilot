@@ -71,7 +71,7 @@ class LocalAISizingTests(unittest.TestCase):
         book.reserve("local_ai", "ollama", cpus=limits["cpu_cores"], memory_mb=limits["memory_max_mb"], f=RYZEN)
         self.assertEqual(book.view()["by_family"]["local_ai"], 1)
         with self.assertRaises(resource_plan.LedgerError) as caught:
-            book.reserve("lab", "big", cpus=2, memory_mb=20000, f=RYZEN)
+            book.reserve("lab", "big", cpus=2, memory_mb=21000, f=RYZEN)
         self.assertEqual(caught.exception.code, "host_memory_budget_full")
 
 

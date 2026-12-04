@@ -134,15 +134,15 @@ class LedgerTests(unittest.TestCase):
 
     def test_families_share_one_budget_and_cannot_overcommit_together(self):
         budget = self.ledger.budget()
-        self.assertEqual((budget['cpus'], budget['memory_mb']), (21, 31800 - 3840))      # capacity, not current use
+        self.assertEqual((budget['cpus'], budget['memory_mb']), (22, 31800 - 2048))      # capacity, not current use
         self.ledger.reserve('lab', 'guest1', cpus=8, memory_mb=11264)
         self.ledger.reserve('local_ai', 'model', cpus=4, memory_mb=8192)
         with self.assertRaises(resource_plan.LedgerError) as caught:
-            self.ledger.reserve('runner', 'job1', cpus=2, memory_mb=9000)
+            self.ledger.reserve('runner', 'job1', cpus=2, memory_mb=11000)
         self.assertEqual(caught.exception.code, 'host_memory_budget_full')
         self.ledger.reserve('runner', 'job1', cpus=2, memory_mb=2048)
         with self.assertRaises(resource_plan.LedgerError) as caught:
-            self.ledger.reserve('container', 'c1', cpus=8, memory_mb=256)
+            self.ledger.reserve('container', 'c1', cpus=9, memory_mb=256)
         self.assertEqual(caught.exception.code, 'host_cpu_budget_full')
         self.assertTrue(self.ledger.release('lab', 'guest1'))
         self.ledger.reserve('container', 'c1', cpus=8, memory_mb=256)
@@ -165,7 +165,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual((small['memory_mb'], small['vcpus']), (5120, 8))
         self.assertEqual(big['unit_memory_max_mb'], 10496 + 1024)
         self.assertEqual(big['cpu_quota_percent'], 800)
-        self.assertEqual(big['host_min_available_mb'], 10496 + 1024 + 3840)
+        self.assertEqual(big['host_min_available_mb'], 10496 + 1024 + 2048)
         tiny = resource_plan.lab_guest_profile(self.store, {'cpus': 4, 'memory_total_mb': 8000})
         self.assertEqual(tiny['vcpus'], 2)
 

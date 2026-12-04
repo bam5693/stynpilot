@@ -3286,7 +3286,25 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return run(name, device_id, work, write=write)
         return capabilities.Operation(name, 1, "GREEN", "workspace.propose" if write else "health.read", model,
                                       handler)
+    def policy_request_envelope(device_id, envelopes, expected_version, reason=""):
+        """Dev67 YELLOW: ask the owner (one phone approval) to change approved limit ranges. Nothing changes until
+        the owner approves; the installer re-checks the hard invariants and the policy version when it applies."""
+        def work(owner):
+            proposer = ctx.proposer
+            expires = now() + timedelta(hours=1)
+            payload = {"kind": "runner", "action": "policy_envelope", "name": "", "owner": owner, "device": device_id,
+                       "client": proposer.client, "envelopes": {key: list(value) for key, value in envelopes.items()},
+                       "expected_version": expected_version, "reason": reason,
+                       "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            result, _ = store.submit(kind="runner", software="stynpilot-policy", device=device_id, owner=owner,
+                                     proposer=proposer, payload=payload, summary=render_summary(payload),
+                                     expires=expires.timestamp())
+            return receipt(result)
+        return run("policy.request-envelope", device_id, work, write=True)
+
     policy_ops = (
+        capabilities.Operation("policy.request-envelope", 1, "YELLOW", "workspace.propose",
+                               capabilities.PolicyEnvelopeRequest, policy_request_envelope),
         policy_op("policy.describe", capabilities.PolicyDescribe, "policy_describe", False),
         policy_op("policy.history", capabilities.PolicyHistory, "policy_history", False),
         policy_op("policy.preview", capabilities.PolicyPreview, "policy_preview", False),

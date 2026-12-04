@@ -478,6 +478,15 @@ def render_summary(payload):
                     "Existing archives stay in place. Resuming requires another owner approval.", expires]
         if payload.get("action") == "repository_resume":
             return ["Resume private repository operations under existing unexpired grants.", expires]
+        if payload.get("action") == "policy_envelope":
+            bounds = payload.get("envelopes") if isinstance(payload.get("envelopes"), dict) else {}
+            lines = ["Change StyNpilot's approved limits (runtime policy), requested by %s:" % payload.get("client")]
+            lines += ["%s: allow %s to %s" % (key, value[0], value[1]) for key, value in sorted(bounds.items())
+                      if isinstance(value, list) and len(value) == 2]
+            lines += ["Assistants may then set values inside these ranges without asking again; safety invariants "
+                      "cannot be exceeded. Running work keeps its current limits. Reason: " + str(payload.get("reason")),
+                      expires]
+            return lines
         if payload.get("action") == "lab_enroll":
             return ["Authorize AI client %s to run the fixed offline development test profile %s for repository %s."
                     % (payload["client"], payload["profile"], payload["repository"]),

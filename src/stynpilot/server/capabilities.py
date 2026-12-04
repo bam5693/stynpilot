@@ -212,6 +212,12 @@ class PolicyRollback(EmptyInput):
     reason: str = Field(default="", max_length=300)
 
 
+class PolicyEnvelopeRequest(EmptyInput):
+    envelopes: dict[str, list[int | float]] = Field(min_length=1, max_length=32)
+    expected_version: int = Field(ge=0)
+    reason: str = Field(default="", max_length=300)
+
+
 class BoardResume(BoardTask):
     note: str = Field(default="", max_length=300)
     assignee_client_id: str = Field(default="", max_length=128)

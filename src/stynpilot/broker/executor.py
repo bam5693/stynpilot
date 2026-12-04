@@ -760,6 +760,8 @@ class Executor:
                 raise ExecutionDenied("inference_settlement_requires_passkey")
             if payload.get("action") == "lab_enroll":
                 raise ExecutionDenied("lab_enrollment_requires_passkey")
+            if payload.get("action") == "policy_envelope":
+                raise ExecutionDenied("policy_envelope_requires_passkey")
             if payload.get("action") == "repo_push":
                 raise ExecutionDenied("git_push_requires_passkey")
             if payload.get("action") in ("project_publish", "publish_destination_remove"):
@@ -1063,8 +1065,41 @@ class Executor:
             raise ExecutionDenied("git_push_credential_unavailable")
         return {"ready": True}
 
+    POLICY_ENVELOPE_KEYS = frozenset({"kind", "action", "name", "owner", "device", "client", "envelopes",
+                                      "expected_version", "reason", "expires_at"})
+
+    def _check_policy_envelope(self, payload):
+        """Dev67 YELLOW: an owner-approved change to the runtime-policy envelope. Exact shape, this owner and device,
+        unexpired, not yet run, the policy version it was decided against, and bounds inside the hard invariants."""
+        from .. import resource_plan, runtime_policy          # noqa: F401 - importing registers the tunables
+        try:
+            expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            raise ExecutionDenied("policy_envelope_invalid") from None
+        envelopes = payload.get("envelopes")
+        if (set(payload) != self.POLICY_ENVELOPE_KEYS or payload.get("kind") != "runner" or payload.get("name") != ""
+                or payload.get("owner") != self.owner or payload.get("device") != self.device
+                or type(payload.get("client")) is not str or type(payload.get("expected_version")) is not int
+                or type(payload.get("reason")) is not str or len(payload["reason"]) > 300
+                or not isinstance(envelopes, dict) or not 1 <= len(envelopes) <= runtime_policy.MAX_CHANGES):
+            raise ExecutionDenied("policy_envelope_invalid")
+        for key, bounds in envelopes.items():
+            tunable = runtime_policy.REGISTRY.get(key)
+            if (tunable is None or tunable.kind not in ("int", "float") or not isinstance(bounds, list)
+                    or len(bounds) != 2 or any(type(v) not in (int, float) for v in bounds)
+                    or not tunable.hard[0] <= bounds[0] <= bounds[1] <= tunable.hard[1]):
+                raise ExecutionDenied("policy_envelope_invalid")
+        if (not 0 < expires.timestamp() - self.runs.clock() <= 3600
+                or self.runs.status(payload_hash(payload)[0])["state"] != "not_started"):
+            raise ExecutionDenied("policy_envelope_decision_unavailable")
+        if self.policy_store().describe()["version"] != payload["expected_version"]:
+            raise ExecutionDenied("policy_changed_since_request")
+        return payload
+
     def _check_runner_payload(self, payload):
         action = payload.get("action")
+        if action == "policy_envelope":
+            return self._check_policy_envelope(payload)
         if action == "software_publisher":
             from .software_artifacts import check_publisher
             from .software_profiles import ProfileError
@@ -2085,6 +2120,16 @@ class Executor:
 
     def _runner_do(self, payload):
         action = payload["action"]
+        if action == "policy_envelope":
+            from .. import runtime_policy
+            try:
+                result = self.policy_store().set_envelope(payload["envelopes"], approval=payload_hash(payload)[0],
+                                                          expected_version=payload["expected_version"],
+                                                          reason=payload["reason"])
+            except runtime_policy.PolicyError as error:
+                return {"ok": False, "stopped": error.code, "changed_anything": False, "action": action}
+            return {"ok": True, "action": action, "changed_anything": bool(result["changed"]),
+                    "version": result["version"], "changed": result["changed"]}
         if action in batch.GRANT_ACTIONS:
             book = self._grant_book_for(action)
             if book is None:

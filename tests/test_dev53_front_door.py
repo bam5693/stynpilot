@@ -34,6 +34,13 @@ def _sample(schema):
     return {"string": "x", "integer": 1, "number": 1, "boolean": False, "array": [], "object": {}}.get(kind, "x")
 
 
+def _plain(result):
+    """Dev67: the front door adds only status/color/next_step to refusals; everything else must be identical."""
+    if isinstance(result, dict) and "next_step" in result:
+        return {k: v for k, v in result.items() if k not in ("status", "color", "next_step")}
+    return result
+
+
 @unittest.skipIf(create_server is None, "MCP SDK not installed")
 class Dev53FrontDoorTests(unittest.TestCase):
     # Borrow the runner fixtures without re-running every RunnerToolTests test here.
@@ -191,12 +198,12 @@ class Dev53FrontDoorTests(unittest.TestCase):
             for name, arguments in reads:
                 with self.subTest(token=token, tool=name):
                     direct = self.call(name, self.d(**arguments), token)
-                    self.assertEqual(self.invoke(name, arguments, token), direct)
-                    self.assertEqual(self.call("stynpilot_read", self.d(operation=name, arguments=arguments), token),
-                                     direct)
+                    self.assertEqual(_plain(self.invoke(name, arguments, token)), direct)
+                    self.assertEqual(_plain(self.call("stynpilot_read", self.d(operation=name, arguments=arguments),
+                                                      token)), direct)
         # a tool without device_id still works (and the front door still checks the device)
         catalog = self.call("commander_software_catalog", {}, "readonly")
-        self.assertEqual(self.invoke("commander_software_catalog", {}, "readonly"), catalog)
+        self.assertEqual(_plain(self.invoke("commander_software_catalog", {}, "readonly")), catalog)
         self.assertFalse(self.call("stynpilot_invoke", dict(device_id="dtdev_other", operation="commander_software_catalog",
                                                             version=1, arguments={}), "readonly")["ok"])
 
@@ -209,7 +216,8 @@ class Dev53FrontDoorTests(unittest.TestCase):
         self.assertTrue(written["ok"], written)
         self.assertEqual((self.projects / "app" / "new.txt").read_text(), "one\n")
         again_direct = self.call("workspace_write", self.d(**args))
-        self.assertEqual(self.invoke("workspace_write", args), again_direct)            # same refusal (exists)
+        self.assertEqual(_plain(self.invoke("workspace_write", args)), again_direct)    # same refusal (exists)
+        self.assertEqual(self.invoke("workspace_write", args)["status"], "failed")       # Dev67: plus a status
         self.assertFalse(again_direct["ok"])
         outside = self.invoke("workspace_write", {**args, "workspace_name": "other"})
         self.assertFalse(outside["ok"])                                                  # not authorized for this folder
@@ -230,9 +238,9 @@ class Dev53FrontDoorTests(unittest.TestCase):
     def test_task_board_and_notes_work_through_the_front_door(self):
         self.board.enroll("chatgpt-connector", projects=["stynpilot"]) if hasattr(self.board, "enroll") else None
         direct = self.call("commander_note_read", {"project": "stynpilot"})
-        self.assertEqual(self.invoke("commander_note_read", {"project": "stynpilot"}), direct)
-        self.assertEqual(self.call("stynpilot_read", self.d(operation="commander_note_read",
-                                                            arguments={"project": "stynpilot"})), direct)
+        self.assertEqual(_plain(self.invoke("commander_note_read", {"project": "stynpilot"})), direct)
+        self.assertEqual(_plain(self.call("stynpilot_read", self.d(operation="commander_note_read",
+                                                                   arguments={"project": "stynpilot"}))), direct)
 
     # -- the read door ----------------------------------------------------------------------------------------
     def test_read_door_refuses_anything_that_is_not_read_only(self):

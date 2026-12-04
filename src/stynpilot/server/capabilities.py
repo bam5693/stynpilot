@@ -899,7 +899,8 @@ def register(server, *, operations, run, bearer, router):
             router.authorize_read(header, device_id)
         except AccessDenied:
             return NOT_AUTHORIZED
-        return invoke(operations, device_id, operation, version, arguments)
+        from .. import capability_status                  # Dev67: one status (and next step) on every answer
+        return capability_status.annotate(invoke(operations, device_id, operation, version, arguments))
 
     @server.tool(name="stynpilot_read", title="Read through a versioned StyNpilot operation", annotations=READ_ONLY,
                  description=("Call one read-only operation from stynpilot_capabilities (read_only: true), such as "
@@ -919,7 +920,8 @@ def register(server, *, operations, run, bearer, router):
             return {"ok": False, "error": "capability_unknown_or_version_unsupported"}
         if not op.read_only:
             return {"ok": False, "error": "capability_not_read_only_use_stynpilot_invoke"}
-        result = invoke(operations, device_id, operation, version, arguments or {})
+        from .. import capability_status                  # Dev67: one status (and next step) on every answer
+        result = capability_status.annotate(invoke(operations, device_id, operation, version, arguments or {}))
         return _with_images(result)
 
 

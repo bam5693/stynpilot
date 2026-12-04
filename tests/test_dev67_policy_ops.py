@@ -24,7 +24,8 @@ class ExecutorPolicyTests(unittest.TestCase):
     def test_describe_apply_history_and_rollback(self):
         described = self.call('policy_describe', client='claude-client', category='runner')
         self.assertEqual({s['key'] for s in described['settings']}, {'runner.max_slots', 'runner.cores_per_job',
-                                                                   'runner.time_scale_percent', 'runner.memory_scale_percent'})
+                                                                   'runner.time_scale_percent', 'runner.memory_scale_percent',
+                                                                   'runner.provisioned_slots', 'runner.max_job_cores'})
         self.assertTrue(described['grants_no_permissions'])
         applied = self.call('policy_apply', client='claude-client', changes={'runner.cores_per_job': 3},
                             expected_version=0, reason='test')

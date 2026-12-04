@@ -641,6 +641,17 @@ def _profile(row):
     return {"memory_mb": memory, "vcpus": vcpus}
 
 
+def with_weights(properties, row):
+    """Dev67: the run's recorded low CPU/IO priority (1..100, systemd normal is 100); a run without one is unchanged."""
+    weights = row.get("weights") if isinstance(row, dict) else None
+    if weights is None:
+        return properties
+    if (type(weights) is not dict or set(weights) != {"cpu", "io"}
+            or any(type(v) is not int or not 1 <= v <= 100 for v in weights.values())):
+        raise GuestError("lab_job_record_invalid")
+    return {**properties, "CPUWeight": str(weights["cpu"]), "IOWeight": str(weights["io"])}
+
+
 def guest_properties(unit, folder, image, seconds, profile=None):
     """The transient unit that runs QEMU for one guest job."""
     state = unit.removesuffix(".service")
@@ -669,7 +680,7 @@ def guest_command(row, folder, image, seconds, unit):
     profile = _profile(row)
     command = ["/usr/bin/systemd-run", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
     command.extend("--property=" + key + "=" + value
-                   for key, value in guest_properties(unit, folder, image, seconds, profile).items())
+                   for key, value in with_weights(guest_properties(unit, folder, image, seconds, profile), row).items())
     command += ["/usr/bin/python3", "-IB", "-c", _GUEST_WORKER, row["commit"], row["scenario"], str(seconds - 60)]
     if profile != BASE_PROFILE:                    # base guests keep the exact previous worker arguments
         command += [str(profile["memory_mb"]), str(profile["vcpus"])]

@@ -1058,6 +1058,15 @@ class JobRunner:
             if 50 <= memory_scale <= 800:
                 memory_mb = max(recipe.tmp_mb + 256, recipe.memory_mb * memory_scale // 100)
         limits = {"seconds": seconds, "memory_mb": memory_mb, "tasks": recipe.tasks, "writes": recipe.writes}
+        if getattr(getattr(self, "backend", None), "enforces_limits", False):
+            # Dev67: low CPU and disk priority (live policy; out-of-range or missing => leave the weights unset).
+            for key, prop in (("resources.cpu_weight", "cpu_weight"), ("resources.io_weight", "io_weight")):
+                try:
+                    weight = int(self._policy_value(key, 25))
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= weight <= 100:
+                    limits[prop] = weight
         if recipe.tmp_mb != runner.TMP_MB:
             limits["tmp_mb"] = recipe.tmp_mb
         if recipe.coding_worker != (relay_id is not None):

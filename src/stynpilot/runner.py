@@ -281,7 +281,7 @@ IO_WRITE_BPS = 64 * 1024 * 1024    # EXACT bytes per second ceiling per disk (sy
 RESOLVER_FILE = "/run/systemd/resolve/stub-resolv.conf"
 
 
-def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None, browser=None, writable=None, python_cache=None, cpu_quota=200):
+def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=True, network=False, run_user=RUN_USER, masked=(), io_devices=(), resolver=False, tmp_mb=TMP_MB, npm_cache=None, coding=None, browser=None, writable=None, python_cache=None, cpu_quota=200, cpu_weight=None, io_weight=None):
     """The ``systemd-run`` argv list that runs ``argv`` in ``workspace`` as ``run_user`` with the sandbox below. A LIST, so
     nothing is ever parsed by a shell; every value that varies is validated here, and property values never contain
     separators that systemd would interpret."""
@@ -294,6 +294,10 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
             raise RunnerError("limit_invalid")
     if type(cpu_quota) is not int or cpu_quota not in (100, 200, 300, 400):
         raise RunnerError("limit_invalid")
+    # Dev67: assistant work yields to everything else on the machine (systemd's normal weight is 100); never above it.
+    for weight in (cpu_weight, io_weight):
+        if weight is not None and (type(weight) is not int or not 1 <= weight <= 100):
+            raise RunnerError("limit_invalid")
     if type(tmp_mb) is not int or not 16 <= tmp_mb <= 4096 or (tmp_mb != TMP_MB and tmp_mb >= memory_mb):
         raise RunnerError("limit_invalid")         # a bigger /tmp (memory-backed) must still fit in the memory limit
     if not argv or any(type(a) is not str or "\x00" in a for a in argv) or not os.path.isabs(argv[0]):
@@ -333,6 +337,10 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         # output when the property is set).
         "MemoryAccounting=yes", "IOAccounting=yes",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
+    if cpu_weight is not None:
+        props.append("CPUWeight=%d" % cpu_weight)
+    if io_weight is not None:
+        props.append("IOWeight=%d" % io_weight)
     if coding is not None:
         relay, binary = coding
         if (network or type(relay) is not str or type(binary) is not str

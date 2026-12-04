@@ -76,6 +76,9 @@ class SystemdLab:
             "ExitType": "cgroup", "KillMode": "control-group", "SendSIGKILL": "yes", "Delegate": "no",
             "TimeoutStartSec": "20s", "TimeoutStopSec": "5s", "RuntimeMaxSec": str(JOB_SECONDS),
             "CPUQuota": "200%", "MemoryMax": "2G", "MemorySwapMax": "0", "TasksMax": "64",
+            **({"CPUWeight": str(row["weights"]["cpu"]), "IOWeight": str(row["weights"]["io"])}
+               if isinstance(row.get("weights"), dict) and all(type(v) is int and 1 <= v <= 100
+                                                               for v in row["weights"].values()) else {}),
             "ProtectHome": "yes", "ProtectSystem": "strict", "ProtectControlGroups": "yes",
             "PrivateNetwork": "yes", "NoNewPrivileges": "yes", "UMask": "0077",
             "TemporaryFileSystem": "/tmp:rw,nosuid,nodev,noexec,size=192M,mode=1777",
@@ -346,6 +349,13 @@ class LabJobs:
                 row["seconds"] = seconds
         if profile:
             row["guest_profile"] = {"memory_mb": profile["memory_mb"], "vcpus": profile["vcpus"]}
+        try:
+            weights = {"cpu": int(self.policy.effective("resources.cpu_weight")),
+                       "io": int(self.policy.effective("resources.io_weight"))}
+            if all(1 <= v <= 100 for v in weights.values()):
+                row["weights"] = weights                 # Dev67: lab runs yield to everything else, like jobs
+        except Exception:                                   # noqa: BLE001 - no weights is the reviewed behaviour
+            pass
         _write(folder / "job.json", row)
         managed_activity.claim(self.state, "dev_lab", job)
         if isinstance(self.backend, SystemdLab):

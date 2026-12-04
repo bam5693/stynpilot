@@ -28,7 +28,10 @@ ALLOWED = frozenset(("pytest", "python-unittest", "make", "npm-test", "cargo-tes
 RETRY = frozenset(("too_many_jobs_running", "workspace_busy_with_job",
                    "workspace_busy_with_delegated_coding", "workspace_git_busy",
                    "workspace_edit_or_admission_busy", "host_cpu_busy",
-                   "host_memory_budget_low", "host_memory_pressure"))
+                   "host_memory_budget_low", "host_memory_pressure",
+                   # Dev67: the shared reservation ledger is temporarily full (other jobs, a lab guest or the
+                   # local AI hold it); queued work waits for a booking to be released instead of being refused.
+                   "host_memory_budget_full", "host_cpu_budget_full"))
 ID = re.compile(r"[0-9a-f]{32}\Z")
 CLIENT = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}\Z")

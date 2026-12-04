@@ -3302,7 +3302,16 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
             return receipt(result)
         return run("policy.request-envelope", device_id, work, write=True)
 
+    def adapter_catalog_view(device_id):
+        """Dev67 GREEN read: the reviewed read-only adapter catalog (definitions to grant with adapter.request-profile)."""
+        def work(_):
+            from .. import adapter_catalog
+            return adapter_catalog.catalog()
+        return run("adapter.catalog", device_id, work, write=False)
+
     policy_ops = (
+        capabilities.Operation("adapter.catalog", 1, "GREEN", "health.read", capabilities.EmptyInput,
+                               adapter_catalog_view),
         capabilities.Operation("policy.request-envelope", 1, "YELLOW", "workspace.propose",
                                capabilities.PolicyEnvelopeRequest, policy_request_envelope),
         policy_op("policy.describe", capabilities.PolicyDescribe, "policy_describe", False),

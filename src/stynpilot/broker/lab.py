@@ -294,7 +294,9 @@ class LabJobs:
             # (lab_host_memory_pressure / lab_host_io_pressure). Nothing is queued; the caller may try again later.
             from .. import resource_gate, runner_capacity
             if getattr(self, "_pressure_gate", None) is None:
-                self._pressure_gate = runner_capacity.PressureGate()
+                self._pressure_gate = runner_capacity.PressureGate(thresholds=lambda: tuple(
+                    self.policy.effective(key) for key in ("pressure.memory_pause_avg10", "pressure.memory_resume_avg10",
+                                                           "pressure.io_pause_avg10", "pressure.io_resume_avg10")))
             reason = self._pressure_gate.check(resource_gate.snapshot(), update=True)
             if reason:
                 raise LabError("lab_" + reason)

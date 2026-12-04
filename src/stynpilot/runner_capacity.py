@@ -28,14 +28,30 @@ class PressureGate:
     gate; recovery then requires a valid low reading.
     """
 
-    def __init__(self):
+    def __init__(self, thresholds=None):
         self._latched = set()
+        # Dev67: thresholds come from runtime policy when given (callable -> (mem_pause, mem_resume, io_pause,
+        # io_resume)); a failing or inconsistent source falls back to the compiled defaults below.
+        self._thresholds = thresholds
+
+    def _limits(self):
+        default = (20.0, MEMORY_RESUME_AVG10, IO_PAUSE_AVG10, IO_RESUME_AVG10)
+        if self._thresholds is None:
+            return default
+        try:
+            mem_pause, mem_resume, io_pause, io_resume = (float(v) for v in self._thresholds())
+        except Exception:                                   # noqa: BLE001 - never weaker than the defaults by error
+            return default
+        if not (0 <= mem_resume < mem_pause <= 100 and 0 <= io_resume < io_pause <= 100):
+            return default
+        return mem_pause, mem_resume, io_pause, io_resume
 
     def check(self, facts, *, update=False):
         next_latched = set(self._latched)
+        mem_pause, mem_resume, io_pause, io_resume = self._limits()
         for key, high, low, reason in (
-            ("memory_pressure_avg10", 20.0, MEMORY_RESUME_AVG10, "host_memory_pressure"),
-            ("io_pressure_avg10", IO_PAUSE_AVG10, IO_RESUME_AVG10, "host_io_pressure"),
+            ("memory_pressure_avg10", mem_pause, mem_resume, "host_memory_pressure"),
+            ("io_pressure_avg10", io_pause, io_resume, "host_io_pressure"),
         ):
             value = facts.get(key)
             if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:

@@ -220,7 +220,7 @@ class JobRunner:
             getattr(backend or SystemdBackend(), "enforces_limits", False))
         self._pressure_admission = bool(getattr(backend or SystemdBackend(), "enforces_limits", False))
         self._user_of, self._info = {}, {}
-        self._pressure_gate = runner_capacity.PressureGate()
+        self._pressure_gate = runner_capacity.PressureGate(thresholds=self._pressure_thresholds)
         owner = pwd.getpwuid(owner_uid)
         self.owner_name = owner.pw_name
         self.helper = helper or (SystemdHelper(owner.pw_name) if isinstance(backend or SystemdBackend(), SystemdBackend)
@@ -1320,6 +1320,20 @@ class JobRunner:
         from .selftest import run_selftest
         return run_selftest(self)
 
+    def _policy_value(self, key, fallback):
+        """Dev67: one runtime-policy value (owner state dir), or the compiled fallback if policy cannot be read."""
+        try:
+            from .. import resource_plan, runtime_policy
+            store = runtime_policy.PolicyStore(Path(self.dir) / "runtime-policy.json")
+            return store.effective(key, resource_plan.facts())
+        except Exception:                                   # noqa: BLE001 - never weaker than the compiled default
+            return fallback
+
+    def _pressure_thresholds(self):
+        return tuple(self._policy_value(key, None) for key in (
+            "pressure.memory_pause_avg10", "pressure.memory_resume_avg10",
+            "pressure.io_pause_avg10", "pressure.io_resume_avg10"))
+
     @staticmethod
     def unit_accounting(unit, *, since):
         from .. import unit_accounting
@@ -1361,7 +1375,8 @@ class JobRunner:
         telemetry = None
         if isinstance(self.backend, SystemdBackend):
             try:
-                telemetry = JobTelemetry(job_id, checkpoint=lambda report: self._performance_checkpoint(job_id, report))
+                telemetry = JobTelemetry(job_id, checkpoint=lambda report: self._performance_checkpoint(job_id, report),
+                                         interval=self._policy_value("telemetry.interval_seconds", 5.0))
                 telemetry.start()
             except Exception:
                 # Performance observations must never change a job's outcome.

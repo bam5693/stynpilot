@@ -134,11 +134,11 @@ class LedgerTests(unittest.TestCase):
 
     def test_families_share_one_budget_and_cannot_overcommit_together(self):
         budget = self.ledger.budget()
-        self.assertEqual((budget['cpus'], budget['memory_mb']), (21, 28900 - 3840))
+        self.assertEqual((budget['cpus'], budget['memory_mb']), (21, 31800 - 3840))      # capacity, not current use
         self.ledger.reserve('lab', 'guest1', cpus=8, memory_mb=11264)
         self.ledger.reserve('local_ai', 'model', cpus=4, memory_mb=8192)
         with self.assertRaises(resource_plan.LedgerError) as caught:
-            self.ledger.reserve('runner', 'job1', cpus=2, memory_mb=6000)
+            self.ledger.reserve('runner', 'job1', cpus=2, memory_mb=9000)
         self.assertEqual(caught.exception.code, 'host_memory_budget_full')
         self.ledger.reserve('runner', 'job1', cpus=2, memory_mb=2048)
         with self.assertRaises(resource_plan.LedgerError) as caught:

@@ -360,6 +360,8 @@ class LabBrokerTests(unittest.TestCase):
         backend.stop = Mock()
         backend.idle = Mock(return_value=False)
         self.jobs.backend = backend
+        # Dev67: the shared reservation ledger needs measured host facts (the job sandbox hides /proc/meminfo).
+        self.jobs.facts = lambda: {"cpus": 8, "memory_total_mb": 32000, "root_free_mb": 100000}
         with patch.object(lab, "JobTelemetry") as factory:
             tracker = factory.return_value
             tracker.report.return_value = {"schema": 1, "job": {"samples": 2}}

@@ -299,7 +299,9 @@ class LabJobs:
             if getattr(self, "_pressure_gate", None) is None:
                 self._pressure_gate = runner_capacity.PressureGate(thresholds=lambda: tuple(
                     self.policy.effective(key) for key in ("pressure.memory_pause_avg10", "pressure.memory_resume_avg10",
-                                                           "pressure.io_pause_avg10", "pressure.io_resume_avg10")))
+                                                           "pressure.io_pause_avg10", "pressure.io_resume_avg10")),
+                    thermal=lambda: (self.policy.effective("pressure.temperature_pause_c"),
+                                     self.policy.effective("pressure.temperature_resume_c")))
             reason = self._pressure_gate.check(resource_gate.snapshot(), update=True)
             if reason:
                 raise LabError("lab_" + reason)

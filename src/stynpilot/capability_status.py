@@ -26,7 +26,7 @@ _RULES = (
                               r"in_ai_writable_folder|prohibited)")),
     ("needs_fingerprint", re.compile(r"(approval|passkey|fingerprint|needs_owner|fresh_authorization_required|"
                                      r"not_approved|owner_must_approve|confirmation_required)")),
-    ("waiting", re.compile(r"(temporarily|busy|budget_full|budget_low|pressure|too_many_jobs|try_again|rate_limited|"
+    ("waiting", re.compile(r"(temporarily|temperature_high|busy|budget_full|budget_low|pressure|too_many_jobs|try_again|rate_limited|"
                            r"queue_full|in_progress|stopping|claim_held|_paused|lease_held)")),
     ("needs_prerequisite", re.compile(r"(missing|not_installed|not_enrolled|enrollment_required|tools_|_unavailable|"
                                       r"needs_the_|not_ready|no_grant|grant_required|not_found|host_disk_low|"

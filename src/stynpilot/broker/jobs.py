@@ -220,7 +220,9 @@ class JobRunner:
             getattr(backend or SystemdBackend(), "enforces_limits", False))
         self._pressure_admission = bool(getattr(backend or SystemdBackend(), "enforces_limits", False))
         self._user_of, self._info = {}, {}
-        self._pressure_gate = runner_capacity.PressureGate(thresholds=self._pressure_thresholds)
+        self._pressure_gate = runner_capacity.PressureGate(thresholds=self._pressure_thresholds, thermal=lambda: (
+                self._policy_value("pressure.temperature_pause_c", 90.0),
+                self._policy_value("pressure.temperature_resume_c", 80.0)))
         owner = pwd.getpwuid(owner_uid)
         self.owner_name = owner.pw_name
         self.helper = helper or (SystemdHelper(owner.pw_name) if isinstance(backend or SystemdBackend(), SystemdBackend)

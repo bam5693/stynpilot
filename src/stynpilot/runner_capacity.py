@@ -28,8 +28,11 @@ class PressureGate:
     gate; recovery then requires a valid low reading.
     """
 
-    def __init__(self, thresholds=None):
+    def __init__(self, thresholds=None, thermal=None):
         self._latched = set()
+        # Dev67: optional temperature limits (callable -> (pause_c, resume_c)); default 90/80 C. A missing sensor
+        # never latches; a hot reading pauses NEW work until it cools below the resume point.
+        self._thermal = thermal
         # Dev67: thresholds come from runtime policy when given (callable -> (mem_pause, mem_resume, io_pause,
         # io_resume)); a failing or inconsistent source falls back to the compiled defaults below.
         self._thresholds = thresholds
@@ -64,9 +67,23 @@ class PressureGate:
                 next_latched.add(reason)
             elif value <= low:
                 next_latched.discard(reason)
+        hot_pause, hot_resume = 90.0, 80.0
+        if self._thermal is not None:
+            try:
+                pause, resume = (float(v) for v in self._thermal())
+                if 40 <= resume < pause <= 105:
+                    hot_pause, hot_resume = pause, resume
+            except Exception:                               # noqa: BLE001 - keep the defaults
+                pass
+        temperature = facts.get("temperature_c")
+        if type(temperature) in (int, float) and math.isfinite(temperature) and 0 < temperature < 150:
+            if temperature > hot_pause:
+                next_latched.add("host_temperature_high")
+            elif temperature <= hot_resume:
+                next_latched.discard("host_temperature_high")
         if update:
             self._latched = next_latched
-        return next((r for r in ("host_memory_pressure", "host_io_pressure")
+        return next((r for r in ("host_memory_pressure", "host_io_pressure", "host_temperature_high")
                      if r in next_latched), None)
 
 

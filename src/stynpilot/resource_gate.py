@@ -53,8 +53,39 @@ def snapshot(root="/proc", cpus=None):
             facts[key] = value if math.isfinite(value) and 0 <= value <= 100 else None
         except (ValueError, KeyError):
             facts[key] = None
+    hottest = cpu_temperature()
+    if hottest is not None:
+        facts["temperature_c"] = hottest
     facts["cpus"] = cpus or os.cpu_count() or 1
     return facts
+
+
+_CPU_SENSORS = ("k10temp", "coretemp", "zenpower", "cpu_thermal", "amdgpu")
+
+
+def cpu_temperature(hwmon="/sys/class/hwmon"):
+    """Dev67: the hottest CPU/GPU package sensor in degrees C (vendor-neutral hwmon), or None if there is none."""
+    hottest = None
+    try:
+        names = sorted(os.listdir(hwmon))[:64]
+    except OSError:
+        return None
+    for name in names:
+        base = os.path.join(hwmon, name)
+        try:
+            if _read(os.path.join(base, "name"), 64).strip() not in _CPU_SENSORS:
+                continue
+            inputs = [f for f in os.listdir(base) if f.startswith("temp") and f.endswith("_input")][:32]
+        except OSError:
+            continue
+        for item in inputs:
+            try:
+                value = int(_read(os.path.join(base, item), 32).strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            if 0 < value < 150 and (hottest is None or value > hottest):
+                hottest = value
+    return hottest
 
 
 def check(facts=None):

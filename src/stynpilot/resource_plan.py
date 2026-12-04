@@ -1,0 +1,226 @@
+"""Dev67: hardware-aware resource plan shared by every managed workload family.
+
+``facts()`` measures the machine now (logical CPUs usable by StyNpilot, total and available RAM, root disk headroom,
+load and pressure). The tunables below derive their ``auto`` values from those facts, so a RAM or CPU upgrade changes
+what StyNpilot may use without a new package or a setting change, always inside the owner-approved envelope of
+``runtime_policy``.
+
+``Ledger`` is ONE reservation book for all families (runner jobs, lab guests, local AI, containers, owner VMs). Each
+admission reserves CPU and memory against the same budget (measured available memory minus the desktop reserve, and
+CPUs minus the CPU reserve), so two families admitting independently can never overcommit the machine together.
+Reservations are released explicitly when the workload is proven stopped; unknown facts fail closed (no admission).
+"""
+from __future__ import annotations
+
+import os
+import threading
+
+from .runtime_policy import AUTO, Tunable, register
+
+MIB = 1 << 20
+FAMILIES = ("runner", "lab", "local_ai", "container", "vm")
+
+
+def _meminfo():
+    values = {}
+    with open("/proc/meminfo", encoding="ascii") as handle:
+        for line in handle:
+            name, _, rest = line.partition(":")
+            parts = rest.split()
+            if parts and parts[0].isdigit():
+                values[name] = int(parts[0]) * 1024
+    return values
+
+
+def facts():
+    """Current measurements; a missing measurement is simply absent (callers fail closed on what they need)."""
+    out = {}
+    try:
+        out["cpus"] = len(os.sched_getaffinity(0))
+    except OSError:
+        pass
+    try:
+        info = _meminfo()
+        if "MemTotal" in info:
+            out["memory_total_mb"] = info["MemTotal"] // MIB
+        if "MemAvailable" in info:
+            out["memory_available_mb"] = info["MemAvailable"] // MIB
+    except (OSError, ValueError):
+        pass
+    try:
+        disk = os.statvfs("/")
+        out["root_free_mb"] = disk.f_bavail * disk.f_frsize // MIB
+    except OSError:
+        pass
+    try:
+        out["load1"] = os.getloadavg()[0]
+    except OSError:
+        pass
+    try:
+        from . import resource_gate
+        snap = resource_gate.snapshot()
+        for key in ("memory_pressure_avg10", "io_pressure_avg10"):
+            if key in snap:
+                out[key] = snap[key]
+    except Exception:                                       # noqa: BLE001 - pressure is optional
+        pass
+    return out
+
+
+def _need(f, *keys):
+    if not isinstance(f, dict) or any(type(f.get(k)) not in (int, float) or f[k] < 0 for k in keys):
+        return None
+    return [f[k] for k in keys]
+
+
+def _round_down(value, step):
+    return int(value) // step * step
+
+
+# -- auto rules: measured facts -> proposed value (clamped into the envelope by runtime_policy) ------------------------
+def _runner_slots(f):
+    got = _need(f, "cpus", "memory_total_mb")
+    if got is None:
+        return None
+    cpus, total = got
+    return max(1, min((cpus - 2) // 2, (total - 4096) // 2048))
+
+
+def _desktop_reserve(f):
+    got = _need(f, "memory_total_mb")
+    if got is None:
+        return None
+    return max(3072, _round_down(got[0] // 8, 256))          # 1/8 of RAM, at least 3 GiB, for the owner's desktop
+
+
+def _cpu_reserve(f):
+    got = _need(f, "cpus")
+    return None if got is None else max(2, got[0] // 8)
+
+
+def _guest_memory(f):
+    got = _need(f, "memory_total_mb")
+    return None if got is None else max(3072, _round_down(got[0] // 3, 256))
+
+
+def _guest_vcpus(f):
+    got = _need(f, "cpus")
+    return None if got is None else max(2, min(16, got[0] // 3))
+
+
+def _ai_memory(f):
+    got = _need(f, "memory_total_mb")
+    return None if got is None else max(2048, _round_down(got[0] // 4, 256))
+
+
+for _tunable in (
+    Tunable("resources.desktop_reserve_mb", "int", AUTO, "MiB", (2048, 1 << 20), (3072, 65536),
+            category="resources", auto=_desktop_reserve, fallback=4096,
+            doc="Memory always left for the owner's desktop; no family may reserve into it."),
+    Tunable("resources.cpu_reserve_cores", "int", AUTO, "cores", (1, 256), (2, 16), category="resources",
+            auto=_cpu_reserve, fallback=2, doc="Logical CPUs never reserved by managed workloads."),
+    Tunable("resources.min_disk_free_mb", "int", 6144, "MiB", (2048, 1 << 24), (4096, 1 << 20),
+            category="resources", doc="Root disk headroom below which no new workload is admitted."),
+    Tunable("runner.max_slots", "int", AUTO, "jobs", (1, 32), (1, 8), category="runner", auto=_runner_slots,
+            fallback=2, doc="Concurrent confined jobs (also bounded by the provisioned run accounts)."),
+    Tunable("runner.cores_per_job", "int", 2, "cores", (1, 16), (1, 4), category="runner",
+            doc="CPU budget counted per job for admission."),
+    Tunable("lab.guest_memory_mb", "int", AUTO, "MiB", (2048, 1 << 20), (3072, 16384), category="lab",
+            auto=_guest_memory, fallback=3072, applies="next_start",
+            doc="Disposable guest RAM for scenarios that need more than the base 3 GiB."),
+    Tunable("lab.guest_vcpus", "int", AUTO, "vCPUs", (1, 64), (2, 8), category="lab", auto=_guest_vcpus,
+            fallback=2, applies="next_start", doc="Disposable guest vCPUs for sized scenarios."),
+    Tunable("local_ai.memory_mb", "int", AUTO, "MiB", (1024, 1 << 20), (2048, 16384), category="local_ai",
+            auto=_ai_memory, fallback=2048, applies="next_start", doc="Memory budget for the local model runtime."),
+    Tunable("pressure.memory_pause_avg10", "float", 20.0, "% stall", (1.0, 90.0), (5.0, 50.0), category="pressure",
+            doc="Refuse new work above this memory pressure (resume below the resume threshold)."),
+    Tunable("pressure.memory_resume_avg10", "float", 10.0, "% stall", (0.0, 90.0), (1.0, 40.0), category="pressure"),
+    Tunable("pressure.io_pause_avg10", "float", 25.0, "% stall", (1.0, 90.0), (5.0, 60.0), category="pressure"),
+    Tunable("pressure.io_resume_avg10", "float", 10.0, "% stall", (0.0, 90.0), (1.0, 50.0), category="pressure"),
+    Tunable("telemetry.interval_seconds", "float", 5.0, "s", (1.0, 300.0), (2.0, 60.0), category="telemetry"),
+    Tunable("telemetry.startup_interval_seconds", "float", 0.5, "s", (0.1, 10.0), (0.2, 5.0), category="telemetry"),
+    Tunable("accounting.journal_wait_seconds", "float", 0.6, "s", (0.1, 10.0), (0.2, 3.0), category="telemetry"),
+    # The owner's rule: retries stop within five minutes in total. That ceiling is a hard invariant.
+    Tunable("connection.retry_total_seconds", "int", 300, "s", (10, 300), (30, 300), category="connection"),
+    Tunable("board.lease_seconds", "int", 600, "s", (120, 7200), (300, 3600), category="assistants",
+            doc="Task lease length; a lapsed lease only pauses a cloud assistant's task."),
+):
+    register(_tunable)
+
+
+class LedgerError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class Ledger:
+    """One in-memory reservation book for all families, held by the owner-side service."""
+
+    def __init__(self, policy, *, measure=facts):
+        self.policy, self.measure, self._lock = policy, measure, threading.Lock()
+        self._held = {}
+
+    def budget(self, f=None):
+        f = self.measure() if f is None else f
+        got = _need(f, "cpus", "memory_available_mb")
+        if got is None:
+            raise LedgerError("host_resources_unreadable")
+        cpus, available = got
+        reserve = self.policy.effective("resources.desktop_reserve_mb", f)
+        cpu_reserve = self.policy.effective("resources.cpu_reserve_cores", f)
+        # Available memory already excludes what running workloads use; reservations not yet touched are subtracted
+        # in full, so a just-admitted workload that has not grown yet is still counted.
+        return {"memory_mb": max(0, available - reserve), "cpus": max(0, cpus - cpu_reserve), "facts": f}
+
+    def reserve(self, family, owner_id, *, cpus, memory_mb, f=None):
+        if family not in FAMILIES or type(owner_id) is not str or not owner_id:
+            raise LedgerError("bad_reservation")
+        if type(cpus) is not int or type(memory_mb) is not int or cpus < 1 or memory_mb < 1:
+            raise LedgerError("bad_reservation")
+        with self._lock:
+            if (family, owner_id) in self._held:
+                raise LedgerError("already_reserved")
+            budget = self.budget(f)
+            f = budget["facts"]
+            if _need(f, "root_free_mb") and f["root_free_mb"] < self.policy.effective("resources.min_disk_free_mb", f):
+                raise LedgerError("host_disk_low")
+            held_cpu = sum(r["cpus"] for r in self._held.values())
+            held_mem = sum(r["memory_mb"] for r in self._held.values())
+            if held_cpu + cpus > budget["cpus"]:
+                raise LedgerError("host_cpu_budget_full")
+            if held_mem + memory_mb > budget["memory_mb"]:
+                raise LedgerError("host_memory_budget_full")
+            self._held[(family, owner_id)] = {"family": family, "id": owner_id, "cpus": cpus, "memory_mb": memory_mb}
+            return dict(self._held[(family, owner_id)])
+
+    def release(self, family, owner_id):
+        """Call only once the workload is proven stopped."""
+        with self._lock:
+            return self._held.pop((family, owner_id), None) is not None
+
+    def view(self):
+        with self._lock:
+            held = [dict(r) for r in self._held.values()]
+        try:
+            budget = self.budget()
+            budget.pop("facts", None)
+        except LedgerError as error:
+            budget = {"error": error.code}
+        return {"budget": budget, "reservations": held,
+                "by_family": {fam: sum(1 for r in held if r["family"] == fam) for fam in FAMILIES}}
+
+
+def lab_guest_profile(policy, f=None):
+    """Sizing for a resource-sized disposable guest scenario, from policy and current facts. The host must have the
+    guest's memory plus the desktop reserve available; the enclosing unit caps memory at guest + 1 GiB of QEMU overhead
+    and CPU at the guest's vCPUs."""
+    f = facts() if f is None else f
+    memory = policy.effective("lab.guest_memory_mb", f)
+    vcpus = policy.effective("lab.guest_vcpus", f)
+    cpus = f.get("cpus")
+    if type(cpus) is int:
+        vcpus = max(1, min(vcpus, cpus - policy.effective("resources.cpu_reserve_cores", f)))
+    return {"memory_mb": memory, "vcpus": vcpus, "unit_memory_max_mb": memory + 1024,
+            "cpu_quota_percent": 100 * vcpus,
+            "host_min_available_mb": memory + 1024 + policy.effective("resources.desktop_reserve_mb", f)}

@@ -244,6 +244,22 @@ class Ledger:
             self._held[(family, owner_id)] = {"family": family, "id": owner_id, "cpus": cpus, "memory_mb": memory_mb}
             return dict(self._held[(family, owner_id)])
 
+    def adopt(self, family, owner_id, *, cpus, memory_mb):
+        """Count a workload that is ALREADY running (found after a restart) without a budget check: it uses the machine
+        whether or not it fits, so new admissions must see it. Idempotent; released like any reservation."""
+        if family not in FAMILIES or type(owner_id) is not str or not owner_id:
+            raise LedgerError("bad_reservation")
+        if type(cpus) is not int or type(memory_mb) is not int or cpus < 1 or memory_mb < 1:
+            raise LedgerError("bad_reservation")
+        with self._lock:
+            self._held.setdefault((family, owner_id), {"family": family, "id": owner_id, "cpus": cpus,
+                                                       "memory_mb": memory_mb, "adopted": True})
+            return dict(self._held[(family, owner_id)])
+
+    def holds(self, family, owner_id):
+        with self._lock:
+            return (family, owner_id) in self._held
+
     def release(self, family, owner_id):
         """Call only once the workload is proven stopped."""
         with self._lock:

@@ -337,6 +337,7 @@ class LabJobs:
             from .lab_guest import GUEST_MEMORY_MIB
             memory = (profile["memory_mb"] + 1024) if profile else ((GUEST_MEMORY_MIB + 1024) if guest else 2048)
             try:
+                self._ledger().release("lab", job)          # a concurrent reconcile may have adopted it; book properly
                 self._ledger().reserve("lab", job, cpus=profile["vcpus"] if profile else 2, memory_mb=memory,
                                        f=self.facts())
             except resource_plan.LedgerError as error:
@@ -416,6 +417,12 @@ class LabJobs:
         row = _read(folder / "job.json")
         if row["id"] != current:
             raise LabError("lab_job_record_invalid")
+        if isinstance(self.backend, SystemdLab) and not self._ledger().holds("lab", current):
+            # Dev67: a lab run that survived an installer restart still uses the machine; count it until proven idle.
+            profile = row.get("guest_profile") or {}
+            from .lab_guest import GUEST_MEMORY_MIB
+            memory = int(profile.get("memory_mb", GUEST_MEMORY_MIB if row["scenario"] != PROFILE else 1024)) + 1024
+            self._ledger().adopt("lab", current, cpus=int(profile.get("vcpus", 2)), memory_mb=memory)
         if not row.get("requested_stop"):
             if startup or row["state"] == "starting" or self.clock() >= row["deadline"]:
                 reason = "timeout" if self.clock() >= row["deadline"] else "interrupted"

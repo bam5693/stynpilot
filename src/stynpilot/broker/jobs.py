@@ -1049,6 +1049,9 @@ class JobRunner:
             self._db.execute("update jobs set quiesced=1 where id=?", (job_id,))
             self._confirmed.add(job_id)
             self._pids.pop(job_id, None)
+            # Dev67: the one place a job becomes PROVEN stopped (crashed, cancelled, timed out or found after a restart)
+            # also frees its ledger booking, so nothing stays reserved for a job that no longer runs.
+            self._release(job_id)
         return done is True
 
     def _reap_finished_slots(self):

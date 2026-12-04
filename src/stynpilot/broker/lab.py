@@ -450,7 +450,8 @@ class LabJobs:
             profile = row.get("guest_profile") or {}
             from .lab_guest import GUEST_MEMORY_MIB
             memory = int(profile.get("memory_mb", GUEST_MEMORY_MIB if row["scenario"] != PROFILE else 1024)) + 1024
-            self._ledger().adopt("lab", current, cpus=int(profile.get("vcpus", 2)), memory_mb=memory)
+            self._ledger().adopt("lab", current, cpus=int(profile.get("vcpus", 2)), memory_mb=memory,
+                                 disk_mb=22528 if row["scenario"] != PROFILE else 512)
         if not row.get("requested_stop"):
             if startup or row["state"] == "starting" or self.clock() >= row["deadline"]:
                 reason = "timeout" if self.clock() >= row["deadline"] else "interrupted"

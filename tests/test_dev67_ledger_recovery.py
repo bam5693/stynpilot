@@ -48,6 +48,16 @@ class LedgerRecoveryTests(unittest.TestCase):
                 self.ledger.adopt('lab', 'x', **bad)
         with self.assertRaises(resource_plan.LedgerError):
             self.ledger.adopt('nope', 'x', cpus=1, memory_mb=1)
+        with self.assertRaises(resource_plan.LedgerError):
+            self.ledger.adopt('lab', 'x', cpus=1, memory_mb=1, disk_mb=-1)
+
+    def test_adopted_disk_counts_against_new_disk_bookings(self):
+        facts = {'cpus': 24, 'memory_total_mb': 31800, 'root_free_mb': 30000}
+        self.ledger.adopt('lab', 'survivor', cpus=2, memory_mb=4096, disk_mb=22528)
+        with self.assertRaises(resource_plan.LedgerError) as caught:      # 30000 - 6144 floor - 22528 < 2048
+            self.ledger.reserve('lab', 'new', cpus=2, memory_mb=2048, disk_mb=2048, f=facts)
+        self.assertEqual(caught.exception.code, 'host_disk_budget_full')
+        self.ledger.release('lab', 'survivor')
 
 
 if __name__ == '__main__':

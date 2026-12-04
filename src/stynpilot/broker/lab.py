@@ -96,7 +96,10 @@ class SystemdLab:
         """Dev43 re-review 3: the QEMU/KVM guest job unit (see broker.lab_guest)."""
         from . import lab_guest
         name = self.unit_name(row["id"])
-        command = lab_guest.guest_command(row, folder, image, GUEST_SECONDS, name)
+        seconds = row.get("seconds", GUEST_SECONDS)
+        if type(seconds) is not int or not 600 <= seconds <= 14400:
+            raise LabError("lab_job_record_invalid")
+        command = lab_guest.guest_command(row, folder, image, seconds, name)
         if self.control(command, 24).returncode:
             raise LabError("lab_start_failed")
 
@@ -313,6 +316,16 @@ class LabJobs:
                 source_fingerprint = dev_lab_source.qualification_archive_digest(source)
             except (tarfile.TarError, dev_lab_policy.LabError) as error:
                 raise LabError("lab_guest_source_fingerprint_invalid") from error
+        seconds = JOB_SECONDS
+        if guest:
+            # Dev67: the guest's time limit is live policy (next start); bad or missing policy => the reviewed 30 min.
+            seconds = GUEST_SECONDS
+            try:
+                wanted = int(self.policy.effective("lab.guest_seconds"))
+            except Exception:                               # noqa: BLE001 - policy trouble keeps the reviewed value
+                wanted = GUEST_SECONDS
+            if 600 <= wanted <= 14400:
+                seconds = wanted
         rows = sorted(self._rows(), key=lambda row: row["started"])
         while len(rows) >= RETAIN:
             shutil.rmtree(self._folder(rows.pop(0)["id"]))
@@ -323,10 +336,12 @@ class LabJobs:
         vault._private_folder(folder)
         row = {"id": job, "scope": scope, "repository": repository, "commit": commit, "scenario": scenario,
                "artifact_sha256": artifact_sha256, "started": started,
-               "deadline": started + (GUEST_SECONDS if guest else JOB_SECONDS),
+               "deadline": started + seconds,
                "state": "starting", "exit_code": None}
         if guest:
             row["source_fingerprint"] = source_fingerprint
+            if seconds != GUEST_SECONDS:
+                row["seconds"] = seconds
         if profile:
             row["guest_profile"] = {"memory_mb": profile["memory_mb"], "vcpus": profile["vcpus"]}
         _write(folder / "job.json", row)

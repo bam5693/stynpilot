@@ -860,7 +860,20 @@ class JobRunner:
             raise JobError("workspace_changed")
         argv = runner.build_argv(recipe_id, args, real)
         recipe = runner.RECIPES[recipe_id]
-        limits = {"seconds": recipe.seconds, "memory_mb": recipe.memory_mb, "tasks": recipe.tasks, "writes": recipe.writes}
+        seconds, memory_mb = recipe.seconds, recipe.memory_mb
+        if not recipe.coding_worker:
+            # Dev67: owner-adjustable time and memory scale for every ordinary recipe (live policy, next job; the
+            # delegated coding worker keeps its reviewed timing). Bad or missing policy => the reviewed values.
+            try:
+                time_scale = int(self._policy_value("runner.time_scale_percent", 100))
+                memory_scale = int(self._policy_value("runner.memory_scale_percent", 100))
+            except (TypeError, ValueError):
+                time_scale = memory_scale = 100
+            if 25 <= time_scale <= 1000:
+                seconds = max(30, recipe.seconds * time_scale // 100)
+            if 50 <= memory_scale <= 800:
+                memory_mb = max(recipe.tmp_mb + 256, recipe.memory_mb * memory_scale // 100)
+        limits = {"seconds": seconds, "memory_mb": memory_mb, "tasks": recipe.tasks, "writes": recipe.writes}
         if recipe.tmp_mb != runner.TMP_MB:
             limits["tmp_mb"] = recipe.tmp_mb
         if recipe.coding_worker != (relay_id is not None):
@@ -921,8 +934,8 @@ class JobRunner:
             launch.args = list(args)
         try:
             if job_id is not None:
-                return self._start(real, recipe_id, argv, limits, recipe.seconds, job_id=job_id, **owner)
-            return self._start(real, recipe_id, argv, limits, recipe.seconds, **owner)
+                return self._start(real, recipe_id, argv, limits, seconds, job_id=job_id, **owner)
+            return self._start(real, recipe_id, argv, limits, seconds, **owner)
         finally:
             if launch is not None:
                 launch.args = None

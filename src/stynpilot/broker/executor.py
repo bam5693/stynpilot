@@ -1729,6 +1729,13 @@ class Executor:
         book = resource_plan.ledger_for(self.dir / "runtime-policy.json")
         approved = ollama_runtime.read_policy(self.dir)
         systemctl = lambda argv: local_ai_containment.owner_systemctl(self.owner_uid, argv)  # noqa: E731
+        # Review 52b7225 (lock order): the ledger's startup probe takes Ledger._probe_lock and then _LOCAL_AI_LOCK, so it
+        # must have run BEFORE this method takes _LOCAL_AI_LOCK; reserve() below then never waits for the probe lock.
+        try:
+            book._reconciled()
+        except resource_plan.LedgerError as error:
+            raise managed_activity.ActivityError("local_ai_" + error.code if not error.code.startswith("local_ai_")
+                                                 else error.code) from None
         with _LOCAL_AI_LOCK:                                 # one booking decision at a time (review 18c5208)
             booked = False
             if approved is not None and not paused:        # unapproved or paused: start() refuses with its own reason

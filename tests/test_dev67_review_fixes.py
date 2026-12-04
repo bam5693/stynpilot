@@ -135,6 +135,40 @@ class StartupReconciliationTests(LocalAIBookingTests):
         self.stub.resource_facts = lambda: {}
         self.assertIsNone(executor.Executor._local_ai_measured(lambda argv: 'MemoryMax=infinity\n', {}))
 
+    def test_first_admission_and_local_ai_start_cannot_deadlock(self):
+        """Review 52b7225: a runner admission holding the probe lock while a local AI start begins must not deadlock."""
+        import threading
+        import time
+        real = self.stub._reconcile_local_ai
+        entered = threading.Event()
+        def slow_probe():
+            entered.set()
+            time.sleep(0.2)                                  # the start below takes its locks meanwhile
+            return real()
+        self.book.set_probe(slow_probe)
+        done, errors = [], []
+        def admit():
+            try:
+                self.book.reserve('runner', 'job1', cpus=2, memory_mb=2048, f=RYZEN)
+                done.append('admit')
+            except Exception as error:                                      # noqa: BLE001
+                errors.append(error)
+        def start():
+            entered.wait(2)
+            try:
+                self.run_start()
+                done.append('start')
+            except Exception as error:                                      # noqa: BLE001
+                errors.append(error)
+        threads = [threading.Thread(target=admit, daemon=True), threading.Thread(target=start, daemon=True)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        self.assertFalse(any(thread.is_alive() for thread in threads), 'deadlock')
+        self.assertEqual((sorted(done), errors), (['admit', 'start'], []))
+        self.assertEqual(self.held(), [(4, 9216)])
+
     def test_concurrent_starts_book_once(self):
         import threading
         errors = []

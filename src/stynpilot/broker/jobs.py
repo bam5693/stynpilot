@@ -614,6 +614,8 @@ class JobRunner:
 
     def pool_holder(self, path):
         """The client holding a pooled workspace, '' for a pooled workspace nobody holds, None if it is not pooled."""
+        if getattr(self, "dir", None) is None or not os.path.lexists(Path(self.dir) / self._POOL):
+            return None                                  # nothing was ever pooled: the reviewed per-name rules apply
         try:
             row = self._pool_read().get(os.path.basename(path))
         except JobError:
@@ -1045,12 +1047,13 @@ class JobRunner:
         argv = runner.build_argv(recipe_id, args, real)
         recipe = runner.RECIPES[recipe_id]
         seconds, memory_mb = recipe.seconds, recipe.memory_mb
+        policy_value = getattr(self, "_policy_value", None) or (lambda _key, fallback: fallback)
         if not recipe.coding_worker:
             # Dev67: owner-adjustable time and memory scale for every ordinary recipe (live policy, next job; the
             # delegated coding worker keeps its reviewed timing). Bad or missing policy => the reviewed values.
             try:
-                time_scale = int(self._policy_value("runner.time_scale_percent", 100))
-                memory_scale = int(self._policy_value("runner.memory_scale_percent", 100))
+                time_scale = int(policy_value("runner.time_scale_percent", 100))
+                memory_scale = int(policy_value("runner.memory_scale_percent", 100))
             except (TypeError, ValueError):
                 time_scale = memory_scale = 100
             if 25 <= time_scale <= 1000:
@@ -1062,7 +1065,7 @@ class JobRunner:
             # Dev67: low CPU and disk priority (live policy; out-of-range or missing => leave the weights unset).
             for key, prop in (("resources.cpu_weight", "cpu_weight"), ("resources.io_weight", "io_weight")):
                 try:
-                    weight = int(self._policy_value(key, 25))
+                    weight = int(policy_value(key, 25))
                 except (TypeError, ValueError):
                     continue
                 if 1 <= weight <= 100:

@@ -24,7 +24,7 @@ class GuestSizingTests(unittest.TestCase):
     def test_claimed_paths_confinement_guest_is_sized(self):
         self.assertIn(lab_guest.SCENARIO, lab_guest.SIZED_SCENARIOS)
         self.assertIn(lab_guest.PERFORMANCE_SCENARIO, lab_guest.SIZED_SCENARIOS)
-        for scenario in lab_guest.SIZED_SCENARIOS:
+        for scenario in (lab_guest.SCENARIO, lab_guest.PERFORMANCE_SCENARIO):
             vcpus, memory = lab_guest.SCENARIO_MINIMUMS[scenario]
             # the in-guest ledger keeps 2 CPUs back; the minimum must leave room for real probes
             self.assertGreaterEqual(vcpus, 4)

@@ -1,5 +1,5 @@
 """Dev68 SMOKE: the general disposable audit guest (guest_audit): typed plan, verified offline packages, sized guest,
-unforgeable success marker."""
+quoted diagnostic output, not independent qualification."""
 import hashlib
 import io
 import json
@@ -52,7 +52,8 @@ class AuditPlanTests(unittest.TestCase):
                     {"steps": [{"name": "x", "run": "a", "expect": "maybe"}]},
                     {"steps": [{"name": "x", "run": "a", "timeout": 99999}]},
                     {"steps": [{"name": "s%d" % i, "run": "a"} for i in range(lab_guest.AUDIT_MAX_STEPS + 1)]},
-                    {"steps": [{"name": "x", "run": "a"}], "host_path": "/"}):
+                    {"steps": [{"name": "x", "run": "a"}], "host_path": "/"},
+                    dict(GOOD, name="bad\nname"), dict(GOOD, name=123)):
             cases.setdefault("lab_audit_plan_invalid", [])
             with self.assertRaises(lab_guest.GuestError) as caught:
                 lab_guest.audit_plan(source_with(bad))
@@ -136,6 +137,26 @@ class AuditRunnerTests(unittest.TestCase):
         self.assertIn("| later", out)
         self.assertIn("exit=timeout", out)
         self.assertIn("STYNPILOT_AUDIT_SUMMARY steps=3 met=1", out)
+
+    def test_timeout_and_signal_are_not_expected_failures(self):
+        code, out = self.run_plan([{"name": "slow", "run": "sleep 30", "timeout": 1, "expect": "fail"},
+                                   {"name": "signal", "run": "kill -TERM $$", "expect": "fail"},
+                                   {"name": "normal failure", "run": "exit 3", "expect": "fail"}])
+        self.assertEqual(code, 1, out)
+        self.assertIn("STYNPILOT_AUDIT_SUMMARY steps=3 met=1", out)
+        self.assertNotIn("\nSTYNPILOT_AUDIT_OK\n", "\n" + out)
+
+    def test_output_tail_stays_bounded_and_preserves_end(self):
+        code, out = self.run_plan([{"name": "large", "run": "python3 -c 'print(\"x\" * 2000000); print(\"END\")'"}])
+        self.assertEqual(code, 0, out[-1000:])
+        self.assertLess(len(out), 70000)
+        self.assertIn("| END", out)
+
+    def test_closed_output_does_not_bypass_timeout(self):
+        code, out = self.run_plan([{"name": "closed pipe", "run": "exec >/dev/null 2>&1; sleep 30",
+                                   "timeout": 1, "expect": "fail"}])
+        self.assertEqual(code, 1, out)
+        self.assertIn("exit=timeout", out)
 
     def test_the_committed_acceptance_plan_is_valid(self):
         raw = (ROOT / "audit" / "plan.json").read_bytes()

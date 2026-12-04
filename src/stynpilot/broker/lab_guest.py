@@ -634,6 +634,7 @@ def audit_plan(source):
         raise GuestError("lab_audit_plan_invalid") from None
     packages, steps = (plan.get("packages", []), plan.get("steps")) if type(plan) is dict else (None, None)
     if (type(plan) is not dict or set(plan) - {"name", "packages", "steps"} or type(packages) is not list
+            or ("name" in plan and (type(plan["name"]) is not str or not _AUDIT_STEP_NAME.fullmatch(plan["name"])))
             or len(packages) > 64 or not all(type(p) is str and apt._PKG.fullmatch(p) for p in packages)
             or type(steps) is not list or not 1 <= len(steps) <= AUDIT_MAX_STEPS):
         raise GuestError("lab_audit_plan_invalid")
@@ -816,7 +817,7 @@ def guest_properties(unit, folder, image, seconds, profile=None):
                                        str(folder / "payload.iso") + ":/run/stynpilot-lab/payload.iso",
                                        str(folder / "dispatch") + ":/run/stynpilot-lab-dispatch")),
         "StandardOutput": "append:" + str(folder / "result"),
-        "StandardError": "journal", "LimitFSIZE": "20G", "LimitCORE": "0",
+        "StandardError": "journal", "LimitFSIZE": "%dG" % max(20, profile.get("disk_gb", 16) + 4), "LimitCORE": "0",
         "MemoryAccounting": "yes", "IOAccounting": "yes",   # Dev66: totals only (CPU is always accounted)
     }
 

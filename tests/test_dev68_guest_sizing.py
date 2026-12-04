@@ -68,12 +68,14 @@ class GuestSizingTests(unittest.TestCase):
                "guest_profile": {"memory_mb": p["memory_mb"], "vcpus": p["vcpus"], "disk_gb": 64}}
         command = lab_guest.guest_command(row, Path("/tmp/x"), Path("/tmp/img"), 1800, "stynpilot-lab-guest-x.service")
         self.assertEqual(command[-3:], ["10240", "8", "64"])
+        self.assertIn("--property=LimitFSIZE=68G", command)
         base = {"commit": COMMIT, "scenario": lab_guest.FORGEJO_SCENARIO}
         command = lab_guest.guest_command(base, Path("/tmp/x"), Path("/tmp/img"), 1800, "stynpilot-lab-guest-x.service")
         self.assertEqual(command[-3:], [COMMIT, lab_guest.FORGEJO_SCENARIO, "1740"])
         default = dict(row, guest_profile={"memory_mb": 10240, "vcpus": 8, "disk_gb": 16})
         command = lab_guest.guest_command(default, Path("/tmp/x"), Path("/tmp/img"), 1800, "u.service")
         self.assertEqual(command[-2:], ["10240", "8"])
+        self.assertIn("--property=LimitFSIZE=20G", command)
 
     def test_profile_record_is_validated(self):
         for bad in ({"memory_mb": 4096, "vcpus": 4, "disk_gb": 4}, {"memory_mb": 4096, "vcpus": 4, "disk_gb": "9"},

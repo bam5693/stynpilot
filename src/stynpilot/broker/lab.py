@@ -256,7 +256,11 @@ class LabJobs:
         return row
 
     def _public(self, row):
-        return {key: value for key, value in row.items() if key not in ("scope", "requested_stop")}
+        public = {key: value for key, value in row.items() if key not in ("scope", "requested_stop")}
+        if row.get("scenario") == "guest_audit":
+            public["evidence_scope"] = "candidate_controlled_diagnostic_only"
+            public["independent_qualification"] = False
+        return public
 
     def start(self, client, repository, commit, artifact_sha256, scenario):
         scope = self._scope(client)
@@ -351,6 +355,9 @@ class LabJobs:
                "artifact_sha256": artifact_sha256, "started": started,
                "deadline": started + seconds,
                "state": "starting", "exit_code": None}
+        if scenario == "guest_audit":
+            # Guest-root commands can fabricate serial output; never treat this as independent qualification.
+            row["evidence_scope"] = "candidate_controlled_diagnostic_only"
         if guest:
             row["source_fingerprint"] = source_fingerprint
             if seconds != GUEST_SECONDS:

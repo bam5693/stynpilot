@@ -292,6 +292,8 @@ for _tunable in (
     Tunable("connection.retry_total_seconds", "int", 300, "s", (10, 300), (30, 300), category="connection"),
     Tunable("workspace.lease_seconds", "int", 1800, "s", (300, 86400), (600, 14400), category="workspace",
             doc="How long a workspace claim lasts without renewal before another project member may take it over."),
+    Tunable("workspace.idle_seconds", "int", 300, "s", (60, 86400), (120, 3600), category="workspace",
+            doc="Dev68: a holder idle this long (no use, no job running) may be taken over by another project member."),
     Tunable("board.lease_seconds", "int", 600, "s", (120, 7200), (300, 3600), category="assistants",
             doc="Task lease length; a lapsed lease only pauses a cloud assistant's task."),
     # Dev68 SMOKE: an assistant runs ONE task at a time; this bounds its queued backlog (never execution).

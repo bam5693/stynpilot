@@ -668,6 +668,43 @@ class JobRunner:
             value = 1800
         return value if 300 <= value <= 86400 else 1800
 
+    def _pool_idle_seconds(self):
+        """Dev68: how long a holder may be inactive (no use of the workspace, no job) before a project member may take
+        over. Live policy workspace.idle_seconds; any doubt keeps 300 s."""
+        try:
+            value = int(self._policy_value("workspace.idle_seconds", 300))
+        except (TypeError, ValueError):
+            value = 300
+        return value if 60 <= value <= 86400 else 300
+
+    def _pool_last_activity(self, path, rec):
+        """The holder's latest sign of life: its last use of the workspace (any read, write or job request passes
+        workspace_allowed) or the start/end of any job there."""
+        with self._lock:
+            row = self._db.execute("select max(max(coalesce(ended,0), coalesce(started,0), coalesce(created,0))) as t "
+                                   "from jobs where workspace=?", (path,)).fetchone()
+        job = row["t"] if row is not None and row["t"] is not None else 0
+        return max(rec.get("active") or rec.get("since") or 0, job)
+
+    def _pool_idle(self, path, rec, now):
+        """An occupied workspace whose holder is idle: no job running and no activity for idle_seconds."""
+        return (not self._pool_running(path)
+                and now - self._pool_last_activity(path, rec) >= self._pool_idle_seconds())
+
+    def _pool_touch(self, path, client):
+        """Dev68: activity-aware lease. The holder's use renews its lease (at most every 30 s), so an active assistant
+        never loses its workspace and nobody has to remember to renew."""
+        name, now = os.path.basename(path), self.clock()
+        try:
+            pool = self._pool_read()
+        except JobError:
+            return
+        rec = pool.get(name)
+        if rec is None or rec.get("holder") != client or now - (rec.get("active") or 0) < 30:
+            return
+        rec["active"], rec["expires"] = now, max(rec.get("expires") or 0, now + self._pool_lease_seconds())
+        self._pool_write({name: rec})
+
     def _pool_target(self, client, name):
         if type(name) is not str or not name or "/" in name or not self.projects_dir:
             raise JobError("workspace_not_found")
@@ -710,12 +747,15 @@ class JobRunner:
                 state = "vacant"
             elif holder == client:
                 state = "yours"
+            elif rec["expires"] <= now:
+                state = "lease_lapsed"
             else:
-                state = "occupied" if rec["expires"] > now else "lease_lapsed"
+                state = "idle_takeover_allowed" if self._pool_idle(row["path"], rec, now) else "occupied"
             out.append({"workspace": name, "project": project, "state": state, "holder": holder,
                         "expires": (rec or {}).get("expires"), "running_jobs": self._pool_running(row["path"]),
                         "checkpoint": (rec or {}).get("checkpoint"), "previous_holder": (rec or {}).get("previous_holder")})
-        return {"workspaces": out, "lease_seconds": self._pool_lease_seconds()}
+        return {"workspaces": out, "lease_seconds": self._pool_lease_seconds(),
+                "idle_seconds": self._pool_idle_seconds()}
 
     @_fenced
     def pool_claim(self, client, name):
@@ -728,11 +768,14 @@ class JobRunner:
             rec = pool.get(name)
             holder = (rec or {}).get("holder") or None
             if holder == client:
-                rec["expires"] = now + lease
+                rec["expires"], rec["active"] = now + lease, now
                 self._pool_write(pool)
                 return {"workspace": name, "state": "yours", "lease_id": rec["lease_id"], "expires": rec["expires"],
                         "renewed": True}
-            if holder is not None and rec["expires"] > now:
+            # Dev68: an occupied workspace may be taken over once its lease lapsed OR its holder is idle (no job running
+            # and no use for workspace.idle_seconds). In-flight edits hold the edit fence (this method is fenced) and every
+            # job must still be PROVEN stopped below, so active work is never taken.
+            if holder is not None and rec["expires"] > now and not self._pool_idle(path, rec, now):
                 raise JobError("workspace_occupied")
             previous = holder
             if rec is None and name != repo_git.WORKSPACE and not repo_git.checkout_allowed(name, client):
@@ -743,7 +786,8 @@ class JobRunner:
             # stopped (running, failed, cancelled, lost, repairing) blocks the handover; the backend is asked again.
             self._pool_quiet(path)
             history = ((rec or {}).get("history") or [])[-19:] + [{"holder": client, "at": now, "from": previous}]
-            pool[name] = {"holder": client, "lease_id": secrets.token_hex(16), "since": now, "expires": now + lease,
+            pool[name] = {"holder": client, "lease_id": secrets.token_hex(16), "since": now, "active": now,
+                          "expires": now + lease,
                           "project": project, "previous_holder": previous,
                           "checkpoint": (rec or {}).get("checkpoint"), "history": history}
             self._pool_write(pool)
@@ -789,8 +833,11 @@ class JobRunner:
             # Dev67: pooled. Only the current holder, and only while still a member of the project.
             name = os.path.basename(path)
             project = self._pool_project(name)
-            return (bool(holder) and client == holder and project is not None
-                    and self._pool_member(name, client, project))
+            allowed = (bool(holder) and client == holder and project is not None
+                       and self._pool_member(name, client, project))
+            if allowed:
+                self._pool_touch(path, client)           # Dev68: use is activity; renews the lease
+            return allowed
         pw = repo_git.project_workspaces
         name = os.path.basename(path)
         project = pw.project_for(name)

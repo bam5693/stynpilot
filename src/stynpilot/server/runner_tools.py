@@ -1192,7 +1192,10 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
                               "branch (the one it was built from) and expected_remote (that branch's current commit on GitHub, "
                               "40 zeros if new): the same single approval then first pushes the exact commit there, "
                               "non-forced. Dev64: host='forgejo-local' publishes to (and pushes to) this computer's own Forgejo "
-                              "repository the owner registered as StyNpilot destination 'local', instead of GitHub."))
+                              "repository the owner registered as StyNpilot destination 'local', instead of GitHub. "
+                              "Dev68: host='direct-local' needs NO Git host at all: the signed release is kept in the "
+                              "installer's own folder on this computer and installed from there (no branch/expected_remote; "
+                              "mirroring is separate)."))
     def request_release(device_id: str, commit: str, version: str, review_note: str = "", branch: str = "",
                         expected_remote: str = "", host: str = "") -> dict:
         def work(owner):

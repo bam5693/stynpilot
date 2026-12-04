@@ -589,7 +589,189 @@ class JobRunner:
         except GrantError as error:
             raise JobError(error.code) from None
 
+    # -- Dev67 workspace pool (the owner's bathroom rule) ------------------------------------------------------------
+    # A pooled workspace has exactly one holder; only the holder may write or run in it (others keep Dev55 read-all).
+    # Vacant (released, or the holder's lease lapsed with no job running) means any project member may claim it, GREEN.
+    # Workspaces never put in the pool keep the reviewed per-name rules unchanged.
+    _POOL = "workspace-pool.json"
+
+    def _pool_read(self):
+        try:
+            data = json.loads(vault._read_private(self.dir / self._POOL, 1 << 20))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, vault.VaultError):
+            raise JobError("workspace_pool_untrusted") from None
+        if type(data) is not dict or any(type(v) is not dict for v in data.values()):
+            raise JobError("workspace_pool_untrusted")
+        return data
+
+    def _pool_write(self, data):
+        try:
+            vault._write_atomic(self.dir, self._POOL, json.dumps(data, sort_keys=True).encode())
+        except (OSError, vault.VaultError):
+            raise JobError("workspace_pool_write_unverified") from None
+
+    def pool_holder(self, path):
+        """The client holding a pooled workspace, '' for a pooled workspace nobody holds, None if it is not pooled."""
+        try:
+            row = self._pool_read().get(os.path.basename(path))
+        except JobError:
+            return ""                                    # damaged pool file: nobody writes until it is repaired
+        if row is None:
+            return None
+        return row.get("holder") or ""
+
+    @staticmethod
+    def _pool_project(name):
+        pw = repo_git.project_workspaces
+        project = pw.project_for(name)
+        if name == repo_git.WORKSPACE:
+            return repo_git.WORKSPACE                     # the legacy shared checkout can be imported into the pool
+        if project is None or project == repo_git.DECKPLAY_WORKSPACE or not repo_git.reserved_checkout(name):
+            return None                                  # DeckPlay keeps its owner-approved snapshot rules
+        return project
+
+    def _pool_member(self, name, client, project):
+        if type(client) is not str or not CLIENT.fullmatch(client):
+            return False
+        if project in repo_git.project_workspaces.PROJECTS or project == repo_git.WORKSPACE:
+            # A StyNpilot developer is anyone with their own enrolled private StyNpilot checkout.
+            if repo_git.checkout_allowed(name, client):
+                return True
+            if not self.projects_dir:
+                return False
+            own = os.path.join(self.projects_dir, repo_git.checkout_name(client))
+            with self._lock:
+                return bool(self._db.execute("select 1 from workspaces where path=?", (own,)).fetchone())
+        return self.project_grants().permits(project, client)
+
+    def _pool_lease_seconds(self):
+        try:
+            value = int(self._policy_value("workspace.lease_seconds", 1800))
+        except (TypeError, ValueError):
+            value = 1800
+        return value if 300 <= value <= 86400 else 1800
+
+    def _pool_target(self, client, name):
+        if type(name) is not str or not name or "/" in name or not self.projects_dir:
+            raise JobError("workspace_not_found")
+        project = self._pool_project(name)
+        if project is None:
+            raise JobError("workspace_not_poolable")
+        path = os.path.join(self.projects_dir, name)
+        with self._lock:
+            if not self._db.execute("select 1 from workspaces where path=?", (path,)).fetchone():
+                raise JobError("workspace_not_found")
+        if not self._pool_member(name, client, project):
+            raise JobError("workspace_not_authorized")
+        return path, project
+
+    def _pool_running(self, path):
+        with self._lock:
+            return self._db.execute("select count(*) from jobs where workspace=? and (state='running' or "
+                                    "quiesced is not 1 and state in ('starting','running'))", (path,)).fetchone()[0]
+
+    def pool_status(self, client):
+        """Every poolable workspace the caller may use: occupied or vacant, by whom, until when, last checkpoint."""
+        now, pool, out = self.clock(), self._pool_read(), []
+        for row in self.workspaces():
+            name = os.path.basename(row["path"])
+            project = self._pool_project(name)
+            if project is None or not self._pool_member(name, client, project):
+                continue
+            rec = pool.get(name)
+            holder = (rec or {}).get("holder") or None
+            if rec is None:
+                state = "yours_by_name" if repo_git.checkout_allowed(name, client) else "not_pooled"
+            elif holder is None:
+                state = "vacant"
+            elif holder == client:
+                state = "yours"
+            else:
+                state = "occupied" if rec["expires"] > now else "lease_lapsed"
+            out.append({"workspace": name, "project": project, "state": state, "holder": holder,
+                        "expires": (rec or {}).get("expires"), "running_jobs": self._pool_running(row["path"]),
+                        "checkpoint": (rec or {}).get("checkpoint"), "previous_holder": (rec or {}).get("previous_holder")})
+        return {"workspaces": out, "lease_seconds": self._pool_lease_seconds()}
+
+    def pool_claim(self, client, name):
+        """Knock and enter: claim (or renew) a vacant workspace. Never enters an occupied one, never while a job of the
+        previous holder still runs. The previous holder is fenced at once (its writes and runs are refused)."""
+        path, project = self._pool_target(client, name)
+        now, lease = self.clock(), self._pool_lease_seconds()
+        with self._ws_lock:
+            pool = self._pool_read()
+            rec = pool.get(name)
+            holder = (rec or {}).get("holder") or None
+            if holder == client:
+                rec["expires"] = now + lease
+                self._pool_write(pool)
+                return {"workspace": name, "state": "yours", "lease_id": rec["lease_id"], "expires": rec["expires"],
+                        "renewed": True}
+            if holder is not None and rec["expires"] > now:
+                raise JobError("workspace_occupied")
+            previous = holder
+            if rec is None and name != repo_git.WORKSPACE and not repo_git.checkout_allowed(name, client):
+                # Importing someone's never-pooled private checkout: its named owner may be mid-work. Only when no
+                # job ran there for a whole lease period (and none runs now) is it treated as vacant.
+                with self._lock:
+                    last = self._db.execute("select max(max(coalesce(ended, 0), coalesce(created, 0))) from jobs "
+                                            "where workspace=?",
+                                            (path,)).fetchone()[0]
+                if last is not None and now - last < lease:
+                    raise JobError("workspace_occupied")
+                previous = "named-owner"
+            if self._pool_running(path):
+                raise JobError("workspace_busy_with_job")
+            history = ((rec or {}).get("history") or [])[-19:] + [{"holder": client, "at": now, "from": previous}]
+            pool[name] = {"holder": client, "lease_id": secrets.token_hex(16), "since": now, "expires": now + lease,
+                          "project": project, "previous_holder": previous,
+                          "checkpoint": (rec or {}).get("checkpoint"), "history": history}
+            self._pool_write(pool)
+            row = pool[name]
+        return {"workspace": name, "state": "yours", "lease_id": row["lease_id"], "expires": row["expires"],
+                "previous_holder": previous, "checkpoint": row["checkpoint"],
+                "next": "Run git-status here first; unfinished work of the previous holder is preserved in place."}
+
+    def pool_release(self, client, name):
+        """Leave: the workspace becomes vacant for any project member. Refused while one of your jobs runs there."""
+        path, _ = self._pool_target(client, name)
+        with self._ws_lock:
+            pool = self._pool_read()
+            rec = pool.get(name)
+            if rec is None or rec.get("holder") != client:
+                raise JobError("workspace_not_held_by_you")
+            if self._pool_running(path):
+                raise JobError("workspace_busy_with_job")
+            rec["holder"], rec["expires"] = None, self.clock()
+            rec["history"] = (rec.get("history") or [])[-19:] + [{"released_by": client, "at": self.clock()}]
+            self._pool_write(pool)
+        return {"workspace": name, "state": "vacant"}
+
+    def pool_checkpoint(self, client, name, head, dirty):
+        """The holder records where work stands (commit and unfinished files) for whoever enters next."""
+        self._pool_target(client, name)
+        if (type(head) is not str or not re.fullmatch(r"[0-9a-f]{40}", head) or type(dirty) is not list
+                or len(dirty) > 500 or any(type(p) is not str or not 0 < len(p) <= 300 for p in dirty)):
+            raise JobError("workspace_checkpoint_invalid")
+        with self._ws_lock:
+            pool = self._pool_read()
+            rec = pool.get(name)
+            if rec is None or rec.get("holder") != client:
+                raise JobError("workspace_not_held_by_you")
+            rec["checkpoint"] = {"head": head, "dirty": sorted(set(dirty)), "at": self.clock(), "by": client}
+            self._pool_write(pool)
+        return {"workspace": name, "checkpoint": rec["checkpoint"]}
+
     def workspace_allowed(self, path, client):
+        holder = self.pool_holder(path)
+        if holder is not None:
+            # Dev67: pooled. Only the current holder, and only while still a member of the project.
+            name = os.path.basename(path)
+            project = self._pool_project(name)
+            return (bool(holder) and client == holder and project is not None
+                    and self._pool_member(name, client, project))
         pw = repo_git.project_workspaces
         name = os.path.basename(path)
         project = pw.project_for(name)

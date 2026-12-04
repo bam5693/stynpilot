@@ -107,6 +107,11 @@ POLICY_CALLS = {"policy_describe": ("client", "category"), "policy_history": ("c
                 "policy_reset": ("client", "keys", "expected_version", "reason"),
                 "policy_rollback": ("client", "to_version", "expected_version", "reason")}
 
+# Dev67 workspace pool: status is a read; claim/release/checkpoint are GREEN for project members (never widen access).
+POOL_CALLS = {"pool_status": ("client",), "pool_claim": ("client", "workspace_name"),
+              "pool_release": ("client", "workspace_name"),
+              "pool_checkpoint": ("client", "workspace_name", "head", "dirty")}
+
 
 class ExecutionDenied(Exception):
     def __init__(self, code):
@@ -2509,6 +2514,8 @@ class Executor:
             return {**self.software_profiles.status(client), "apt_policy": apt.policy_fingerprint(self.run)}
         if call in POLICY_CALLS:
             return self._policy_call(call, args)
+        if call in POOL_CALLS:
+            return self._pool_call(call, args)
         if call in lab.CALLS:
             return self._lab_call(call, args)
         if call in archive_jobs.CALLS:
@@ -2755,6 +2762,24 @@ class Executor:
         from .. import resource_plan, runtime_policy           # noqa: F401 - importing registers the tunables
         return runtime_policy.PolicyStore(self.dir / "runtime-policy.json")
 
+    def _pool_call(self, call, args):
+        if self.jobs is None or type(args) is not dict or set(args) != set(POOL_CALLS[call]):
+            raise ExecutionDenied("workspace_pool_request_invalid")
+        from .jobs import JobError
+        client = args["client"]
+        if type(client) is not str or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", client):
+            raise ExecutionDenied("workspace_pool_request_invalid")
+        try:
+            if call == "pool_status":
+                return self.jobs.pool_status(client)
+            if call == "pool_claim":
+                return self.jobs.pool_claim(client, args["workspace_name"])
+            if call == "pool_release":
+                return self.jobs.pool_release(client, args["workspace_name"])
+            return self.jobs.pool_checkpoint(client, args["workspace_name"], args["head"], args["dirty"])
+        except JobError as error:
+            raise ExecutionDenied(error.args[0]) from None
+
     def _policy_call(self, call, args):
         from .. import resource_plan, runtime_policy
         keys = POLICY_CALLS[call]
@@ -2977,6 +3002,8 @@ class Executor:
                 if project is not None and project not in repo_git.project_workspaces.PROJECTS:
                     return self._private_floor_ready(project=True) and jobs.workspace_allowed(path, client)
                 return jobs.workspace_allowed(path, client)
+            if jobs.pool_holder(path) is not None:
+                return jobs.workspace_allowed(path, client)  # Dev67: an imported shared checkout has one holder
             return (name != "deckplay-hq"
                     or (jobs.workspace_allowed(path, client) and self._private_floor_ready()))
         def peer_visible(path):

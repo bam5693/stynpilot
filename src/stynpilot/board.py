@@ -769,6 +769,53 @@ class Board:
             return self._view(db, self._row(db, row["task_id"]))
         return self._run(client_id, "resume", body)
 
+    TAKEOVER_IDLE_SECONDS = 1800
+
+    def takeover(self, client_id, task_id, note=""):
+        """Dev67 pooled work (the owner's bathroom rule): another enrolled cloud assistant in the same project takes over
+        a WORK task whose holder has gone quiet (out of usage, disconnected or done for now), keeping its claims,
+        progress, note, attempts and full history. GREEN, no fingerprint, because nothing widens: same project, same
+        claims, enrolled identities only. The old holder is fenced (lease dropped: its next checkpoint gets lease_lost)
+        and may take it back the same way later. Refused while the task holds a live lease or changed recently, for
+        reviews, local workers, revoked identities, owner-decided blocks, and for anyone reviewing this work."""
+        def body(db):
+            me = self._me(db, client_id)
+            self._rate(db, me)
+            self._recover(db)
+            row = self._row(db, task_id) if type(task_id) is str else None
+            if row is None or row["project"] not in me["projects"]:
+                raise Denied("unknown_task")
+            if row["assignee"] == client_id:
+                raise Denied("already_yours")
+            if row["task_kind"] != "work":
+                raise Denied("reviews_cannot_be_taken_over")
+            now = self.clock()
+            if row["state"] == "running" or (row["lease_deadline"] is not None and row["lease_deadline"] > now):
+                raise Denied("task_in_progress_wait_for_lease")
+            if row["state"] not in ("queued", "blocked"):
+                raise Denied("task_not_active")
+            if row["state"] == "blocked" and self._blocked_reason(db, row) not in RESUMABLE_REASONS:
+                raise Denied("not_resumable_ask_owner")
+            if now - (row["updated"] or 0) < self.TAKEOVER_IDLE_SECONDS:
+                raise Denied("task_recently_active", {"retry_after_seconds": int(self.TAKEOVER_IDLE_SECONDS - (now - row["updated"]))})
+            old = db.execute("SELECT kind,enabled FROM assistants WHERE client_id=?", (row["assignee"],)).fetchone()
+            if old is None or not old["enabled"] or old["kind"] == LOCAL_KIND or me["kind"] == LOCAL_KIND:
+                raise Denied("not_resumable_ask_owner")
+            if db.execute("SELECT 1 FROM tasks WHERE parent_task_id=? AND task_kind='review' AND assignee=?",
+                          (row["task_id"], client_id)).fetchone():
+                raise Denied("reviewer_cannot_take_over_reviewed_work")
+            if db.execute("SELECT COUNT(*) FROM tasks WHERE assignee=? AND state IN ('queued','running')",
+                          (client_id,)).fetchone()[0] >= me["max_open"]:
+                raise Denied("too_many_open_tasks")
+            text = _text(note, 300, empty=True)
+            db.execute("UPDATE tasks SET state='queued',resumable=1,blocked_reason=NULL,assignee=?,"
+                       "note=CASE WHEN ?='' THEN note ELSE ? END,lease_id=NULL,lease_deadline=NULL,updated=? "
+                       "WHERE task_id=?", (client_id, text, text, now, row["task_id"]))
+            self._event(db, client_id, "takeover", row["task_id"],
+                        "from=%s progress=%d attempts=%d" % (row["assignee"], row["progress"], row["attempts"]))
+            return self._view(db, self._row(db, row["task_id"]))
+        return self._run(client_id, "takeover", body)
+
     # -- owner-side reads (never assistant tools) --------------------------------------------
     def origin(self, task_id):
         """Who asked for a task and what it covers, for the owner-side local-worker dispatcher."""
@@ -811,6 +858,10 @@ class Board:
             if row["state"] != "done" or row["verdict"] != "approve":
                 raise Denied("review_not_approved")
             if row["assignee"] == author:
+                raise Denied("review_not_independent")
+            # Dev67: anyone who ever held the reviewed work (before a takeover) is an author too.
+            if db.execute("SELECT 1 FROM events WHERE task_id=? AND event='takeover' AND (actor=? OR detail LIKE ?)",
+                          (row["parent_task_id"], row["assignee"], "from=" + row["assignee"] + " %")).fetchone():
                 raise Denied("review_not_independent")
             reviewer = db.execute("SELECT name, enabled, projects FROM assistants WHERE client_id=?", (row["assignee"],)).fetchone()
             if reviewer is None or not reviewer["enabled"]:
@@ -1116,6 +1167,9 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
     def resume(task_id: str, note: str = "", assignee_client_id: str = "") -> dict:
         return call(board.resume, task_id, note, assignee=assignee_client_id or None)
 
+    def takeover(task_id: str, note: str = "") -> dict:
+        return call(board.takeover, task_id, note)
+
     def instruct(task_id: str, text: str) -> dict:
         return call(board.instruct, task_id, text)
 
@@ -1171,4 +1225,5 @@ def register(server, board, *, get_access_token, required_scope=PROPOSE_SCOPE, a
         server.tool(name=name, title=title, description=text, annotations=ann)(fn)
     # The same functions, for the stable ``stynpilot_invoke`` operations (no reconnect needed).
     return {"create": create, "claim": claim, "progress": progress, "finish": finish, "withdraw": withdraw,
-            "instruct": instruct, "ack": ack, "list": listing, "summary": summary, "resume": resume}
+            "instruct": instruct, "ack": ack, "list": listing, "summary": summary, "resume": resume,
+            "takeover": takeover}

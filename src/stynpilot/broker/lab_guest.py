@@ -642,7 +642,7 @@ def guest_properties(unit, folder, image, seconds):
                                        str(folder / "dispatch") + ":/run/stynpilot-lab-dispatch")),
         "StandardOutput": "append:" + str(folder / "result"),
         "StandardError": "journal", "LimitFSIZE": "20G", "LimitCORE": "0",
-        "CPUAccounting": "yes", "MemoryAccounting": "yes", "IOAccounting": "yes",   # Dev66: totals only
+        "MemoryAccounting": "yes", "IOAccounting": "yes",   # Dev66: totals only (CPU is always accounted)
     }
 
 

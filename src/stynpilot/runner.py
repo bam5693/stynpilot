@@ -329,7 +329,9 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
         "RuntimeMaxSec=%d" % seconds, "MemoryMax=%dM" % memory_mb, "MemorySwapMax=0", "TasksMax=%d" % tasks, "CPUQuota=%d%%" % cpu_quota,
         "KillMode=control-group", "TimeoutStopSec=5",
         # Dev66: accounting only (no limit, no access): systemd records whole-lifetime CPU, memory peak and I/O totals.
-        "CPUAccounting=yes", "MemoryAccounting=yes", "IOAccounting=yes",
+        # Dev67: no CPUAccounting= (systemd 258 always accounts CPU and prints a deprecation line into every job's
+        # output when the property is set).
+        "MemoryAccounting=yes", "IOAccounting=yes",
     ] + ["IOWriteBandwidthMax=/dev/block/%s %d" % (dev, IO_WRITE_BPS) for dev in io_devices]
     if coding is not None:
         relay, binary = coding

@@ -84,7 +84,7 @@ class SystemdLab:
                                   + str(folder / "dispatch") + ":/run/stynpilot-lab-dispatch"),
             "StandardOutput": "append:" + str(folder / "result"),
             "StandardError": "journal", "LimitFSIZE": "64M", "LimitCORE": "0",
-            "CPUAccounting": "yes", "MemoryAccounting": "yes", "IOAccounting": "yes",   # Dev66: totals only
+            "MemoryAccounting": "yes", "IOAccounting": "yes",   # Dev66: totals only (CPU is always accounted)
         }
         command = ["/usr/bin/systemd-run", "--quiet", "--collect", "--service-type=exec", "--unit=" + name]
         command.extend("--property=" + key + "=" + value for key, value in props.items())

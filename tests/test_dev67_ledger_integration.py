@@ -33,6 +33,30 @@ class SharedLedgerTests(unittest.TestCase):
         self.ledger.release('lab', 'guest')
         self.assertEqual(self.ledger.view()['reservations'], [])
 
+    def test_qualification_pair_keeps_normal_slot_limit_and_shared_budget(self):
+        # Four CPUs leave two for managed work; normal auto admission is
+        # only one job. Two bounded one-core probes can qualify the identities.
+        self.runner._policy_value = lambda key, fallback: 1 if key == 'runner.max_slots' else fallback
+        self.ledger.measure = lambda: dict(FACTS, cpus=4, memory_total_mb=8192)
+        self.assertEqual(self.runner._admission_slots(), 1)
+        self.assertEqual(self.runner._admission_slots(True), 2)
+        limits = {'memory_mb': 256, 'cpu_quota': 100}
+        self.runner._reserve('e' * 32, limits, True)
+        self.runner._reserve('f' * 32, limits, True)
+        with self.assertRaises(JobError) as caught:
+            self.runner._reserve('a' * 32, limits, True)
+        self.assertEqual(caught.exception.args[0], 'host_cpu_budget_full')
+        self.runner._release('e' * 32)
+        self.runner._release('f' * 32)
+        self.assertEqual(self.ledger.view()['reservations'], [])
+
+    def test_qualification_does_not_borrow_reserved_host_cpu(self):
+        self.ledger.measure = lambda: dict(FACTS, cpus=2, memory_total_mb=3072)
+        with self.assertRaises(JobError) as caught:
+            self.runner._reserve('a' * 32, {'memory_mb': 256, 'cpu_quota': 100}, True)
+        self.assertEqual(caught.exception.args[0], 'host_cpu_budget_full')
+        self.assertEqual(self.ledger.view()['reservations'], [])
+
     def test_unenrolled_or_unconfined_jobs_are_not_reserved(self):
         self.runner._reserve('c' * 32, {'memory_mb': 2048}, False)
         self.runner._pressure_admission = False

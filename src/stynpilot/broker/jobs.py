@@ -1378,8 +1378,27 @@ class JobRunner:
             with self._lock:
                 if self._db.execute("select 1 from jobs where id=?", (job_id,)).fetchone():
                     raise JobError("job_id_in_use")
-                if len(self._live) >= self._slots():
+                # The internal confinement qualification needs a probe and a decoy.
+                # Ordinary workspace jobs retain their policy slot cap. The pair
+                # is still bounded by the same physical resource ledger below.
+                qualification = (not need_enrolled and label == "selftest"
+                                 and client is None and run_user in self.pool)
+                if len(self._live) >= self._admission_slots(qualification):
                     raise JobError("too_many_jobs_running")
+                if qualification:
+                    limits = dict(limits, cpu_quota=100)
+                    if self._pressure_admission:
+                        facts = resource_gate.snapshot()
+                        reason = self._pressure_gate.check(facts, update=True)
+                        if reason:
+                            raise JobError(reason)
+                        available = facts.get("available_bytes")
+                        reserve = self._policy_value("resources.desktop_reserve_mb", 3072)
+                        if type(available) is not int or type(reserve) is not int:
+                            raise JobError("host_resources_unreadable")
+                        if available < (reserve + limits["memory_mb"] + sum(
+                                info.get("memory_mb", 0) for info in self._info.values())) * (1 << 20):
+                            raise JobError("host_memory_budget_low")
                 pressure_reason = None
                 if need_enrolled and self._pressure_admission:
                     # Dev66: sustained host memory/I-O pressure (PSI, with hysteresis) refuses every confined job start,
@@ -1415,7 +1434,7 @@ class JobRunner:
                 self._info[job_id] = {"base": base, "masked": masked, "memory_mb": limits["memory_mb"],
                                       "cpu_quota": limits.get("cpu_quota", 200)}
                 try:
-                    self._reserve(job_id, limits, need_enrolled)
+                    self._reserve(job_id, limits, need_enrolled or qualification)
                 except JobError:
                     self._db.execute("update jobs set state='failed', ended=? where id=?", (int(self.clock()), job_id))
                     self._user_of.pop(job_id, None)
@@ -1578,6 +1597,10 @@ class JobRunner:
         envelope), never more than the run accounts provisioned at setup (``max_running``)."""
         wanted = self._policy_value("runner.max_slots", self.max_running)
         return max(1, min(self.max_running, wanted)) if type(wanted) is int else self.max_running
+
+    def _admission_slots(self, qualification=False):
+        """Only the private, idle-runner confinement test has a two-account slot budget."""
+        return min(2, self.max_running) if qualification else self._slots()
 
     def _pressure_thresholds(self):
         return tuple(self._policy_value(key, None) for key in (

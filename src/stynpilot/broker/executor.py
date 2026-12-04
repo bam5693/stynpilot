@@ -3105,6 +3105,10 @@ class Executor:
             owner service, read-only Git recipes, job status and output). Writes stay with the owning client."""
             from .. import repo_git
             project = repo_git.project_workspaces.project_for(name_of(path))
+            if project is None and getattr(jobs, "pool_review_project", lambda _path: None)(path):
+                # Dev68: the POOLED shared checkout (vacant or held by someone else) is readable by an enrolled
+                # StyNpilot developer for review; writes and jobs stay with its holder.
+                project = repo_git.WORKSPACE
             if project is None or jobs.workspace_allowed(path, client):
                 return False
             if project == repo_git.DECKPLAY_WORKSPACE:

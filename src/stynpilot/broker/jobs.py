@@ -691,19 +691,54 @@ class JobRunner:
         return (not self._pool_running(path)
                 and now - self._pool_last_activity(path, rec) >= self._pool_idle_seconds())
 
+    def _pool_cas(self, name, expect, record):
+        """Review 7c920e3: atomic compare-and-set of ONE pool record. ``record`` is written only if the stored record is
+        still exactly ``expect`` (None = no record), checked and written under one lock hold. A delayed writer working from a stale read can therefore never resurrect a holder after a takeover
+        or release. Returns whether it wrote."""
+        with self._lock:
+            self._pool_table()
+            row = self._db.execute("select record from workspace_pool where name=?", (name,)).fetchone()
+            try:
+                current = json.loads(row["record"]) if row is not None else None
+            except ValueError:
+                return False
+            # The WHOLE record must be unchanged (holder, lease id, times, checkpoint, history): nothing written in
+            # between - a takeover, a release or a checkpoint - is ever lost to a stale writer.
+            if current != expect:
+                return False
+            self._db.execute("insert into workspace_pool(name, record) values(?, ?) on conflict(name) do update "
+                             "set record=excluded.record", (name, json.dumps(record, sort_keys=True)))
+            return True
+
+    def pool_review_project(self, path):
+        """Dev68: True for the pooled legacy shared checkout (which has no per-client project name), so enrolled
+        developers can READ it for review whoever holds it. Never grants writes or jobs."""
+        return os.path.basename(path) == repo_git.WORKSPACE and self.pool_holder(path) is not None
+
+    def _pool_update(self, name, client, change):
+        """The holder's own change to its ONE record (release, checkpoint), as a compare-and-set retried if the holder's
+        concurrent activity renewed it meanwhile. Never writes other workspaces' records."""
+        for _ in range(5):
+            rec = self._pool_read().get(name)
+            if rec is None or rec.get("holder") != client:
+                raise JobError("workspace_not_held_by_you")
+            new = change(dict(rec))
+            if self._pool_cas(name, rec, new):
+                return new
+        raise JobError("workspace_pool_busy_retry")
+
     def _pool_touch(self, path, client):
         """Dev68: activity-aware lease. The holder's use renews its lease (at most every 30 s), so an active assistant
-        never loses its workspace and nobody has to remember to renew."""
+        never loses its workspace and nobody has to remember to renew. Conditional on the SAME holder and lease id."""
         name, now = os.path.basename(path), self.clock()
         try:
-            pool = self._pool_read()
+            rec = self._pool_read().get(name)
         except JobError:
             return
-        rec = pool.get(name)
         if rec is None or rec.get("holder") != client or now - (rec.get("active") or 0) < 30:
             return
-        rec["active"], rec["expires"] = now, max(rec.get("expires") or 0, now + self._pool_lease_seconds())
-        self._pool_write({name: rec})
+        self._pool_cas(name, rec, dict(rec, active=now,
+                                       expires=max(rec.get("expires") or 0, now + self._pool_lease_seconds())))
 
     def _pool_target(self, client, name):
         if type(name) is not str or not name or "/" in name or not self.projects_dir:
@@ -766,10 +801,12 @@ class JobRunner:
         with self._ws_lock:
             pool = self._pool_read()
             rec = pool.get(name)
+            original = None if rec is None else dict(rec)
             holder = (rec or {}).get("holder") or None
             if holder == client:
                 rec["expires"], rec["active"] = now + lease, now
-                self._pool_write(pool)
+                if not self._pool_cas(name, original, rec):
+                    raise JobError("workspace_occupied")       # changed since read: decide again
                 return {"workspace": name, "state": "yours", "lease_id": rec["lease_id"], "expires": rec["expires"],
                         "renewed": True}
             # Dev68: an occupied workspace may be taken over once its lease lapsed OR its holder is idle (no job running
@@ -790,7 +827,9 @@ class JobRunner:
                           "expires": now + lease,
                           "project": project, "previous_holder": previous,
                           "checkpoint": (rec or {}).get("checkpoint"), "history": history}
-            self._pool_write(pool)
+            # Review 7c920e3: only if nobody (e.g. the holder's own activity) changed the record since it was judged.
+            if not self._pool_cas(name, original, pool[name]):
+                raise JobError("workspace_occupied")
             row = pool[name]
         return {"workspace": name, "state": "yours", "lease_id": row["lease_id"], "expires": row["expires"],
                 "previous_holder": previous, "checkpoint": row["checkpoint"],
@@ -806,9 +845,9 @@ class JobRunner:
             if rec is None or rec.get("holder") != client:
                 raise JobError("workspace_not_held_by_you")
             self._pool_quiet(path)                       # proven stopped, not just a label
-            rec["holder"], rec["expires"] = None, self.clock()
-            rec["history"] = (rec.get("history") or [])[-19:] + [{"released_by": client, "at": self.clock()}]
-            self._pool_write(pool)
+            now = self.clock()
+            self._pool_update(name, client, lambda r: dict(r, holder=None, expires=now, history=(
+                (r.get("history") or [])[-19:] + [{"released_by": client, "at": now}])))
         return {"workspace": name, "state": "vacant"}
 
     @_fenced
@@ -823,9 +862,9 @@ class JobRunner:
             rec = pool.get(name)
             if rec is None or rec.get("holder") != client:
                 raise JobError("workspace_not_held_by_you")
-            rec["checkpoint"] = {"head": head, "dirty": sorted(set(dirty)), "at": self.clock(), "by": client}
-            self._pool_write(pool)
-        return {"workspace": name, "checkpoint": rec["checkpoint"]}
+            point = {"head": head, "dirty": sorted(set(dirty)), "at": self.clock(), "by": client}
+            self._pool_update(name, client, lambda r: dict(r, checkpoint=point))
+        return {"workspace": name, "checkpoint": point}
 
     def workspace_allowed(self, path, client):
         holder = self.pool_holder(path)

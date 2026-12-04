@@ -74,6 +74,65 @@ class WorkspaceIdleTests(WorkspacePoolTests):
         self.runner._policy_value = lambda key, fallback: 5 if key == "workspace.idle_seconds" else fallback
         self.assertEqual(self.runner._pool_idle_seconds(), 300)          # outside hard bounds: safe default
 
+    def interleave(self, during):
+        """Make the NEXT pool read return its snapshot, then run ``during`` before the reader continues (a delayed
+        writer working from a stale read)."""
+        original = self.runner._pool_read
+
+        def stale():
+            snapshot = original()
+            self.runner._pool_read = original
+            during()
+            return snapshot
+        self.runner._pool_read = stale
+
+    def test_delayed_touch_cannot_resurrect_a_holder_after_takeover(self):
+        path = self.claim_shared()
+        self.now[0] += 400                                         # A idle: B may take over
+        self.interleave(lambda: self.runner.pool_claim(B, self.a_name))
+        self.runner._pool_touch(path, A)                           # A's request read BEFORE B's takeover
+        self.assertEqual(self.runner.pool_holder(path), B)
+        self.assertFalse(self.runner.workspace_allowed(path, A))   # the stale client cannot write or run
+        self.assertTrue(self.runner.workspace_allowed(path, B))
+
+    def test_delayed_touch_cannot_undo_a_release_or_lose_a_checkpoint(self):
+        path = self.claim_shared()
+        self.now[0] += 60
+        self.interleave(lambda: self.runner.pool_checkpoint(A, self.a_name, "b" * 40, ["x.py"]))
+        self.runner._pool_touch(path, A)
+        self.assertEqual(self.runner._pool_read()[self.a_name]["checkpoint"]["head"], "b" * 40)
+        self.now[0] += 60
+        self.interleave(lambda: self.runner.pool_release(A, self.a_name))
+        self.runner._pool_touch(path, A)
+        self.assertEqual(self.runner.pool_holder(path), "")       # stays vacant
+
+    def test_a_claim_judged_on_a_stale_record_is_refused(self):
+        path = self.claim_shared()
+        self.now[0] += 400
+        self.interleave(lambda: self.runner._pool_cas(
+            self.a_name, self.runner._pool_read()[self.a_name],
+            dict(self.runner._pool_read()[self.a_name], active=self.now[0])))   # A became active meanwhile
+        with self.assertRaises(JobError) as caught:
+            self.runner.pool_claim(B, self.a_name)
+        self.assertEqual(caught.exception.args[0], "workspace_occupied")
+        self.assertEqual(self.runner.pool_holder(path), A)
+
+    def test_release_never_rewrites_another_workspace(self):
+        self.runner.pool_claim(A, self.a_name)
+        self.runner.pool_claim(B, self.b_name)
+        self.now[0] += 60
+        self.interleave(lambda: self.runner._pool_touch(self.path[self.b_name], B))
+        self.runner.pool_release(A, self.a_name)
+        self.assertEqual(self.runner._pool_read()[self.b_name]["active"], self.now[0])
+
+    def test_pooled_shared_checkout_is_review_readable_only(self):
+        shared = self.path["stynpilot"]
+        self.assertFalse(self.runner.pool_review_project(shared))    # never pooled: unchanged rules
+        self.runner.pool_claim(A, "stynpilot")
+        self.assertTrue(self.runner.pool_review_project(shared))
+        self.assertFalse(self.runner.workspace_allowed(shared, B))    # reading is not writing
+        self.assertFalse(self.runner.pool_review_project(self.path[self.a_name]))
+
     def test_separate_workspaces_are_independent(self):
         self.runner.pool_claim(A, self.a_name)
         self.runner.pool_claim(B, self.b_name)

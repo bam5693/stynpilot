@@ -407,6 +407,10 @@ class LabStartGuestTests(unittest.TestCase):
         self.guest.image.return_value = Path("/var/lib/stynpilot-lab-guest/current/img")
         self.jobs = lab.LabJobs(self.root, self.authority, owner="owner", device=DEVICE, backend=self.backend,
                                 memory=lambda: 10 << 30, guest=self.guest)
+        # Dev68: the claimed-paths guest is sized from host facts; pin a Ryzen-like host so the test never depends on
+        # the machine (or job sandbox) it runs in.
+        self.jobs.facts = lambda: {"cpus": 24, "memory_total_mb": 30950, "memory_available_mb": 9000,
+                                   "root_free_mb": 500000}
         self.executor = Executor(state_dir=self.root, owner="owner", device=DEVICE, verifier=Mock(),
                                  require_root=False, lab_jobs=self.jobs, passkeys=Mock())
         self.executor._install_private_floor = Mock()

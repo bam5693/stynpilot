@@ -53,7 +53,9 @@ class GuestUnitTests(unittest.TestCase):
         props = self.props(argv)
         self.assertEqual((props['CPUQuota'], props['MemoryMax'], props['MemorySwapMax']), ('800%', '11520M', '0'))
         self.assertIn('guest_job_performance', lab_guest.SIZED_SCENARIOS)
-        self.assertNotIn('guest_claimed_paths', lab_guest.SIZED_SCENARIOS)
+        # Dev68: the claimed-paths confinement guest is sized too (its in-guest ledger needs real CPUs)
+        self.assertIn('guest_claimed_paths', lab_guest.SIZED_SCENARIOS)
+        self.assertNotIn('guest_forgejo_drill', lab_guest.SIZED_SCENARIOS)
 
     def test_invalid_profiles_are_refused(self):
         for profile in ({'memory_mb': 3000, 'vcpus': 2}, {'memory_mb': 99999, 'vcpus': 2},

@@ -353,8 +353,9 @@ class LabJobs:
             memory = (profile["memory_mb"] + 1024) if profile else ((GUEST_MEMORY_MIB + 1024) if guest else 2048)
             try:
                 self._ledger().release("lab", job)          # a concurrent reconcile may have adopted it; book properly
+                # Disk: the same 22 GiB a guest run already requires free (512 MiB for the baseline check).
                 self._ledger().reserve("lab", job, cpus=profile["vcpus"] if profile else 2, memory_mb=memory,
-                                       f=self.facts())
+                                       disk_mb=22528 if guest else 512, f=self.facts())
             except resource_plan.LedgerError as error:
                 row["start_error"] = error.code
                 self._request_stop(row, "start_failed")

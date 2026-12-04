@@ -67,6 +67,85 @@ def facts():
     return out
 
 
+_VENDORS = {"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel", "0x1af4": "virtio", "0x15ad": "vmware",
+            "0x1234": "qemu", "0x1a03": "aspeed"}
+_REAL_FS = frozenset(("ext4", "ext3", "ext2", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs3", "ntfs", "zfs",
+                      "bcachefs", "jfs"))
+_TOOLS = ("git", "python3", "node", "npm", "cargo", "go", "make", "gcc", "docker", "podman", "qemu-system-x86_64",
+          "flatpak", "snap", "nvidia-smi", "rocm-smi", "vulkaninfo", "clinfo", "sensors", "smartctl", "fwupdmgr",
+          "ollama", "ffmpeg", "psql", "sqlite3", "chromium", "firefox")
+
+
+def _small(path, limit=256):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(limit).decode("ascii", "replace").strip()
+    except OSError:
+        return None
+
+
+def gpus(drm="/sys/class/drm"):
+    """Vendor-neutral GPU discovery from sysfs (no CUDA, no vendor tool needed). VRAM numbers appear where the driver
+    exposes them (amdgpu; others report None). Read-only and bounded."""
+    found = []
+    try:
+        names = sorted(n for n in os.listdir(drm) if n.startswith("card") and n[4:].isdigit())[:16]
+    except OSError:
+        return found
+    for name in names:
+        dev = os.path.join(drm, name, "device")
+        vendor = _small(os.path.join(dev, "vendor"))
+        try:
+            driver = os.path.basename(os.readlink(os.path.join(dev, "driver")))
+        except OSError:
+            driver = None
+        entry = {"card": name, "vendor": _VENDORS.get(vendor, vendor), "driver": driver,
+                 "device_id": _small(os.path.join(dev, "device"))}
+        for key, file in (("vram_total_mb", "mem_info_vram_total"), ("vram_used_mb", "mem_info_vram_used")):
+            raw = _small(os.path.join(dev, file))
+            entry[key] = int(raw) // MIB if raw and raw.isdigit() else None
+        busy = _small(os.path.join(dev, "gpu_busy_percent"))
+        entry["busy_percent"] = int(busy) if busy and busy.isdigit() else None
+        found.append(entry)
+    return found
+
+
+def filesystems(mounts="/proc/mounts"):
+    """Every real filesystem (one row per device), with size and free space. Read-only and bounded."""
+    rows, seen = [], set()
+    try:
+        with open(mounts, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read(1 << 20).splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4 or parts[2] not in _REAL_FS or parts[0] in seen or len(rows) >= 64:
+            continue
+        seen.add(parts[0])
+        mount = parts[1].replace("\\040", " ")
+        try:
+            disk = os.statvfs(mount)
+        except OSError:
+            continue
+        rows.append({"device": parts[0], "mount": mount, "type": parts[2],
+                     "read_only": "ro" in parts[3].split(","),
+                     "total_mb": disk.f_blocks * disk.f_frsize // MIB, "free_mb": disk.f_bavail * disk.f_frsize // MIB})
+    return rows
+
+
+def tools(paths=("/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin")):
+    """Which well-known programs are installed (presence only; nothing is run)."""
+    return {name: any(os.path.isfile(os.path.join(p, name)) and os.access(os.path.join(p, name), os.X_OK)
+                      for p in paths) for name in _TOOLS}
+
+
+def inventory():
+    """Dev67 shared capability registry: the same current picture for every assistant (no secrets, no paths beyond
+    mount points)."""
+    return {"facts": facts(), "gpus": gpus(), "filesystems": filesystems(), "tools": tools()}
+
+
 def _need(f, *keys):
     if not isinstance(f, dict) or any(type(f.get(k)) not in (int, float) or f[k] < 0 for k in keys):
         return None
@@ -229,25 +308,33 @@ class Ledger:
         # counted twice; each family still checks currently available memory before it starts anything.
         return {"memory_mb": max(0, total - reserve), "cpus": max(0, cpus - cpu_reserve), "facts": f}
 
-    def reserve(self, family, owner_id, *, cpus, memory_mb, f=None):
+    def reserve(self, family, owner_id, *, cpus, memory_mb, disk_mb=0, f=None):
         if family not in FAMILIES or type(owner_id) is not str or not owner_id:
             raise LedgerError("bad_reservation")
-        if type(cpus) is not int or type(memory_mb) is not int or cpus < 1 or memory_mb < 1:
+        if (type(cpus) is not int or type(memory_mb) is not int or type(disk_mb) is not int or cpus < 1
+                or memory_mb < 1 or disk_mb < 0):
             raise LedgerError("bad_reservation")
         with self._lock:
             if (family, owner_id) in self._held:
                 raise LedgerError("already_reserved")
             budget = self.budget(f)
             f = budget["facts"]
-            if _need(f, "root_free_mb") and f["root_free_mb"] < self.policy.effective("resources.min_disk_free_mb", f):
+            floor = self.policy.effective("resources.min_disk_free_mb", f)
+            if _need(f, "root_free_mb") and f["root_free_mb"] < floor:
                 raise LedgerError("host_disk_low")
             held_cpu = sum(r["cpus"] for r in self._held.values())
             held_mem = sum(r["memory_mb"] for r in self._held.values())
+            held_disk = sum(r.get("disk_mb", 0) for r in self._held.values())
             if held_cpu + cpus > budget["cpus"]:
                 raise LedgerError("host_cpu_budget_full")
             if held_mem + memory_mb > budget["memory_mb"]:
                 raise LedgerError("host_memory_budget_full")
-            self._held[(family, owner_id)] = {"family": family, "id": owner_id, "cpus": cpus, "memory_mb": memory_mb}
+            # Dev67: disk is a third dimension. Bookings are the most a workload may still write; together they must
+            # leave the policy's minimum free space on the root filesystem (counted conservatively against free now).
+            if disk_mb and (not _need(f, "root_free_mb") or held_disk + disk_mb > f["root_free_mb"] - floor):
+                raise LedgerError("host_disk_budget_full")
+            self._held[(family, owner_id)] = {"family": family, "id": owner_id, "cpus": cpus, "memory_mb": memory_mb,
+                                              "disk_mb": disk_mb}
             return dict(self._held[(family, owner_id)])
 
     def adopt(self, family, owner_id, *, cpus, memory_mb):

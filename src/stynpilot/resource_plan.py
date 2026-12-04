@@ -294,6 +294,13 @@ for _tunable in (
             doc="How long a workspace claim lasts without renewal before another project member may take it over."),
     Tunable("board.lease_seconds", "int", 600, "s", (120, 7200), (300, 3600), category="assistants",
             doc="Task lease length; a lapsed lease only pauses a cloud assistant's task."),
+    # Dev68 SMOKE: an assistant runs ONE task at a time; this bounds its queued backlog (never execution).
+    Tunable("board.max_open_per_assistant", "int", 50, "tasks", (1, 1000), (5, 200), category="assistants",
+            doc="Most open (queued + running) board tasks per assistant; the owner-enrolled cap is a floor."),
+    Tunable("queue.max_pending", "int", 32, "jobs", (1, 4096), (16, 512), category="queue",
+            doc="Most jobs waiting in the job queue for free resources (all assistants together)."),
+    Tunable("queue.max_per_client", "int", 8, "jobs", (1, 1024), (4, 128), category="queue",
+            doc="Most queued jobs per assistant."),
 ):
     register(_tunable)
 

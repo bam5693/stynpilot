@@ -405,7 +405,7 @@ class Board:
             view["description_is_untrusted_text"] = True
         if lease:
             view["lease_id"] = row["lease_id"]
-            view["lease_seconds"] = LEASE_SECONDS
+            view["lease_seconds"] = self._lease()
         return view
 
     def _deliver(self, db, task_id):
@@ -439,6 +439,31 @@ class Board:
                     pass
             raise
 
+    # Dev68 SMOKE: live limits. ``open_cap`` and ``lease_policy`` are optional callables the owner service wires to
+    # runtime policy (board.max_open_per_assistant, board.lease_seconds). Without them, or on any doubt, the compiled
+    # behaviour is unchanged. An assistant can RUN only one task at a time (see ``claim``), so the open-task cap bounds
+    # its queued backlog, not execution; the owner-enrolled ``max_open`` stays a floor.
+    open_cap = None
+    lease_policy = None
+
+    @staticmethod
+    def _hooked(hook, low, high):
+        if not callable(hook):
+            return None
+        try:
+            value = hook()
+        except Exception:                                       # noqa: BLE001 - policy trouble keeps the compiled value
+            return None
+        return value if type(value) is int and low <= value <= high else None
+
+    def _cap(self, row):
+        value = self._hooked(self.open_cap, 1, 1000)
+        return row["max_open"] if value is None else max(row["max_open"], value)
+
+    def _lease(self):
+        value = self._hooked(self.lease_policy, 120, 7200)
+        return LEASE_SECONDS if value is None else value
+
     def _route(self, db, proj, creator, parsed, local_ok):
         """Dev48 automatic delegation for ``assignee='auto'`` work tasks. Never the creator. A local worker first when the
         task is bounded (path claims only) and the local worker can start now; otherwise the enrolled cloud assistant in
@@ -447,7 +472,7 @@ class Board:
                                       "GROUP BY assignee").fetchall())
         candidates = []
         for row in db.execute("SELECT * FROM assistants WHERE enabled=1 AND client_id<>? ORDER BY name", (creator,)):
-            if proj not in json.loads(row["projects"]) or open_counts.get(row["client_id"], 0) >= row["max_open"]:
+            if proj not in json.loads(row["projects"]) or open_counts.get(row["client_id"], 0) >= self._cap(row):
                 continue
             candidates.append(row)
         bounded = bool(parsed) and all(c[0] == "path" for c in parsed)
@@ -563,7 +588,7 @@ class Board:
                 if prior["state"] not in ("queued", "running", "done"):
                     raise Denied("prerequisite_not_done")
             if db.execute("SELECT COUNT(*) FROM tasks WHERE assignee=? AND state IN ('queued','running')",
-                          (target_id,)).fetchone()[0] >= target["max_open"]:
+                          (target_id,)).fetchone()[0] >= self._cap(target):
                 raise Denied("too_many_open_tasks")
             norm = " ".join(head.lower().split())
             conflicts = []
@@ -620,7 +645,7 @@ class Board:
             resumed = bool(row["resumable"])                     # Dev66: picking up after a pause is not a new attempt
             db.execute("UPDATE tasks SET state='running',attempts=attempts+?,resumable=0,lease_id=?,lease_deadline=?,"
                        "updated=? WHERE task_id=? AND state='queued'",
-                       (0 if resumed else 1, lease, now + LEASE_SECONDS, now, row["task_id"]))
+                       (0 if resumed else 1, lease, now + self._lease(), now, row["task_id"]))
             self._event(db, client_id, "resume" if resumed else "claim", row["task_id"])
             if hold:
                 if db.execute("SELECT 1 FROM claim_holds WHERE task_id=?", (row["task_id"],)).fetchone():
@@ -649,7 +674,7 @@ class Board:
             self._fenced(db, client_id, task_id, lease_id)
             pct, text, now = _int(percent, 0, 100), _text(note, 300, empty=True), self.clock()
             db.execute("UPDATE tasks SET progress=?,note=?,lease_deadline=?,updated=? WHERE task_id=?",
-                       (pct, text, now + LEASE_SECONDS, now, task_id))
+                       (pct, text, now + self._lease(), now, task_id))
             self._event(db, client_id, "progress", task_id, str(pct))
             view = self._view(db, self._row(db, task_id))
             view["instructions"] = self._deliver(db, task_id)
@@ -744,7 +769,7 @@ class Board:
                 raise Denied("not_resumable_ask_owner")
             text = _text(note, 300, empty=True)
             if db.execute("SELECT COUNT(*) FROM tasks WHERE assignee=? AND state IN ('queued','running')",
-                          (target_id,)).fetchone()[0] >= target["max_open"]:
+                          (target_id,)).fetchone()[0] >= self._cap(target):
                 raise Denied("too_many_open_tasks")
             mine, conflicts = [_claim(c) for c in json.loads(row["claims"])], []
             for other in db.execute("SELECT * FROM tasks WHERE project=? AND state IN ('queued','running') "
@@ -808,7 +833,7 @@ class Board:
                 # Review 6506a3e: the old holder's worker is not proven stopped; its claims stay frozen until it is.
                 raise Denied("claims_held_until_worker_stops")
             if db.execute("SELECT COUNT(*) FROM tasks WHERE assignee=? AND state IN ('queued','running')",
-                          (client_id,)).fetchone()[0] >= me["max_open"]:
+                          (client_id,)).fetchone()[0] >= self._cap(me):
                 raise Denied("too_many_open_tasks")
             text = _text(note, 300, empty=True)
             db.execute("UPDATE tasks SET state='queued',resumable=1,blocked_reason=NULL,assignee=?,"

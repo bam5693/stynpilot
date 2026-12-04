@@ -567,6 +567,9 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
         try:
             service._job_queue = Queue(state / "job-queue.sqlite3")
             service._queue_dispatcher = Dispatcher(service._job_queue)
+            # Dev68 SMOKE: live queue limits (runtime policy, read through the installer; compiled 32 / 8 on doubt).
+            service._job_queue.pending_policy = live_policy(broker, "queue.max_pending", "queue", 32)
+            service._job_queue.per_client_policy = live_policy(broker, "queue.max_per_client", "queue", 8)
             runner_tools["job_queue"] = service._job_queue
             runner_tools["queue_dispatcher"] = service._queue_dispatcher
         except (OSError, sqlite3.Error):
@@ -580,6 +583,9 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
         from .board import Board
         try:
             runner_tools["task_board"] = board = Board(board_path)
+            # Dev68 SMOKE: backlog cap and lease length follow runtime policy (50 tasks / 600 s when unreadable).
+            board.open_cap = live_policy(broker, "board.max_open_per_assistant", "assistants", 50)
+            board.lease_policy = live_policy(broker, "board.lease_seconds", "assistants", 600)
             runner_tools["local_worker"] = True          # Dev43 #5: board tasks for the local coder run here
             board_ref[0] = board
             apply_board_enrollments(board, store)
@@ -734,6 +740,33 @@ def build_authority(config, state_dir=None, **options):
     options.setdefault("work_root", BUILD_ROOT)
     options.setdefault("retain_lab_source", True)
     return Authority(state_dir or config.state_dir, sandbox=sandbox, mount_work=True, build_uid=account.pw_uid, **options)
+
+
+def live_policy(broker, key, category, fallback, ttl=30.0, clock=None):
+    """Dev68 SMOKE: a reader of ONE runtime-policy value for an owner-side component (board, job queue). The installer
+    owns the policy file; the value is read through its existing policy_describe call and cached for ``ttl`` seconds.
+    Any failure keeps the last good value (initially ``fallback``), so a policy problem never blocks the board."""
+    import time as _time
+    clock = clock or _time.monotonic
+    cache = {"at": None, "value": fallback}
+
+    def read():
+        now = clock()
+        if cache["at"] is not None and now - cache["at"] < ttl:
+            return cache["value"]
+        cache["at"] = now
+        try:
+            described = broker.runner("policy_describe", {"client": "owner-service", "category": category})
+            if isinstance(described, dict) and isinstance(described.get("result"), dict):
+                described = described["result"]
+            for item in (described or {}).get("settings", []):
+                if item.get("key") == key and type(item.get("effective")) is int:
+                    cache["value"] = item["effective"]
+                    break
+        except Exception:                                   # noqa: BLE001 - keep the last good value
+            pass
+        return cache["value"]
+    return read
 
 
 def fetch_jwks(issuer, fetch=None):

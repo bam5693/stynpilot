@@ -49,6 +49,27 @@ class QueueError(Exception):
 
 
 class Queue:
+    # Dev68 SMOKE: optional live limits wired by the owner service to runtime policy (queue.max_pending,
+    # queue.max_per_client). Without them, or on any doubt, the compiled 32 / 8 apply exactly as before.
+    pending_policy = None
+    per_client_policy = None
+
+    @staticmethod
+    def _hooked(hook, fallback, low, high):
+        if not callable(hook):
+            return fallback
+        try:
+            value = hook()
+        except Exception:                                       # noqa: BLE001 - policy trouble keeps the compiled value
+            return fallback
+        return value if type(value) is int and low <= value <= high else fallback
+
+    def max_pending(self):
+        return self._hooked(self.pending_policy, MAX_PENDING, 1, 4096)
+
+    def max_per_client(self):
+        return self._hooked(self.per_client_policy, MAX_PER_CLIENT, 1, 1024)
+
     def __init__(self, path, *, clock=time.time):
         self.clock, self._lock = clock, threading.RLock()
         path = Path(path)
@@ -136,10 +157,10 @@ class Queue:
         with self._lock:
             self._expire()
             where = "where state in ('queued','dispatching','held')"
-            if self.db.execute("select count(*) from queued_jobs " + where).fetchone()[0] >= MAX_PENDING:
+            if self.db.execute("select count(*) from queued_jobs " + where).fetchone()[0] >= self.max_pending():
                 raise QueueError("queue_full")
             if self.db.execute("select count(*) from queued_jobs " + where + " and client=? and device=?",
-                               (client, device)).fetchone()[0] >= MAX_PER_CLIENT:
+                               (client, device)).fetchone()[0] >= self.max_per_client():
                 raise QueueError("client_queue_full")
             ident, now = secrets.token_hex(16), self.clock()
             self.db.execute("insert into queued_jobs values(?,?,?,?,?,?,?,?,?,?,?)",
@@ -246,7 +267,9 @@ class Dispatcher:
         with self._lock:
             if self._stop.is_set():
                 return False
-            if key not in self._pending and len(self._pending) >= MAX_PENDING:
+            limit = self.queue.max_pending() if hasattr(self, "queue") and hasattr(self.queue, "max_pending") \
+                else MAX_PENDING
+            if key not in self._pending and len(self._pending) >= limit:
                 return False
             self._pending[key] = (authorize, dispatch)
             return True

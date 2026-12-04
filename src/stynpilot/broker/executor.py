@@ -101,6 +101,7 @@ def _best_effort(function, *args):
 # Dev67: runtime policy calls (see runtime_policy / resource_plan). Reads and previews change nothing; apply, reset and
 # rollback are GREEN only inside the owner-approved envelope (all or nothing); widening the envelope is never one of them.
 POLICY_CALLS = {"policy_describe": ("client", "category"), "policy_history": ("client", "limit"),
+                "policy_ledger": ("client",),
                 "policy_preview": ("client", "changes"),
                 "policy_apply": ("client", "changes", "expected_version", "reason"),
                 "policy_reset": ("client", "keys", "expected_version", "reason"),
@@ -2731,6 +2732,9 @@ class Executor:
         client = args.get("client")
         if set(args) != set(keys) or type(client) is not str or not runtime_policy.ACTOR.fullmatch(client):
             raise ExecutionDenied("policy_request_invalid")
+        if call == "policy_ledger":
+            # Dev67: the one reservation book shared by the runner and the lab in this process (read only).
+            return resource_plan.ledger_for(self.dir / "runtime-policy.json").view()
         store, facts = self.policy_store(), resource_plan.facts()
         try:
             if call == "policy_describe":

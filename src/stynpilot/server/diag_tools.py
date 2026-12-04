@@ -15,7 +15,7 @@ import time
 
 from mcp.types import ToolAnnotations
 
-from .. import safefs
+from .. import safefs, network_diagnostics
 from ..diagnostics import Diagnostics, DiagnosticsError
 from ..system_status import SystemStatus
 from .router import AccessDenied
@@ -25,7 +25,7 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 NOT_AUTHORIZED = {"ok": False, "error": "device_unavailable_or_not_authorized"}
 CALLS_PER_MINUTE = 60
 DIAG_TOOLS = ("computer_diagnostics", "computer_system_status", "computer_logs", "files_list", "files_stat", "files_read", "files_search",
-              "backup_status")
+              "backup_status", "computer_network_diagnostics", "computer_network_history")
 
 
 class RateLimit:
@@ -48,10 +48,11 @@ class RateLimit:
             return True
 
 
-def register(server, *, router, bearer, policy, diagnostics=None, limiter=None, system=None, vault=None, broker=None):
+def register(server, *, router, bearer, policy, diagnostics=None, limiter=None, system=None, vault=None, broker=None, network_observer=None):
     diagnostics = diagnostics or Diagnostics()
     system = system or SystemStatus()
     limiter = limiter or RateLimit()
+    network_lock = threading.Lock()
 
     def guarded(tool, device_id, work):
         header = bearer()
@@ -94,6 +95,39 @@ def register(server, *, router, bearer, policy, diagnostics=None, limiter=None, 
                               "not readable from Linux) and StyNpilot backup status with the newest backup verified. Changes nothing."))
     def computer_system_status(device_id: str) -> dict:
         return guarded("computer_system_status", device_id, system.report)
+
+    @server.tool(name="computer_network_diagnostics", title="Read network diagnostics", annotations=READ_ONLY,
+                 description=("Read-only local network interface/link metrics, Wi-Fi power saving, default route presence, "
+                              "cached connectivity and selected network service states. No active probes, SSIDs, addresses, "
+                              "credentials or network changes. End-to-end reachability is not established."))
+    def computer_network_diagnostics(device_id: str) -> dict:
+        def collect():
+            if network_observer is not None:
+                try:
+                    return network_observer.diagnostics()
+                except BlockingIOError:
+                    raise DiagnosticsError("network_diagnostics_busy") from None
+            if not network_lock.acquire(blocking=False):
+                raise DiagnosticsError("network_diagnostics_busy")
+            try:
+                return network_diagnostics.collect()
+            finally:
+                network_lock.release()
+        return guarded("computer_network_diagnostics", device_id, collect)
+
+    if network_observer is not None:
+        @server.tool(name="computer_network_history", title="Read recent network history", annotations=READ_ONLY,
+                     description=("Read up to 20 passive local network samples, without boot identifiers. "
+                                  "Cached observations only, no network action or proof of end-to-end connectivity."))
+        def computer_network_history(device_id: str, limit: int = 10) -> dict:
+            def recent():
+                if type(limit) is not int or not 1 <= limit <= 20:
+                    raise DiagnosticsError("invalid_network_history_limit")
+                try:
+                    return network_observer.recent(limit)
+                except BlockingIOError:
+                    raise DiagnosticsError("network_history_busy") from None
+            return guarded("computer_network_history", device_id, recent)
 
     def both(owner_call, root_call):
         """The owner side here, then the root side through the installer (each side only ever reads its own vault)."""

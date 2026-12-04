@@ -2482,6 +2482,13 @@ class Executor:
         """GREEN runner operations (owner-only socket, no approval): refused while an upgrade runs."""
         if type(call) is not str or type(args) is not dict:
             raise ExecutionDenied("runner_call_invalid")
+        if call == "network_policy_snapshot":
+            if args:
+                raise ExecutionDenied("runner_call_invalid")
+            store = getattr(self, "policy_store", None)
+            if not callable(store):
+                raise ExecutionDenied("network_policy_unavailable")
+            return store().describe(category="network")
         if call == "automation_status":
             if args:
                 raise ExecutionDenied("automation_pause_invalid")

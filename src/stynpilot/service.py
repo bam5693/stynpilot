@@ -154,6 +154,7 @@ class OwnerService:
     _vault_stop: object = None
     _job_queue: object = None
     _queue_dispatcher: object = None
+    _network_observer: object = None
     _monitor_stop: object = None
     _daily_stop: object = None
 
@@ -161,6 +162,8 @@ class OwnerService:
         self.unreachable_since = {}
 
     def stop(self):
+        if self._network_observer is not None:
+            self._network_observer.stop()
         if self._vault_stop is not None:
             self._vault_stop.set()
         if self._monitor_stop is not None:
@@ -453,7 +456,7 @@ def _owner_rotation_reconciler(store, flow, vault_, broker):
 
 def start_owner_service(config, *, broker=None, exchange=None, start_listener=None, start_mcp=None, tokens=None,
                         clock=time.time, monotonic=time.monotonic, reconcile_interval=5.0, give_up_after=600.0,
-                        resolve_apt=None, vault=None, backups=True):
+                        resolve_apt=None, vault=None, backups=True, network_monitoring=True):
     """Assemble and start the owner side. The keyword hooks are for tests; production passes none."""
     import threading
     from .approval_web import token_exchange
@@ -533,6 +536,11 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
                                                      os.path.join(home, "StyNpilot-Projects", "deckplay-hq")]),
                     diagnostics=Diagnostics(), system=SystemStatus(backup_dir=config.state_dir / "backups", vault=service.vault),
                     vault=service.vault, broker=broker)
+        if network_monitoring:
+            from .network_observer import Observer
+            service._network_observer = Observer(
+                state, policy_source=getattr(broker, "network_policy_snapshot", None))
+            diag["network_observer"] = service._network_observer
         from . import archive_store, repo_archive
 
         def private_archive_read(client, access, source, **shared):
@@ -591,6 +599,8 @@ def start_owner_service(config, *, broker=None, exchange=None, start_listener=No
                                                port=config.mcp_port, propose=propose, diag=diag, runner=runner_tools)
         if service._queue_dispatcher is not None:
             service._queue_dispatcher.start()
+        if service._network_observer is not None:
+            service._network_observer.start()
     except Exception:
         service.stop()
         raise

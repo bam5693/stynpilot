@@ -756,6 +756,11 @@ class BrokerClient:
     def runner_admin(self, payload, proof, challenge):
         return self._ask({"op": "runner_admin", "payload": payload, "proof": proof, "challenge": challenge}, 300)["result"]
 
+    def network_policy_snapshot(self):
+        """Fixed read-only owner-service request."""
+        return self._ask({"op": "runner", "call": "network_policy_snapshot", "args": {}},
+                         timeout=2)["result"]
+
     def runner(self, call, args=None):
         """GREEN runner operations on the owner-only socket (no approval): status, self-test, run, jobs, output, cancel."""
         # Guest preparation includes a verified archive download (45 s),

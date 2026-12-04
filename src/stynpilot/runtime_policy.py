@@ -92,6 +92,10 @@ def register(tunable):
     return tunable
 
 
+from .network_policy import register_tunables as _register_network_tunables
+_register_network_tunables(register, Tunable)
+
+
 def _typed(tunable, value):
     """The value as the tunable's type, or PolicyError('bad_type')."""
     if value == AUTO:
@@ -253,6 +257,17 @@ class PolicyStore:
                 "grants_no_permissions": True}
 
     # -- changes ----------------------------------------------------------------------------
+    def _network_valid(self, doc, facts=None):
+        from .network_policy import FIELDS, Settings
+        if not all(key in self.registry for key, *_ in FIELDS):
+            return True
+        try:
+            Settings(*(self._resolve(doc, self.registry[key], facts)["effective"]
+                       for key, *_ in FIELDS))
+        except ValueError:
+            return False
+        return True
+
     def _check(self, doc, changes, facts):
         if not isinstance(changes, dict) or not 1 <= len(changes) <= MAX_CHANGES:
             raise PolicyError("bad_changes")
@@ -276,6 +291,8 @@ class PolicyStore:
             else:
                 accepted[key] = value
         trial = dict(doc, values={**doc["values"], **accepted})
+        if any(key.startswith("network.") for key in accepted) and not self._network_valid(trial, facts):
+            refused.append({"key": "network", "code": "invalid_network_policy_combination"})
         after = {key: self._resolve(trial, self.registry[key], facts) for key in accepted}
         return accepted, refused, needs_owner, after
 
@@ -372,6 +389,8 @@ class PolicyStore:
                     raise PolicyError("outside_safety_invariant", key)
                 diff[key] = [list(self._envelope(doc, tunable)), [lo, hi]]
                 new_env[key] = [lo, hi]
+            if any(key.startswith("network.") for key in envelopes) and not self._network_valid(dict(doc, envelope=new_env)):
+                raise PolicyError("invalid_network_policy_combination")
             return self._commit(doc, doc["values"], new_env, "owner:" + approval, "envelope", diff, reason, {})
 
     def history(self, limit=50):

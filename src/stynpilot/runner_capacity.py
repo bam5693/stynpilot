@@ -114,12 +114,17 @@ def disk_floors(overshoot, start_floor=6 * GIB, kill_floor=4 * GIB):
     return max(start_floor, kill + 2 * GIB), kill
 
 
-def cpu_quota(facts, active_quotas, recipe):
+MAX_JOB_QUOTA = 3200          # Dev67: hard ceiling of one job's CPU quota (32 cores); policy chooses below it
+
+
+def cpu_quota(facts, active_quotas, recipe, max_cores=4):
     """Bound new jobs to spare logical CPU capacity. Existing quotas remain fixed."""
     cpus, load = facts.get("cpus"), facts.get("load1")
+    if type(max_cores) is not int or not 1 <= max_cores <= MAX_JOB_QUOTA // 100:
+        max_cores = 4                                    # policy trouble keeps the reviewed four cores
     if (type(cpus) is not int or cpus < 1 or type(load) not in (int, float)
             or not math.isfinite(load) or load < 0
-            or any(type(q) is not int or not 100 <= q <= 400 for q in active_quotas)):
+            or any(type(q) is not int or not 100 <= q <= MAX_JOB_QUOTA for q in active_quotas)):
         return None
     budget = max(100, (cpus - CPU_RESERVE) * 100)
     spare = budget - sum(active_quotas)
@@ -129,7 +134,7 @@ def cpu_quota(facts, active_quotas, recipe):
         return None
     heavy = recipe in ("pytest", "make", "cargo-test", "npm-test", "postgres-pytest",
                        "postgres-npm-test", "browser-test")
-    preferred = 400 if heavy else 200
+    preferred = max_cores * 100 if heavy else min(200, max_cores * 100)
     return min(preferred, (spare // 100) * 100)
 
 

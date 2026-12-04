@@ -292,7 +292,8 @@ def unit_command(job_id, argv, workspace, *, seconds, memory_mb, tasks, writes=T
     for number in (seconds, memory_mb, tasks):
         if type(number) is not int or not 0 < number <= 86400:
             raise RunnerError("limit_invalid")
-    if type(cpu_quota) is not int or cpu_quota not in (100, 200, 300, 400):
+    # Dev67: whole cores, 1..32 (runner_capacity.MAX_JOB_QUOTA); policy runner.max_job_cores picks the actual cap.
+    if type(cpu_quota) is not int or cpu_quota % 100 or not 100 <= cpu_quota <= 3200:
         raise RunnerError("limit_invalid")
     # Dev67: assistant work yields to everything else on the machine (systemd's normal weight is 100); never above it.
     for weight in (cpu_weight, io_weight):

@@ -749,6 +749,17 @@ def build_installer(config, *, jwks, jwks_loader=None, run_command=apt.real_run,
     from .broker.executor import Executor
     from .broker.proof import ProofVerifier
     from .broker.service import BrokerService
+
+    def _provisioned_slots(state_dir):
+        """Dev67: how many locked-down job accounts to provision (live policy runner.provisioned_slots, applied at the
+        next service start; the runner creates and verifies missing accounts itself). Any doubt keeps the reviewed 6."""
+        try:
+            from . import resource_plan, runtime_policy  # noqa: F401 - importing registers the tunables
+            value = runtime_policy.PolicyStore(os.path.join(state_dir, "runtime-policy.json")).effective(
+                "runner.provisioned_slots")
+            return value if type(value) is int and 2 <= value <= 16 else 6
+        except Exception:                                   # noqa: BLE001 - policy trouble keeps the reviewed value
+            return 6
     verifier = ProofVerifier(issuer=config.issuer, approval_client_id=config.approval_client_id, jwks=jwks,
                              jwks_loader=jwks_loader)
     executor_options.setdefault("owner_uid", config.owner_uid)
@@ -759,7 +770,8 @@ def build_installer(config, *, jwks, jwks_loader=None, run_command=apt.real_run,
         home = pwd.getpwuid(config.owner_uid).pw_dir
         executor_options["jobs"] = JobRunner(config.state_dir, owner_uid=config.owner_uid, home=home, run=run_command,
                                              projects_dir=os.path.join(home, "StyNpilot-Projects"), version=__version__,
-                                             max_running=6, disk_start_free=None, disk_kill_free=None)
+                                             max_running=_provisioned_slots(config.state_dir),
+                                             disk_start_free=None, disk_kill_free=None)
     if config.passkey_rp_id is not None and "passkeys" not in executor_options:
         from .broker.passkeys import PasskeyStore
         config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)

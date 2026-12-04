@@ -624,14 +624,33 @@ _GUEST_WORKER = ("import sys;sys.pycache_prefix='/usr/lib/stynpilot/.source-only
                  "from stynpilot.dev_lab_guest_run import main;raise SystemExit(main(*sys.argv[1:]))")
 
 
-def guest_properties(unit, folder, image, seconds):
+# Dev67: scenarios whose in-guest workload needs production-sized reserves get a guest sized from runtime policy and the
+# measured host (resource_plan.lab_guest_profile); every other scenario keeps the base guest exactly as before.
+SIZED_SCENARIOS = frozenset({PERFORMANCE_SCENARIO})
+BASE_PROFILE = {"memory_mb": GUEST_MEMORY_MIB, "vcpus": 2}
+
+
+def _profile(row):
+    profile = row.get("guest_profile") if isinstance(row, dict) else None
+    if not isinstance(profile, dict):
+        return dict(BASE_PROFILE)
+    memory, vcpus = profile.get("memory_mb"), profile.get("vcpus")
+    if type(memory) is not int or type(vcpus) is not int or not 2048 <= memory <= 65536 or memory % 256 \
+            or not 1 <= vcpus <= 64:
+        raise GuestError("lab_guest_profile_invalid")
+    return {"memory_mb": memory, "vcpus": vcpus}
+
+
+def guest_properties(unit, folder, image, seconds, profile=None):
     """The transient unit that runs QEMU for one guest job."""
     state = unit.removesuffix(".service")
+    profile = profile or BASE_PROFILE
     return {
         "Slice": "system.slice", "DynamicUser": "yes", "SupplementaryGroups": "kvm",
         "ExitType": "cgroup", "KillMode": "control-group", "SendSIGKILL": "yes", "Delegate": "no",
         "TimeoutStartSec": "20s", "TimeoutStopSec": "10s", "RuntimeMaxSec": str(seconds),
-        "CPUQuota": "200%", "MemoryMax": "%dM" % (GUEST_MEMORY_MIB + 1024), "MemorySwapMax": "0", "TasksMax": "64",
+        "CPUQuota": "%d%%" % (100 * profile["vcpus"]), "MemoryMax": "%dM" % (profile["memory_mb"] + 1024),
+        "MemorySwapMax": "0", "TasksMax": "64",
         "ProtectHome": "yes", "ProtectSystem": "strict", "ProtectControlGroups": "yes", "ProtectKernelModules": "yes",
         "ProtectKernelTunables": "yes", "PrivateNetwork": "yes", "RestrictAddressFamilies": "AF_UNIX",
         "NoNewPrivileges": "yes", "UMask": "0077", "DevicePolicy": "closed", "DeviceAllow": "/dev/kvm rw",
@@ -647,10 +666,14 @@ def guest_properties(unit, folder, image, seconds):
 
 
 def guest_command(row, folder, image, seconds, unit):
+    profile = _profile(row)
     command = ["/usr/bin/systemd-run", "--quiet", "--collect", "--service-type=exec", "--unit=" + unit]
-    command.extend("--property=" + key + "=" + value for key, value in guest_properties(unit, folder, image, seconds).items())
-    return command + ["/usr/bin/python3", "-IB", "-c", _GUEST_WORKER, row["commit"], row["scenario"],
-                      str(seconds - 60)]
+    command.extend("--property=" + key + "=" + value
+                   for key, value in guest_properties(unit, folder, image, seconds, profile).items())
+    command += ["/usr/bin/python3", "-IB", "-c", _GUEST_WORKER, row["commit"], row["scenario"], str(seconds - 60)]
+    if profile != BASE_PROFILE:                    # base guests keep the exact previous worker arguments
+        command += [str(profile["memory_mb"]), str(profile["vcpus"])]
+    return command
 
 
 def cleanup_state(unit, base=Path("/var/lib/private")):

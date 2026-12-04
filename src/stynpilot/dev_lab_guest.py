@@ -97,11 +97,18 @@ def smoke_media(source, commit, digest, work):
     return seed_iso, payload_iso, scenario
 
 
-def boot_command(prepared, overlay, seed, payload=None, *, memory_mib=3072):
+GUEST_MEMORY_RANGE = (2048, 65536)      # Dev67: hard bounds; the broker sizes guests from runtime policy inside them
+GUEST_VCPU_RANGE = (1, 64)
+
+
+def boot_command(prepared, overlay, seed, payload=None, *, memory_mib=3072, vcpus=2):
     # Only trusted launchers may call this. Resolve and restrict drive paths
     # before constructing QEMU's comma-separated drive options.
-    if memory_mib not in (3072, 5120):
+    if (type(memory_mib) is not int or not GUEST_MEMORY_RANGE[0] <= memory_mib <= GUEST_MEMORY_RANGE[1]
+            or memory_mib % 256):
         raise ValueError("unsupported guest memory limit")
+    if type(vcpus) is not int or not GUEST_VCPU_RANGE[0] <= vcpus <= GUEST_VCPU_RANGE[1]:
+        raise ValueError("unsupported guest vcpu count")
 
     def drive(path):
         path = path.resolve(strict=True)
@@ -113,7 +120,7 @@ def boot_command(prepared, overlay, seed, payload=None, *, memory_mib=3072):
         prepared / "bin/qemu-system-x86_64", "-L", prepared / "share/qemu",
         "-no-user-config", "-nodefaults", "-enable-kvm", "-cpu", "host",
         "-smbios", "type=1,product=STYNPILOT-DISPOSABLE",
-        "-smp", "2", "-m", str(memory_mib), "-machine", "q35",
+        "-smp", str(vcpus), "-m", str(memory_mib), "-machine", "q35",
         "-bios", prepared / "share/ovmf/OVMF.fd",
         "-nic", "none", "-display", "none", "-vga", "none",
         "-serial", "stdio", "-monitor", "none", "-no-reboot",

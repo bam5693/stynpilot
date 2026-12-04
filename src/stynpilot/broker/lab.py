@@ -159,8 +159,12 @@ class LabJobs:
     """All calls are serialized by the installer's exclusive restore admission lock."""
 
     def __init__(self, state, authority, *, owner, device, backend=None, clock=time.time,
-                 memory=dev_lab_policy._available_memory, guest=None):
+                 memory=dev_lab_policy._available_memory, guest=None, policy=None, facts=None):
         self.state = Path(state)
+        # Dev67: runtime policy (owner state, private) and measured host facts size resource-sized guest scenarios.
+        from .. import resource_plan, runtime_policy
+        self.policy = policy if policy is not None else runtime_policy.PolicyStore(self.state / "runtime-policy.json")
+        self.facts = facts if facts is not None else resource_plan.facts
         self.root = vault._private_folder(self.state / "dev-lab")
         self.authority, self.owner, self.device = authority, owner, device
         self.backend, self.clock, self.memory = backend or SystemdLab(), clock, memory
@@ -271,9 +275,18 @@ class LabJobs:
         self.reconcile()
         if managed_activity.held(self.state):
             raise LabError("managed_activity_busy")
+        profile = None
+        if guest:
+            from .lab_guest import SIZED_SCENARIOS
+            if scenario in SIZED_SCENARIOS:
+                # Dev67: sized from runtime policy and the measured host (no hardcoded size); the host must keep the
+                # guest plus QEMU overhead plus the desktop reserve available.
+                from .. import resource_plan
+                profile = resource_plan.lab_guest_profile(self.policy, self.facts())
         available = self.memory()
         disk = os.statvfs(self.root)
-        if (available is None or available < ((MIN_MEMORY if guest else 3 << 30))
+        needed = (profile["host_min_available_mb"] << 20) if profile else (MIN_MEMORY if guest else 3 << 30)
+        if (available is None or available < needed
                 or disk.f_bavail * disk.f_frsize < ((22 << 30) if guest else (512 << 20)) or disk.f_favail < 1024):
             raise LabError("lab_insufficient_headroom")
         if isinstance(self.backend, SystemdLab):
@@ -312,6 +325,8 @@ class LabJobs:
                "state": "starting", "exit_code": None}
         if guest:
             row["source_fingerprint"] = source_fingerprint
+        if profile:
+            row["guest_profile"] = {"memory_mb": profile["memory_mb"], "vcpus": profile["vcpus"]}
         _write(folder / "job.json", row)
         managed_activity.claim(self.state, "dev_lab", job)
         stage = "staging"

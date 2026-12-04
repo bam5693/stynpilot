@@ -29,8 +29,16 @@ def _result(commit, scenario, state, code, output):
                       "output": clean[-OUTPUT_LIMIT:]}), flush=True)
 
 
-def main(commit, scenario, seconds, *, prepared=Path("/usr"), boot=dev_lab_guest.boot, run=subprocess.run):
+def main(commit, scenario, seconds, memory_mib="3072", vcpus="2", *, prepared=Path("/usr"), boot=dev_lab_guest.boot,
+         run=subprocess.run):
     request = dev_lab_policy.scenario_request(commit, scenario)
+    # Dev67: the trusted broker sizes the guest from runtime policy and passes it here (boot_command re-checks the
+    # hard bounds); without arguments the base 3 GiB / 2 vCPU guest is used, exactly as before.
+    try:
+        memory_mib, vcpus = int(memory_mib), int(vcpus)
+    except (TypeError, ValueError):
+        _result(commit, scenario, "failed", None, "invalid guest size")
+        return 1
     kind, _, marker = dev_lab_policy.SCENARIOS[request["scenario"]]
     if kind != "guest" or not marker:
         _result(commit, scenario, "failed", None, "not a guest scenario")
@@ -48,7 +56,7 @@ def main(commit, scenario, seconds, *, prepared=Path("/usr"), boot=dev_lab_guest
              str(RUN / "base.img"), str(overlay)], env=_ENV, check=True, timeout=60)
         run([str(prepared / "bin/qemu-img"), "resize", "-q", str(overlay), "16G"], env=_ENV, check=True, timeout=60)
         command = dev_lab_guest.boot_command(prepared, overlay, RUN / "seed.iso", RUN / "payload.iso",
-                                             memory_mib=3072)
+                                             memory_mib=memory_mib, vcpus=vcpus)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         _result(commit, scenario, "failed", None, "guest setup failed: %s" % type(error).__name__)
         return 1

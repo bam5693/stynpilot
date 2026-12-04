@@ -331,6 +331,19 @@ class LabJobs:
             row["guest_profile"] = {"memory_mb": profile["memory_mb"], "vcpus": profile["vcpus"]}
         _write(folder / "job.json", row)
         managed_activity.claim(self.state, "dev_lab", job)
+        if isinstance(self.backend, SystemdLab):
+            # Dev67: the same cross-family ledger as the runner, released at reconciliation once proven idle.
+            from .. import resource_plan
+            from .lab_guest import GUEST_MEMORY_MIB
+            memory = (profile["memory_mb"] + 1024) if profile else ((GUEST_MEMORY_MIB + 1024) if guest else 2048)
+            try:
+                self._ledger().reserve("lab", job, cpus=profile["vcpus"] if profile else 2, memory_mb=memory,
+                                       f=self.facts())
+            except resource_plan.LedgerError as error:
+                row["start_error"] = error.code
+                self._request_stop(row, "start_failed")
+                self.reconcile()
+                raise LabError(error.code) from None
         stage = "staging"
         try:
             # The private ancestor protects this inode on the host. The worker can
@@ -377,6 +390,10 @@ class LabJobs:
                 pass  # optional telemetry must never change launch or settlement
         return self._public(row)
 
+    def _ledger(self):
+        from .. import resource_plan
+        return resource_plan.ledger_for(self.state / "runtime-policy.json")
+
     @staticmethod
     def unit_accounting(unit, *, since):
         from .. import unit_accounting
@@ -412,6 +429,7 @@ class LabJobs:
         self.backend.stop(current)
         if not self.backend.idle(current):
             raise LabError("lab_quiescence_unverified")
+        self._ledger().release("lab", current)            # Dev67: proven idle, so its reservation is free
         if row["state"] in ("starting", "running"):
             try:
                 result = _read(folder / "result", 2 << 20)

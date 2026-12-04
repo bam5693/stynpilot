@@ -1180,6 +1180,13 @@ class JobRunner:
                 self._info[job_id] = {"base": base, "masked": masked, "memory_mb": limits["memory_mb"],
                                       "cpu_quota": limits.get("cpu_quota", 200)}
                 try:
+                    self._reserve(job_id, limits, need_enrolled)
+                except JobError:
+                    self._db.execute("update jobs set state='failed', ended=? where id=?", (int(self.clock()), job_id))
+                    self._user_of.pop(job_id, None)
+                    self._info.pop(job_id, None)
+                    raise
+                try:
                     kwargs = {"masked": masked, "io_devices": base["devices"]}
                     if input_data is None:
                         proc = self.backend.start(job_id, argv, real, limits, user, **kwargs)
@@ -1192,6 +1199,7 @@ class JobRunner:
                     self._db.execute("update jobs set state='failed', ended=? where id=?", (int(self.clock()), job_id))
                     self._user_of.pop(job_id, None)
                     self._info.pop(job_id, None)
+                    self._release(job_id)                 # nothing started: the reservation is free again
                     raise JobError("could_not_start_the_job") from None
                 thread = threading.Thread(target=self._pump, args=(job_id, proc, seconds, not need_enrolled), daemon=True, name="stynpilot-job")
                 self._live[job_id] = (thread, proc)
@@ -1379,7 +1387,7 @@ class JobRunner:
                         _kill_group(proc)                         # the local client process always dies, whatever happened above
                     return
         threading.Thread(target=watch, daemon=True, name="stynpilot-job-disk").start()
-        telemetry = None
+        telemetry, quiesced = None, False
         if isinstance(self.backend, SystemdBackend):
             try:
                 telemetry = JobTelemetry(job_id, checkpoint=lambda report: self._performance_checkpoint(job_id, report),
@@ -1443,6 +1451,25 @@ class JobRunner:
             self._live.pop(job_id, None)
             self._user_of.pop(job_id, None)
             self._info.pop(job_id, None)
+        if quiesced:
+            self._release(job_id)                         # only once the unit is proven stopped
+
+    def _reserve(self, job_id, limits, need_enrolled):
+        """Dev67: count a confined job in the installer's ONE cross-family ledger (runner, lab guests, ...), so
+        independent admissions cannot overcommit the machine together."""
+        if not (need_enrolled and self._pressure_admission):
+            return
+        from .. import resource_plan
+        cpus = max(1, -(-int(limits.get("cpu_quota", 200)) // 100))
+        try:
+            resource_plan.ledger_for(Path(self.dir) / "runtime-policy.json").reserve(
+                "runner", job_id, cpus=cpus, memory_mb=int(limits["memory_mb"]))
+        except resource_plan.LedgerError as error:
+            raise JobError(error.code) from None
+
+    def _release(self, job_id):
+        from .. import resource_plan
+        resource_plan.ledger_for(Path(self.dir) / "runtime-policy.json").release("runner", job_id)
 
     def _repair(self, job_id, local):
         """Files the sandbox account created with mode 0600 get an ACL mask of 0, which switches the owner's access off. Only the

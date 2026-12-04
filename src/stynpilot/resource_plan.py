@@ -163,15 +163,15 @@ class Ledger:
 
     def budget(self, f=None):
         f = self.measure() if f is None else f
-        got = _need(f, "cpus", "memory_available_mb")
+        got = _need(f, "cpus", "memory_total_mb")
         if got is None:
             raise LedgerError("host_resources_unreadable")
-        cpus, available = got
+        cpus, total = got
         reserve = self.policy.effective("resources.desktop_reserve_mb", f)
         cpu_reserve = self.policy.effective("resources.cpu_reserve_cores", f)
-        # Available memory already excludes what running workloads use; reservations not yet touched are subtracted
-        # in full, so a just-admitted workload that has not grown yet is still counted.
-        return {"memory_mb": max(0, available - reserve), "cpus": max(0, cpus - cpu_reserve), "facts": f}
+        # Capacity accounting against TOTAL memory (reservations are limits, not current use), so live usage is never
+        # counted twice; each family still checks currently available memory before it starts anything.
+        return {"memory_mb": max(0, total - reserve), "cpus": max(0, cpus - cpu_reserve), "facts": f}
 
     def reserve(self, family, owner_id, *, cpus, memory_mb, f=None):
         if family not in FAMILIES or type(owner_id) is not str or not owner_id:
@@ -209,6 +209,21 @@ class Ledger:
             budget = {"error": error.code}
         return {"budget": budget, "reservations": held,
                 "by_family": {fam: sum(1 for r in held if r["family"] == fam) for fam in FAMILIES}}
+
+
+_LEDGERS = {}
+_LEDGERS_LOCK = threading.Lock()
+
+
+def ledger_for(policy_path):
+    """The ONE ledger of this process for a policy file: the installer's runner and lab share it, so their admissions
+    are counted together."""
+    from .runtime_policy import PolicyStore
+    key = str(policy_path)
+    with _LEDGERS_LOCK:
+        if key not in _LEDGERS:
+            _LEDGERS[key] = Ledger(PolicyStore(policy_path))
+        return _LEDGERS[key]
 
 
 def lab_guest_profile(policy, f=None):

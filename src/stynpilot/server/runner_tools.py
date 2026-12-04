@@ -3317,6 +3317,7 @@ def register(server, *, router, clients, store, bearer, broker, projects_dir, ap
         policy_op("policy.describe", capabilities.PolicyDescribe, "policy_describe", False),
         policy_op("policy.history", capabilities.PolicyHistory, "policy_history", False),
         policy_op("policy.ledger", capabilities.EmptyInput, "policy_ledger", False),
+        policy_op("system.capabilities", capabilities.EmptyInput, "policy_inventory", False),
         policy_op("policy.preview", capabilities.PolicyPreview, "policy_preview", False),
         policy_op("policy.apply", capabilities.PolicyApply, "policy_apply", True),
         policy_op("policy.reset", capabilities.PolicyReset, "policy_reset", True),

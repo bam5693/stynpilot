@@ -200,7 +200,7 @@ class ExecutorContainmentTests(unittest.TestCase):
         from stynpilot.managed_activity import ActivityError as managed_activity_error
         payload = self.payload()
 
-        def dies(uid, persist):
+        def dies(uid, persist, **_):                          # Dev67: apply() also receives policy-sized limits
             fields = containment.show(uid, self.manager)
             before = {k: fields[k] for k in LIVE}
             persist(before)                                   # recorded, then the change, then the process dies

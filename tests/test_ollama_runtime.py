@@ -227,6 +227,8 @@ class ExecutorRuntimeTests(unittest.TestCase):
         self.executor = Executor(state_dir=self.state, owner="owner", device="dtdev_SYNTHETIC900", verifier=Mock(),
                                  require_root=False, passkeys=Mock(), owner_uid=UID)
         self.executor.runtime_root = self.root / "store" / "ollama"
+        # Dev67: the reservation ledger needs measured facts (the job sandbox hides /proc/meminfo); 32 GB Ryzen.
+        self.executor.resource_facts = lambda: {"cpus": 24, "memory_total_mb": 31800, "root_free_mb": 800000}
         self.addCleanup(lambda: os.close(self.executor._alive))
         self.service = BrokerService(socket_path=self.state / "socket", executor=self.executor, allowed_uid=1)
         self.src = release(self.root / "home" / "ollama")

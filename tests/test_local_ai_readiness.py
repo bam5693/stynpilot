@@ -45,6 +45,12 @@ class ContainmentTests(unittest.TestCase):
         self.assertEqual(self.report()["error"], "local_ai_model_pin_mismatch")
 
     def test_missing_or_unbounded_limits(self):
+        # Dev67: readiness ceilings scale with the machine; pin the reviewed fixed ceilings for this check.
+        from unittest.mock import patch as _patch
+        from stynpilot import local_ai_readiness as _readiness
+        pinned = _patch.object(_readiness, "ceilings", lambda: None)
+        pinned.start()
+        self.addCleanup(pinned.stop)
         for key,value in (("memory.max",b"max"),("memory.high",b"max"),
                           ("cpu.max",b"max 100000"),("pids.max",b"max"),
                           ("memory.swap.max",b"1"),("memory.max",b"99999999999"),

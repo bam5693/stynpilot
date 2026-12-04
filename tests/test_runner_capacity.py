@@ -80,7 +80,7 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(c.cpu_quota(self.facts(cpus=4, load=0), [], "pytest"), 200)
         self.assertIsNone(c.cpu_quota(self.facts(cpus=4), [200], "pytest"))
         self.assertIsNone(c.cpu_quota(self.facts(load=23), [], "pytest"))
-        self.assertIsNone(c.cpu_quota(self.facts(), [500], "pytest"))
+        self.assertIsNone(c.cpu_quota(self.facts(), [3300], "pytest"))       # Dev67: above the 32-core hard cap
         self.assertIsNone(c.cpu_quota({}, [], "pytest"))
 
     def test_disk_reserve_covers_entire_pool(self):

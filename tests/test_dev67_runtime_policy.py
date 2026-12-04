@@ -39,9 +39,9 @@ class PolicyTests(unittest.TestCase):
         before = self.store.effective('lab.guest_memory_mb', OLD_16GB)
         after = self.store.effective('lab.guest_memory_mb', RYZEN)
         self.assertEqual((before, after), (5120, 10496))
-        self.assertEqual(self.store.effective('runner.max_slots', RYZEN), 8)          # clamped to the envelope
+        self.assertEqual(self.store.effective('runner.max_slots', RYZEN), 11)         # inside the envelope (1-12)
         item = [s for s in self.store.describe(RYZEN)['settings'] if s['key'] == 'runner.max_slots'][0]
-        self.assertEqual(item['reason'], 'auto_from_hardware+clamped_to_envelope')
+        self.assertEqual(item['reason'], 'auto_from_hardware')
         self.assertEqual(self.store.effective('lab.guest_memory_mb'), 3072)         # unknown facts: safe fallback
 
     def test_green_change_inside_envelope_is_atomic_versioned_and_audited(self):
@@ -57,12 +57,12 @@ class PolicyTests(unittest.TestCase):
                     expected_version=0)
 
     def test_outside_envelope_needs_the_owner_and_nothing_changes(self):
-        error = self.denied('change_refused', self.store.apply, {'runner.max_slots': 12, 'runner.cores_per_job': 1},
+        error = self.denied('change_refused', self.store.apply, {'runner.max_slots': 13, 'runner.cores_per_job': 1},
                             actor='claude', expected_version=0)
         self.assertEqual(error.detail['needs_owner_approval'][0]['key'], 'runner.max_slots')
         self.assertEqual(self.store.describe()['version'], 0)                        # all or nothing
         self.assertEqual(self.store.effective('runner.cores_per_job'), 2)
-        preview = self.store.preview({'runner.max_slots': 12})
+        preview = self.store.preview({'runner.max_slots': 13})
         self.assertFalse(preview['would_apply'])
         self.assertTrue(preview['changed_nothing'])
 
